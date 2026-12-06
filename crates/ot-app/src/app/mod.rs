@@ -229,6 +229,7 @@ enum Act {
     Home,
     SaveSignIn,
     Again,
+    WatchLive,
     Back,
     Reload,
     Unfollow,
@@ -550,7 +551,7 @@ pub struct App {
     rw: rewind::Rewind,
     /// Favorites Previews: the past broadcast whose picture moves in its tile.
     fav_pv: Option<String>,
-    failed: Option<(String, Failure)>,
+    failed: Option<(String, Failure, bool)>,
     /// Channels whose mature gate was passed in this run (bolli gate.ts `accepted`).
     gate_ok: std::collections::HashSet<String>,
     seek: SeekTrack,
@@ -884,7 +885,11 @@ impl App {
             }
             Msg::Gate(id, g) => self.gate_answer = Some((id, g)),
             Msg::LiveInfo(login, u) => self.rw.answer = Some((login, u)),
-            Msg::Failed(id, f) => self.failed = Some((id, f)),
+            Msg::Failed(id, f, watch_live) => {
+                if self.playing.as_ref().is_some_and(|c| c.id == id && matches!(c.kind, Kind::Video | Kind::Clip)) {
+                    self.failed = Some((id, f, watch_live));
+                }
+            }
             Msg::Recording(id, on) => {
                 if on {
                     crate::log("player: the broadcast still records: served with an end");
@@ -1051,6 +1056,15 @@ impl App {
             Act::SaveSignIn => {
                 self.screen = Screen::Home;
                 self.save_sign_in();
+            }
+            Act::WatchLive => {
+                if let Some(c) = self.playing.as_ref().filter(|c| c.kind == Kind::Video && !c.login.is_empty()) {
+                    let card = Card { kind: Kind::Stream, id: c.login.clone(), login: c.login.clone(), title: c.title.clone(), ..Default::default() };
+                    self.play_live(&card.id, player, catalog);
+                    self.playing = Some(card);
+                    self.screen = Screen::Player;
+                    self.start_overlay();
+                }
             }
             Act::Again | Act::Reload => {
                 if let Some(mut c) = self.playing.clone() {

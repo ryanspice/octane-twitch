@@ -156,7 +156,7 @@ impl App {
         self.playing_kind_live = false;
         // (the live stream passed the gate: its recording plays without asking again, as bolli's)
         self.gating = Gating::Open;
-        catalog.ask(Ask::PlayVideo(card.id.clone()));
+        catalog.ask(Ask::PlayVideo(card.id.clone(), None));
         self.seek = SeekTrack::new(recorded);
         self.muted.clear();
         self.in_muted = false;

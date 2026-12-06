@@ -198,6 +198,7 @@ impl App {
             self.back_to = self.screen;
         }
         player.prepare(&card.id);
+        self.failed = None;
         self.noted = None;
         self.vod_q.clear();
         self.vod_rec = false;
@@ -209,7 +210,11 @@ impl App {
         // The gate is asked first (the worker answers in order), the address meanwhile; it plays once the gate is passed.
         self.gating = Gating::Waiting(card.id.clone());
         catalog.ask(Ask::Gate(if card.kind == Kind::Clip { gate::Kind::Clip } else { gate::Kind::Vod }, card.id.clone()));
-        catalog.ask(if card.kind == Kind::Clip { Ask::PlayClip(card.id.clone()) } else { Ask::PlayVideo(card.id.clone()) });
+        catalog.ask(if card.kind == Kind::Clip {
+            Ask::PlayClip(card.id.clone())
+        } else {
+            Ask::PlayVideo(card.id.clone(), Some(card.login.clone()))
+        });
         self.seek = SeekTrack::new(card.length as f64);
         self.muted.clear();
         self.in_muted = false;
@@ -246,6 +251,7 @@ impl App {
     /// prefetches the session while the gate shows).
     pub(super) fn play_live(&mut self, login: &str, player: &mut Player, catalog: &Catalog) {
         self.play_ready = None;
+        self.failed = None;
         // (a stream left at 1080p for a 1440p's break: the next one starts at the quality chosen)
         if self.stalls.high_off.take().is_some() || self.stalls.high_stay {
             self.stalls.high_stay = false;
@@ -465,7 +471,7 @@ impl App {
     }
 
     /// What plays cannot play: Twitch's words for why (bolli player.ts failed).
-    pub(super) fn show_failure(&mut self, f: Failure, player: &mut Player) {
+    pub(super) fn show_failure(&mut self, f: Failure, watch_live: bool, player: &mut Player) {
         if self.recording_failed(player) {
             return;
         }
@@ -476,8 +482,17 @@ impl App {
             self.show_prompt(tr("This stream has ended."), &trf("{0} is offline now.", &[&name]), vec![(trf("Go to {0}'s profile", &[&name]), Act::Profile), (tr("Go to home").into(), Act::Home)]);
             return;
         }
-        let (title, lines, reload) = gate::failure_prompt(f, live, &name);
+        let (mut title, mut lines, reload) = gate::failure_prompt(f, live, &name);
         let mut buttons = Vec::new();
+        if watch_live {
+            if f == Failure::SubOnly {
+                lines.push("You can also try watching the live stream.".into());
+            } else {
+                title = "This broadcast is still live";
+                lines = vec!["The recording could not be played. You can watch the live stream now.".into()];
+            }
+            buttons.push(("Watch Live".into(), Act::WatchLive));
+        }
         if reload {
             buttons.push((tr("Reload").to_string(), Act::Reload));
         }

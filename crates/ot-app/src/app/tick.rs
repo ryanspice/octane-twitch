@@ -58,9 +58,9 @@ impl App {
             self.decide_gate(id, g, player);
         }
         // Kept while the gate shows: it is told once the gate is passed (no address follows a failure).
-        if let Some((id, f)) = self.failed.take_if(|_| !matches!(self.gating, Gating::Shown(_))) {
+        if let Some((id, f, watch_live)) = self.failed.take_if(|_| self.gating == Gating::Open) {
             if self.playing.as_ref().is_some_and(|c| c.id == id) && matches!(self.screen, Screen::Player | Screen::Ended) {
-                self.show_failure(f, player);
+                self.show_failure(f, watch_live, player);
             }
         }
         self.start_ready_video(player);
@@ -260,7 +260,7 @@ impl App {
                 // Live: why usher refused the channel (Subscribers Only…); a video's or clip's own failure comes from
                 // the worker (Msg::Failed) and replaces this one.
                 let f = if vod { Failure::Stream } else { gate::classify_error(&anyhow::anyhow!("{}", player.error), false) };
-                self.show_failure(f, player);
+                self.show_failure(f, false, player);
             }
             _ => {}
         }

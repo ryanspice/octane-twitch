@@ -107,7 +107,7 @@ impl App {
                     player.play(&key);
                 } else {
                     self.vod_rec = false;
-                    catalog.ask(Ask::PlayVideo(key.clone()));
+                    catalog.ask(Ask::PlayVideo(key.clone(), None));
                 }
                 crate::log(&format!("preview: {} {key}", if live { "live" } else { "video" }));
                 self.preview = Some(Preview { key, live, started: live, ..Default::default() });

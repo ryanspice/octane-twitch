@@ -67,6 +67,22 @@ pub fn get_text(a: &Agent, url: &str) -> anyhow::Result<String> {
     }
 }
 
+/// Fetch a signed HLS playlist. Usher's error body can echo the signed URL
+/// before the error code, so retain the code alone for classification and logs.
+pub fn get_hls(a: &Agent, url: &str) -> anyhow::Result<String> {
+    match a.get(url).call() {
+        Ok(r) => Ok(r.into_string()?),
+        Err(ureq::Error::Status(status, r)) => {
+            let mut body = String::new();
+            let _ = r.into_reader().take(64 * 1024).read_to_string(&mut body);
+            let code = crate::gate::usher_code(&body);
+            let code = (code.len() <= 64 && code.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_')).then_some(code).unwrap_or_default();
+            anyhow::bail!("HTTP {status}: {}", serde_json::json!({ "error_code": code }));
+        }
+        Err(e) => Err(sanitize_error(e)),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -87,5 +103,31 @@ mod tests {
         assert!(!msg.contains("SECRET_SIG"), "leaked sig in: {msg}");
         assert!(!msg.contains("nauth="), "leaked query key in: {msg}");
         assert!(msg.contains("usher.ttvnw.net/vod/1.m3u8") || msg.contains("Unknown Scheme"), "unexpected msg: {msg}");
+    }
+
+    #[test]
+    fn signed_hls_refusal_preserves_the_code_without_echoing_the_url() {
+        use std::io::Write;
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+            let mut request = [0; 8192];
+            assert!(stream.read(&mut request).unwrap() > 0);
+            let body = serde_json::json!([{
+                "url": format!("/vod/1.m3u8?nauth={}", "fixture_token".repeat(80)),
+                "error_code": "vod_manifest_restricted",
+            }]).to_string();
+            write!(stream, "HTTP/1.1 403 Forbidden\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+        });
+        let url = format!("http://{address}/vod/1.m3u8?nauth=fixture_token");
+        let error = get_hls(&agent("test"), &url).unwrap_err();
+        server.join().unwrap();
+        assert_eq!(crate::gate::classify_error(&error, false), crate::gate::Failure::SubOnly);
+        assert!(!error.to_string().contains("fixture_token"));
+        assert!(!error.to_string().contains("nauth"));
     }
 }

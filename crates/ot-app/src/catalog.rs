@@ -98,7 +98,8 @@ pub enum Msg {
     /// Twitch's content gate for what is about to play (its id); None when it could not be asked (it plays).
     Gate(String, Option<ot_core::gate::GateInfo>),
     /// A video or clip that cannot play, and why (bolli session.ts `classify`).
-    Failed(String, ot_core::gate::Failure),
+    /// The video refused playback, with an optional live alternative for the same recording.
+    Failed(String, ot_core::gate::Failure, bool),
     Error(String),
     /// A screen's list could not be had (bolli pager.ts): refused (Twitch answered no) or not (no answer: the
     /// network, Twitch's servers), which is asked again later.
@@ -169,7 +170,7 @@ fn ahead_key(a: &Ask) -> Option<String> {
     Some(match a {
         Ask::Channel(l) => format!("c:{l}"),
         Ask::ChannelRows(l) => format!("r:{l}"),
-        Ask::PlayVideo(id) => format!("v:{id}"),
+        Ask::PlayVideo(id, _) => format!("v:{id}"),
         Ask::PlayClip(s) => format!("k:{s}"),
         Ask::Category(n) => format!("g:{n}"),
         _ => return None,
@@ -193,8 +194,9 @@ pub enum Ask {
     Channel(String),
     ChannelRows(String),
     Following(u64),
-    /// The playback address of a video (id) or a clip (slug).
-    PlayVideo(String),
+    /// The playback address of a video. A foreground request also supplies the channel login.
+    PlayVideo(String, Option<String>),
+    /// The playback address of a clip (slug).
     PlayClip(String),
     /// Twitch's content gate before a playback (bolli player.ts: decided before anything of it plays).
     Gate(ot_core::gate::Kind, String),
@@ -418,7 +420,7 @@ impl Catalog {
                         Ask::Following(session) => following(&tw).map(|rows| Msg::Following(session, rows)),
                         Ask::LiveInfo(login) => Ok(Msg::LiveInfo(login.clone(), ot_core::vod::live_info(&tw, &login).ok())),
                         // A failure says why (Subscribers Only, Oh bummer…), never the URL: it has the token.
-                        Ask::PlayVideo(id) => match play_video(&tw, &id) {
+                        Ask::PlayVideo(id, login) => match play_video(&tw, &id) {
                             Ok((url, master)) => {
                                 // Its qualities first: the player starts at the one chosen.
                                 let vs = ot_core::hls::parse_master(&master, &url).into_iter().filter(|v| v.height > 0).map(|v| (v.name, v.height, v.uri)).collect();
@@ -435,7 +437,8 @@ impl Catalog {
                             }
                             Err((e, f)) => {
                                 crate::log(&format!("catalog: video {id}: {f:?}: {e:#}"));
-                                Ok(Msg::Failed(id, f))
+                                let watch_live = login.as_deref().is_some_and(|login| current_recording_unavailable(&tw, login, &id, f));
+                                Ok(Msg::Failed(id, f, watch_live))
                             }
                         },
                         Ask::PlayClip(slug) => {
@@ -455,7 +458,7 @@ impl Catalog {
                                     crate::log(&format!("catalog: clip {slug}: {e:#}"));
                                     // bolli session.ts: a clip with no file is gone.
                                     let f = if format!("{e:#}").contains("no clip file") { ot_core::gate::Failure::Offline } else { ot_core::gate::classify_error(&e, false) };
-                                    Ok(Msg::Failed(slug, f))
+                                    Ok(Msg::Failed(slug, f, false))
                                 }
                             }
                         }
@@ -712,7 +715,7 @@ fn play_video(tw: &Twitch, id: &str) -> Result<(String, String), (anyhow::Error,
         })?;
         let explained = ot_core::vodplay::token_refuses(&t);
         let url = ot_core::vodplay::vod_master_url(id, &t, false);
-        match tw.get(&url) {
+        match ot_core::http::get_hls(tw.agent(), &url) {
             Ok(text) => Ok((url, text)),
             Err(e) => {
                 let f = classify_error(&e, explained);
@@ -731,11 +734,21 @@ fn play_video(tw: &Twitch, id: &str) -> Result<(String, String), (anyhow::Error,
 fn muted(tw: &Twitch, master_url: &str, master: &str) -> (Vec<(f64, f64)>, Option<bool>) {
     let vs = ot_core::hls::parse_master(master, master_url);
     let Some(v) = ot_core::hls::pick(&vs, 1080) else { return (Vec::new(), None) };
-    match tw.get(&v.uri) {
+    match ot_core::http::get_hls(tw.agent(), &v.uri) {
         Ok(t) => (ot_core::hls::muted_ranges(&t), Some(!t.contains("#EXT-X-ENDLIST"))),
         Err(e) => {
             crate::log(&format!("catalog: a video's playlist: {e:#}"));
             (Vec::new(), None)
         }
     }
+}
+
+fn current_recording_unavailable(tw: &Twitch, login: &str, id: &str, failure: ot_core::gate::Failure) -> bool {
+    use ot_core::gate::Failure;
+    if login.is_empty() || !matches!(failure, Failure::Offline | Failure::Forbidden | Failure::SubOnly | Failure::Stream) {
+        return false;
+    }
+    ot_core::vod::live_info(tw, login).ok().flatten()
+        .and_then(|live| live.archive)
+        .is_some_and(|archive| archive.id == id)
 }
