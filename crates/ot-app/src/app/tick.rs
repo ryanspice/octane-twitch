@@ -63,28 +63,7 @@ impl App {
                 self.show_failure(f, player);
             }
         }
-        if let Some((_, url, hls)) = self.play_ready.take_if(|_| self.gating == Gating::Open) {
-            if url.is_empty() {
-                player.fail("An error occurred while playing this content");
-            } else if let Some(c) = &self.playing {
-                // bolli resume.ts: the place kept on the TV, else Twitch's, unless it is at the end.
-                let mut at = if c.kind == Kind::Video { vodplay::start_of(&self.resume, &c.id, c.position) as f64 } else { 0.0 };
-                if c.length > 0 && at + vodplay::RESUME_END_S >= c.length as f64 {
-                    at = 0.0;
-                }
-                // (a live stream rewound: its recording from just behind live)
-                if let Some(a) = self.rw.start_at.take() {
-                    at = a;
-                }
-                let url = if c.kind == Kind::Video && hls {
-                    self.vod_master = url.clone();
-                    self.vod_url(player)
-                } else {
-                    url
-                };
-                player.play_url(&url, hls, at);
-            }
-        }
+        self.start_ready_video(player);
         if !self.started {
             self.started = true;
             // Settings' Start Page and Remembered Quality (bolli start-page.ts, session.ts).
@@ -110,6 +89,32 @@ impl App {
         }
     }
 
+    fn start_ready_video(&mut self, player: &mut Player) {
+        let Some((id, url, hls)) = self.play_ready.take_if(|_| self.gating == Gating::Open) else { return };
+        let kind = if hls { Kind::Video } else { Kind::Clip };
+        let Some(c) = self.playing.as_ref().filter(|c| c.id == id && c.kind == kind) else { return };
+        if url.is_empty() {
+            player.fail("An error occurred while playing this content");
+            return;
+        }
+        // bolli resume.ts: the place kept on the TV, else Twitch's, unless it is at the end.
+        let mut at = if hls { vodplay::start_of(&self.resume, &c.id, c.position) as f64 } else { 0.0 };
+        if c.length > 0 && at + vodplay::RESUME_END_S >= c.length as f64 {
+            at = 0.0;
+        }
+        // (a live stream rewound: its recording from just behind live)
+        if let Some(a) = self.rw.start_at.take() {
+            at = a;
+        }
+        let url = if hls {
+            self.vod_master = url;
+            self.vod_url(player)
+        } else {
+            url
+        };
+        player.play_url(&url, hls, at);
+    }
+
     /// Watch time and points for the live stream playing, and the chat beside the player: live, or a past
     /// broadcast's replayed with it.
     fn tick_chat_watch(&mut self, player: &Player) {
@@ -126,7 +131,7 @@ impl App {
                     self.watch = account.as_ref().map(|(_, token)| Watch::start(&login, token.clone(), self.prefs.claim_points_bonus));
                 }
                 if let Some(w) = self.watch.as_mut() {
-                    w.playing.store(player.phase == Phase::Playing, std::sync::atomic::Ordering::Relaxed);
+                    w.playing.store(player.phase == Phase::Playing && !player.paused, std::sync::atomic::Ordering::Relaxed);
                     w.claim.store(self.prefs.claim_points_bonus, std::sync::atomic::Ordering::Relaxed);
                     if let Some(p) = w.tick() {
                         let ps = p.to_string();
@@ -226,7 +231,7 @@ impl App {
             self.kept_at = Instant::now();
             self.keep_position(player);
         }
-        if player.paused || self.compose.is_some() {
+        if player.paused || self.compose.is_some() || self.unf_box.is_some() {
             self.show_overlay();
         }
         if Instant::now() >= self.overlay_until {

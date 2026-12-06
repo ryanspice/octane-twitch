@@ -282,6 +282,7 @@ enum Hit {
     Profile(usize),
     Ov(OvBtn),
     Quality(usize),
+    Unfollow(usize),
     Setting(usize),
     /// The player's avatar.
     PlAvatar,
@@ -828,11 +829,8 @@ impl App {
             Msg::Update(r) => self.on_update(r),
             Msg::Home(rows) => {
                 self.list_answered();
-                if std::mem::take(&mut self.home_keep) {
-                    self.home.keep(rows);
-                } else {
-                    self.home.set(rows);
-                }
+                self.home_keep = false;
+                self.home.keep(rows);
                 self.loading = false;
                 self.error = None;
             }
@@ -1019,7 +1017,12 @@ impl App {
 
     fn show_prompt(&mut self, title: &str, line: &str, buttons: Vec<(String, Act)>) {
         let lines = if line.is_empty() { Vec::new() } else { vec![(line.to_string(), false)] };
-        self.prompt = Prompt { title: title.into(), lines, buttons, focus: 0, no_art: false };
+        self.enter_prompt(Prompt { title: title.into(), lines, buttons, focus: 0, no_art: false });
+    }
+
+    fn enter_prompt(&mut self, prompt: Prompt) {
+        self.close_chat_input();
+        self.prompt = prompt;
         self.screen = Screen::Ended;
     }
 
@@ -1181,7 +1184,7 @@ impl App {
     }
 
     /// Shows the player's overlay for five more seconds.
-    pub(super) fn show_overlay(&mut self) {
+    pub fn show_overlay(&mut self) {
         self.overlay_until = Instant::now() + Duration::from_secs(5);
     }
 
@@ -1198,6 +1201,27 @@ impl App {
 
     pub(crate) fn toast(&mut self, s: &str) {
         self.toast = Some(Toast { text: s.to_string(), until: Instant::now() + Duration::from_secs(4) });
+    }
+
+    pub fn enter_background(&mut self, player: &Player) {
+        self.clear_held_key();
+        self.stalls.wd.reset_for_channel();
+        if let Some(watch) = &self.watch {
+            watch.playing.store(false, std::sync::atomic::Ordering::Relaxed);
+        }
+        if let Some(chat) = &self.chat {
+            chat.set_position(player.position, false);
+        }
+        if self.playing.is_some() && player.phase == Phase::Playing {
+            self.keep_position(player);
+        }
+    }
+
+    /// A live chat worker may still be receiving lines. Keep its bounded history up to date.
+    pub fn drain_background_chat(&mut self) {
+        if let Some(chat) = &mut self.chat {
+            chat.tick();
+        }
     }
 
     /// The clear colour: the player screen lets the video plane show through.

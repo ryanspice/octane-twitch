@@ -64,6 +64,12 @@ pub(super) struct Hold {
 }
 
 impl App {
+    /// A physical key release may go to the next foreground app.
+    pub(super) fn clear_held_key(&mut self) {
+        self.hold.ok.up();
+        self.hold.pressed = None;
+    }
+
     /// A keydown from the remote (not the pointer, which presses at once): OK on a channel's tile waits for its
     /// release or the hold time; a latched OK's repeats are ignored.
     pub fn key_down(&mut self, k: Key, player: &mut Player, catalog: &Catalog) {
@@ -99,31 +105,43 @@ impl App {
         }
     }
 
-    /// A keyup: OK released before the hold time opens its tile, when its screen is still on top.
+    pub(super) fn cancel_tile_press(&mut self) {
+        if self.hold.pressed.take().is_some() {
+            self.hold.ok.latch();
+        }
+    }
+
+    /// A pointer or an arriving list can move focus while a physical OK is held.
+    pub(super) fn check_tile_press(&mut self) {
+        if let Some((card, screen, _)) = &self.hold.pressed {
+            if self.screen != *screen || !self.focused_card().is_some_and(|c| c.kind == card.kind && c.id == card.id) {
+                self.cancel_tile_press();
+            }
+        }
+    }
+
+    /// OK released before the hold time opens the tile if it still has focus.
     pub fn key_up(&mut self, k: Key, player: &mut Player, catalog: &Catalog) {
         if k != Key::Ok {
             return;
         }
+        self.check_tile_press();
         self.hold.ok.up();
-        if let Some((card, screen, _)) = self.hold.pressed.take() {
+        if let Some((card, _, _)) = self.hold.pressed.take() {
             crate::log(&format!("hold: OK released on {}: opens", card.login));
-            if screen == self.screen {
-                self.open(card, player, catalog);
-            }
+            self.open(card, player, catalog);
         }
     }
 
     /// Every frame: OK still down after the hold time opens the channel's menu; a menu open over another screen (one
     /// that took the top without a key) closes.
     pub(super) fn hold_tick(&mut self) {
-        if let Some((_, screen, since)) = &self.hold.pressed {
+        self.check_tile_press();
+        if let Some((_, _, since)) = &self.hold.pressed {
             if heldok::is_held(*since, crate::chat::now_ms()) {
-                let screen = *screen;
                 let (card, _, _) = self.hold.pressed.take().unwrap();
                 self.hold.ok.latch();
-                if screen == self.screen {
-                    self.show_menu(card);
-                }
+                self.show_menu(card);
             }
         }
         if self.hold.menu.as_ref().is_some_and(|m| m.over != self.screen) {

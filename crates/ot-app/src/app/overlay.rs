@@ -316,6 +316,7 @@ impl App {
                 let w = 300.0;
                 let x = bx + bw / 2.0 - w - 12.0 + i as f32 * (w + 24.0);
                 let y = by + bh - 90.0;
+                self.hit(x, y, w, 60.0, Hit::Unfollow(i));
                 if i == f {
                     glass::lglass_accent(g, x, y, w, 60.0, 30.0, 1.0, &acc);
                     t.draw_centered(g, label, x + w / 2.0, y + 16.0, 24, Weight::Bold, acc.fg);

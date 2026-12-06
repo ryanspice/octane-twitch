@@ -7,6 +7,9 @@ impl App {
     /// a click is OK on it; while playing a click is OK (the overlay's buttons are pressed where they are).
     pub fn pointer(&mut self, x: f32, y: f32, click: bool, player: &mut Player, catalog: &Catalog) {
         self.pointer_on = true;
+        if click {
+            self.cancel_tile_press();
+        }
         let hit = self.hits.borrow().iter().rev().find(|h| x >= h.0 && x < h.0 + h.2 && y >= h.1 && y < h.1 + h.3).map(|h| h.4);
         // The channel's menu takes the pointer while open; a favorite being moved goes by the keys only.
         if self.hold.menu.is_some() {
@@ -34,8 +37,17 @@ impl App {
                 ));
             }
             self.show_overlay();
+            if self.unf_box.is_some() {
+                if let Some(Hit::Unfollow(i)) = hit {
+                    self.unf_box = Some(i);
+                    if click {
+                        self.key(Key::Ok, player, catalog);
+                    }
+                }
+                return;
+            }
             match hit {
-                Some(Hit::Ov(b)) if shown && self.unf_box.is_none() => {
+                Some(Hit::Ov(b)) if shown => {
                     self.ov_btn = b;
                     self.ov_btn_set = true;
                     self.pl_focus = PlFocus::Btn;
@@ -43,7 +55,7 @@ impl App {
                         self.key(Key::Ok, player, catalog);
                     }
                 }
-                Some(Hit::PlAvatar) if shown && self.unf_box.is_none() => {
+                Some(Hit::PlAvatar) if shown => {
                     self.pl_focus = PlFocus::Avatar;
                     if click {
                         self.key(Key::Ok, player, catalog);
@@ -153,8 +165,9 @@ impl App {
                 self.in_menu = false;
                 self.menu_refresh = false;
             }
-            Hit::Ov(_) | Hit::Quality(_) | Hit::Back | Hit::PlAvatar | Hit::Track | Hit::SkipMuted | Hit::Hold(_) => {}
+            Hit::Ov(_) | Hit::Quality(_) | Hit::Unfollow(_) | Hit::Back | Hit::PlAvatar | Hit::Track | Hit::SkipMuted | Hit::Hold(_) => {}
         }
+        self.check_tile_press();
         if click {
             let prev = self.screen;
             self.key(if h == Hit::Back { Key::Back } else { Key::Ok }, player, catalog);
@@ -167,6 +180,7 @@ impl App {
 
     /// A wheel turn: rows up or down, as the arrows.
     pub fn wheel(&mut self, down: bool, player: &mut Player, catalog: &Catalog) {
+        self.cancel_tile_press();
         self.key(if down { Key::Down } else { Key::Up }, player, catalog);
     }
 }

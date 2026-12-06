@@ -76,12 +76,9 @@ pub struct Proxy {
     pub port: u16,
 }
 
-impl Proxy {
-    /// Binds 127.0.0.1:`port` and starts the refresher and the server threads.
-    pub fn start(tw: Twitch, port: u16, max_height: u32, log: Log) -> anyhow::Result<Proxy> {
-        let listener = TcpListener::bind(("127.0.0.1", port))?;
-        let port = listener.local_addr()?.port();
-        let state = Arc::new(Mutex::new(State {
+impl State {
+    fn new(max_height: u32) -> Self {
+        Self {
             session: None,
             playlist: String::new(),
             playlist_seq: 0,
@@ -110,7 +107,35 @@ impl Proxy {
             vod_recording: false,
             debug_log: None,
             debug_status: None,
-        }));
+        }
+    }
+
+    /// Discard all published state for the old live channel, even if the next lookup fails.
+    fn reset_live(&mut self, want: Option<String>) {
+        self.epoch += 1;
+        self.want = want;
+        self.session = None;
+        self.playlist.clear();
+        self.playlist_seq = 0;
+        self.last_publish = None;
+        self.last_status = None;
+        self.offline = false;
+        self.error = None;
+        self.in_break = false;
+        self.breaks = 0;
+        self.qualities.clear();
+        self.quality.clear();
+        self.inf.clear();
+        self.high = false;
+    }
+}
+
+impl Proxy {
+    /// Binds 127.0.0.1:`port` and starts the refresher and the server threads.
+    pub fn start(tw: Twitch, port: u16, max_height: u32, log: Log) -> anyhow::Result<Proxy> {
+        let listener = TcpListener::bind(("127.0.0.1", port))?;
+        let port = listener.local_addr()?.port();
+        let state = Arc::new(Mutex::new(State::new(max_height)));
         let agent = crate::http::agent(&tw.cfg.user_agent);
         let st = state.clone();
         let lg = log.clone();
@@ -143,35 +168,18 @@ impl Proxy {
     /// segments). Returns the generation before this switch.
     pub fn switch(&self, login: &str) -> u64 {
         let mut g = self.state.lock().unwrap();
-        g.want = Some(login.to_string());
-        g.playlist.clear();
-        g.playlist_seq = 0;
-        g.last_publish = None;
-        g.last_status = None;
-        g.offline = false;
-        g.error = None;
-        g.epoch += 1;
+        g.reset_live(Some(login.to_string()));
         g.generation
     }
 
-    /// Stop serving (leaving the player): no session, empty playlist.
     /// The account (None: signed out): a subscribers-only stream is asked again with it.
     pub fn set_auth(&self, token: Option<String>) {
         self.state.lock().unwrap().auth = token;
     }
 
+    /// Stop serving the current live channel when leaving the player.
     pub fn stop(&self) {
-        let mut g = self.state.lock().unwrap();
-        g.want = None;
-        g.session = None;
-        g.epoch += 1;
-        g.playlist.clear();
-        g.playlist_seq = 0;
-        g.last_publish = None;
-        g.last_status = None;
-        g.offline = false;
-        g.in_break = false;
-        g.error = None;
+        self.state.lock().unwrap().reset_live(None);
     }
 
     /// The tallest quality from the next switch on (the player switches again to apply it).
@@ -516,7 +524,7 @@ impl Proxy {
 
 #[cfg(test)]
 mod tests {
-    use super::{read_line_limited, Proxy};
+    use super::{read_line_limited, Proxy, State};
     use std::io::{BufReader, Read, Write};
     use std::net::TcpStream;
     use std::sync::Arc;
@@ -541,6 +549,47 @@ mod tests {
         let long = vec![b'A'; 100];
         let mut bad = BufReader::new(&long[..]);
         assert!(read_line_limited(&mut bad, &mut buf, 64).is_err());
+    }
+
+    #[test]
+    fn switching_or_stopping_discards_the_old_live_channel() {
+        let tw = crate::twitch::Twitch::new(Default::default(), None);
+        for next in [Some("next_channel"), None] {
+            let mut old = State::new(720);
+            old.session = Some(crate::live::LiveSession::new(&tw, "previous_channel", 720));
+            old.playlist = "previous playlist".into();
+            old.playlist_seq = 42;
+            old.last_publish = Some(std::time::Instant::now());
+            old.last_status = Some(serde_json::json!({"login": "previous_channel"}));
+            old.in_break = true;
+            old.breaks = 4;
+            old.offline = true;
+            old.error = Some("previous error".into());
+            old.qualities.push(("high".into(), 720));
+            old.quality = "high".into();
+            old.inf = "previous codecs".into();
+            old.high = true;
+            old.generation = 7;
+            let proxy = Proxy { state: Arc::new(std::sync::Mutex::new(old)), port: 0 };
+
+            if let Some(login) = next {
+                assert_eq!(proxy.switch(login), 7);
+            } else {
+                proxy.stop();
+            }
+            let state = proxy.state.lock().unwrap();
+            assert_eq!(state.want.as_deref(), next);
+            assert_eq!(state.epoch, 1);
+            assert_eq!(state.generation, 7);
+            assert_eq!(state.max_height, 720);
+            assert!(state.session.is_none());
+            assert!(state.playlist.is_empty() && state.playlist_seq == 0);
+            assert!(state.last_publish.is_none() && state.last_status.is_none());
+            assert!(!state.offline && state.error.is_none());
+            assert!(!state.in_break && state.breaks == 0);
+            assert!(state.qualities.is_empty() && state.quality.is_empty());
+            assert!(state.inf.is_empty() && !state.high);
+        }
     }
 
     #[test]

@@ -245,6 +245,7 @@ impl App {
     /// A live channel: its session is built at once and the picture waits for Twitch's content gate (bolli player.ts
     /// prefetches the session while the gate shows).
     pub(super) fn play_live(&mut self, login: &str, player: &mut Player, catalog: &Catalog) {
+        self.play_ready = None;
         // (a stream left at 1080p for a 1440p's break: the next one starts at the quality chosen)
         if self.stalls.high_off.take().is_some() || self.stalls.high_stay {
             self.stalls.high_stay = false;
@@ -460,8 +461,7 @@ impl App {
             })
             .collect();
         self.gating = Gating::Shown(login);
-        self.prompt = Prompt { title: m.title, lines, buttons, focus: 0, no_art: true };
-        self.screen = Screen::Ended;
+        self.enter_prompt(Prompt { title: m.title, lines, buttons, focus: 0, no_art: true });
     }
 
     /// What plays cannot play: Twitch's words for why (bolli player.ts failed).
@@ -482,14 +482,17 @@ impl App {
             buttons.push((tr("Reload").to_string(), Act::Reload));
         }
         buttons.push((tr("Go Back").to_string(), Act::Back));
-        self.prompt = Prompt { title: title.into(), lines: lines.into_iter().map(|l| (l, false)).collect(), buttons, focus: 0, no_art: false };
-        self.screen = Screen::Ended;
+        self.enter_prompt(Prompt { title: title.into(), lines: lines.into_iter().map(|l| (l, false)).collect(), buttons, focus: 0, no_art: false });
     }
 
-    pub(super) fn leave_player(&mut self, player: &mut Player) {
+    pub(super) fn close_chat_input(&mut self) {
         if self.compose.take().is_some() {
             unsafe { crate::ffi::SDL_StopTextInput() };
         }
+    }
+
+    pub(super) fn leave_player(&mut self, player: &mut Player) {
+        self.close_chat_input();
         self.keep_position(player);
         self.stalls.wd.reset_for_channel();
         self.rw.behind = None;

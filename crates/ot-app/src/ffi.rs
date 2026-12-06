@@ -7,6 +7,14 @@ pub const SDL_INIT_VIDEO: u32 = 0x20;
 pub const SDL_WINDOW_OPENGL: u32 = 0x2;
 pub const SDL_WINDOW_FULLSCREEN: u32 = 0x1;
 pub const SDL_QUIT: u32 = 0x100;
+pub const SDL_APP_WILLENTERBACKGROUND: u32 = 0x103;
+pub const SDL_APP_DIDENTERBACKGROUND: u32 = 0x104;
+pub const SDL_APP_DIDENTERFOREGROUND: u32 = 0x106;
+pub const SDL_WINDOWEVENT: u32 = 0x200;
+pub const SDL_WINDOWEVENT_SHOWN: u8 = 1;
+pub const SDL_WINDOWEVENT_HIDDEN: u8 = 2;
+pub const SDL_WINDOWEVENT_MINIMIZED: u8 = 7;
+pub const SDL_WINDOWEVENT_RESTORED: u8 = 9;
 pub const SDL_KEYDOWN: u32 = 0x300;
 pub const SDL_KEYUP: u32 = 0x301;
 pub const SDL_TEXTINPUT: u32 = 0x303;
@@ -34,6 +42,38 @@ pub struct SdlRect {
 /// SDL_Event is a 56-byte union; we read the type and the key fields by offset.
 #[repr(C, align(8))]
 pub struct SdlEvent(pub [u8; 56]);
+
+/// SDL-webOS reports app and window transitions together. Other SDL backends may report either.
+#[derive(Default)]
+pub struct Visibility {
+    app_background: bool,
+    window_hidden: bool,
+    window_minimized: bool,
+}
+
+impl Visibility {
+    pub fn active(&self) -> bool {
+        !(self.app_background || self.window_hidden || self.window_minimized)
+    }
+
+    /// Returns the new visibility only on a transition. Keyboard and mouse focus can change under TV overlays.
+    pub fn update(&mut self, ev: &SdlEvent) -> Option<bool> {
+        let was_active = self.active();
+        match ev.kind() {
+            SDL_APP_WILLENTERBACKGROUND | SDL_APP_DIDENTERBACKGROUND => self.app_background = true,
+            SDL_APP_DIDENTERFOREGROUND => self.app_background = false,
+            SDL_WINDOWEVENT => match ev.0[12] { // SDL_WindowEvent.event
+                SDL_WINDOWEVENT_SHOWN => self.window_hidden = false,
+                SDL_WINDOWEVENT_HIDDEN => self.window_hidden = true,
+                SDL_WINDOWEVENT_MINIMIZED => self.window_minimized = true,
+                SDL_WINDOWEVENT_RESTORED => self.window_minimized = false,
+                _ => {}
+            },
+            _ => {}
+        }
+        (self.active() != was_active).then(|| self.active())
+    }
+}
 
 impl SdlEvent {
     pub fn kind(&self) -> u32 {
