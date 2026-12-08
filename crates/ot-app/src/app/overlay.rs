@@ -103,7 +103,8 @@ impl App {
     }
 
     /// An arrow or OK with the overlay shown and focus off a video's track (bolli player.ts LINKS, as Twitch's TV app
-    /// moves it): Go Back above, the track under it, the avatar at the bottom left, the buttons at its right.
+    /// moves it): spatial order like a web page — Go Back at the top-left, down the left edge to the avatar and
+    /// the track, right across the buttons to the gear; from the track, Up to the gear and Down back to Go Back.
     pub(super) fn pl_key(&mut self, k: Key, player: &mut Player, catalog: &Catalog) {
         self.show_overlay();
         let btns = self.ov_buttons();
@@ -115,7 +116,11 @@ impl App {
         match (self.pl_focus, k) {
             // Down the left edge (Back, then the avatar, then the track), Right across to the buttons.
             (PlFocus::Back, Key::Down) => self.pl_focus = PlFocus::Avatar,
-            (PlFocus::Back, Key::Right) if !btns.is_empty() => self.pl_focus = PlFocus::Btn,
+            (PlFocus::Back, Key::Right) if !btns.is_empty() => {
+                self.pl_focus = PlFocus::Btn;
+                self.ov_btn = btns[0];
+                self.ov_btn_set = true;
+            }
             (PlFocus::Back, Key::Ok) => self.leave_player(player),
             // From the track: Up to the gear, Down to Go Back at the top.
             (PlFocus::Knob, Key::Up) => {
@@ -126,7 +131,11 @@ impl App {
             (PlFocus::Knob, Key::Down) => self.pl_focus = PlFocus::Back,
             (PlFocus::Avatar, Key::Up) => self.pl_focus = PlFocus::Back,
             (PlFocus::Avatar, Key::Down) => self.pl_focus = PlFocus::Knob,
-            (PlFocus::Avatar, Key::Right) if !btns.is_empty() => self.pl_focus = PlFocus::Btn,
+            (PlFocus::Avatar, Key::Right) if !btns.is_empty() => {
+                self.pl_focus = PlFocus::Btn;
+                self.ov_btn = btns[0];
+                self.ov_btn_set = true;
+            }
             (PlFocus::Avatar, Key::Ok) => {
                 // The profile details open over the video (like Options): playback carries on
                 // underneath, and closing them (Back) returns straight to the video, no reload.
@@ -137,7 +146,8 @@ impl App {
                 catalog.ask(Ask::Channel(login));
                 self.screen = Screen::PlayerProfile;
             }
-            (PlFocus::Btn, Key::Up) => self.pl_focus = PlFocus::Knob,
+            (PlFocus::Btn, Key::Down) => self.pl_focus = PlFocus::Knob,
+            (PlFocus::Btn, Key::Up) => self.pl_focus = PlFocus::Back,
             (PlFocus::Btn, Key::Left) if at == 0 => self.pl_focus = PlFocus::Avatar,
             (PlFocus::Btn, Key::Left) => self.ov_btn = btns[at - 1],
             (PlFocus::Btn, Key::Right) if at + 1 < btns.len() => self.ov_btn = btns[at + 1],

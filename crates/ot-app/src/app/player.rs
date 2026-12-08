@@ -22,7 +22,7 @@ impl App {
         }
         match k {
             Key::Up | Key::Down if !shown => self.show_overlay(),
-            Key::Up | Key::Down if self.seek.pending.is_none() => self.pl_key(k, player, catalog),
+            Key::Up | Key::Down => self.pl_key(k, player, catalog),
             Key::Left | Key::Right | Key::Rewind | Key::FastForward => {
                 self.pl_focus = PlFocus::Knob;
                 if player.duration > 0.0 {
@@ -84,7 +84,6 @@ impl App {
             }
             Key::Back if shown && !player.paused => self.overlay_until = Instant::now(),
             Key::Back => self.leave_player(player),
-            _ => self.show_overlay(),
         }
     }
 
