@@ -92,7 +92,7 @@ impl App {
             self.draw_pl_avatar(g, t, img, LEFT, H - 262.0, 104.0, true);
             let tx = LEFT + 128.0;
             let text_w = (left - LEFT - 32.0 - 128.0).min(1500.0);
-            if self.text_backgrounds_on() {
+            if self.text_backgrounds_on() && !self.lg_plus() {
                 g.rrect(tx - 14.0, y - 28.0, text_w + 28.0, 172.0, 12.0, rgba(8, 8, 14, 150));
             }
             let name = self.pl_channel.as_ref().map(|p| p.display_name.clone()).unwrap_or_else(|| c.id.clone());
