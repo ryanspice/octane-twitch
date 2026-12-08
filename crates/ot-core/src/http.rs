@@ -6,6 +6,9 @@ use std::time::Duration;
 pub type Agent = ureq::Agent;
 
 const MAX_BYTES: u64 = 16 * 1024 * 1024;
+/// Cap for text fetches (playlists, GQL): live/VOD playlists are KB-scale;
+/// anything past this is truncated garbage or a hostile response.
+const MAX_TEXT_BYTES: u64 = 1024 * 1024;
 
 pub fn strip_query(url: &str) -> &str {
     url.split('?').next().unwrap_or(url)
@@ -62,7 +65,12 @@ pub fn get_bytes(a: &Agent, url: &str) -> anyhow::Result<Vec<u8>> {
 
 pub fn get_text(a: &Agent, url: &str) -> anyhow::Result<String> {
     match a.get(url).call() {
-        Ok(r) => Ok(r.into_string()?),
+        Ok(r) => {
+            let mut v = Vec::new();
+            r.into_reader().take(MAX_TEXT_BYTES + 1).read_to_end(&mut v)?;
+            anyhow::ensure!(v.len() as u64 <= MAX_TEXT_BYTES, "response exceeds {MAX_TEXT_BYTES} bytes");
+            Ok(String::from_utf8_lossy(&v).into_owned())
+        }
         Err(e) => Err(sanitize_error(e)),
     }
 }

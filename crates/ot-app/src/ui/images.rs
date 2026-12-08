@@ -76,6 +76,16 @@ pub struct Images {
     t0: Instant,
 }
 
+/// Pixel budget for a still before decode: above this the decoder's full
+/// RGBA raster alone would spike the TV's memory (finding: decode after cap).
+const STILL_MAX_PIXELS: u64 = 24 * 1024 * 1024;
+/// Frame pixel budget for animations; the sheet is at most 2048x2048 anyway.
+const ANIM_MAX_PIXELS: u64 = 8 * 1024 * 1024;
+
+fn header_dimensions(b: &[u8]) -> Option<(u32, u32)> {
+    image::ImageReader::new(std::io::Cursor::new(b)).with_guessed_format().ok()?.into_dimensions().ok()
+}
+
 fn is_animated(b: &[u8]) -> bool {
     if b.starts_with(b"GIF8") {
         return true;
@@ -87,11 +97,26 @@ fn is_animated(b: &[u8]) -> bool {
 /// The frames of an animated picture as one sheet, or None (then it is decoded as a still).
 fn decode_anim(b: &[u8]) -> Option<Decoded> {
     let cur = std::io::Cursor::new(b);
-    let frames: Vec<image::Frame> = if b.starts_with(b"GIF8") {
-        image::codecs::gif::GifDecoder::new(cur).ok()?.into_frames().take(MAX_READ).collect::<Result<_, _>>().ok()?
+    let mut iter = if b.starts_with(b"GIF8") {
+        image::codecs::gif::GifDecoder::new(cur).ok()?.into_frames()
     } else {
-        image::codecs::webp::WebPDecoder::new(cur).ok()?.into_frames().take(MAX_READ).collect::<Result<_, _>>().ok()?
+        image::codecs::webp::WebPDecoder::new(cur).ok()?.into_frames()
     };
+    // Stream frames one at a time and discard oversized ones on arrival;
+    // never materialise up to MAX_READ full-size frames at once.
+    let mut frames: Vec<image::Frame> = Vec::new();
+    while frames.len() < MAX_READ {
+        match iter.next() {
+            Some(Ok(f)) => {
+                let (w, h) = f.buffer().dimensions();
+                if (w as u64) * (h as u64) > ANIM_MAX_PIXELS {
+                    return None; // fall back to a still (itself budget-checked)
+                }
+                frames.push(f);
+            }
+            Some(Err(_)) | None => break,
+        }
+    }
     // More than MAX_FRAMES: every step-th frame, shown for the time of the ones it stands for (the loop keeps its length).
     let ms_of = |f: &image::Frame| {
         let (n, d) = f.delay().numer_denom_ms();
@@ -139,6 +164,11 @@ fn decode(b: &[u8]) -> Option<Decoded> {
     if is_animated(b) {
         if let Some(d) = decode_anim(b) {
             return Some(d);
+        }
+    }
+    if let Some((w, h)) = header_dimensions(b) {
+        if (w as u64) * (h as u64) > STILL_MAX_PIXELS {
+            return None; // refuse the giant raster instead of allocating it
         }
     }
     let im = image::load_from_memory(b).ok()?;
