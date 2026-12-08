@@ -6,13 +6,15 @@
 use crate::catalog::{self, Ask, Card, Catalog, Kind, Msg, Row};
 use crate::chat::{ChatPanel, Look};
 use crate::chatlayout::Rect;
-use crate::prefs::{Language, Prefs, QualityPref, StartPage};
+use crate::prefs::{Language, Prefs, QualityPref, StartPage, UiTheme};
 use crate::watch::Watch;
 use crate::player::{Phase, Player};
 use crate::signin::{self, SignIn};
 use crate::ui::gfx::{alpha, rgba, Color, Gfx, H, W};
 use crate::ui::icons::{Icon, Icons};
+use crate::ui::glass::GlassBackdrop;
 use crate::ui::images::Images;
+use crate::ui::orbs::{OrbPush, Orbs};
 use crate::ui::palette::{Accent, AccentTheme};
 use crate::ui::theme::{self, BG, LIVE, MUTED, SURFACE, SURFACE_HI, TEXT};
 use crate::ui::text::{Text, Weight};
@@ -145,6 +147,7 @@ enum Set {
     Profile,
     StartPage,
     Accent,
+    Theme,
     Language,
     Mature,
     Quality,
@@ -162,10 +165,11 @@ enum Set {
     Updates,
     Version,
 }
-const SETTINGS: [Set; 19] = [
+const SETTINGS: [Set; 20] = [
     Set::Profile,
     Set::StartPage,
     Set::Accent,
+    Set::Theme,
     Set::Language,
     Set::WatchHistory,
     Set::ClearHistory,
@@ -517,6 +521,9 @@ pub struct App {
     // Following
     following: Rows,
     following_refresh: ot_core::follow::FollowingRefresh,
+    /// The Original theme's ambient orbs and their blurred-backdrop bake (unused in the LG theme).
+    orbs: Orbs,
+    glass_bg: GlassBackdrop,
     /// The screen last drawn: arriving at a list screen again fetches its rows' preview pictures anew (draw).
     drawn_screen: Screen,
     /// Preview pictures a fresh list answer asks to fetch again (let go in `draw`, which owns the pictures).
@@ -640,6 +647,8 @@ pub struct App {
     auth_token: Option<String>,
     qmenu: Option<usize>,
     qpick: Option<u32>,
+    /// Remembered "Auto (max)": no fixed height, always the best available (and no stall step-down).
+    qauto_max: bool,
     pub quit: bool,
     upd: update::Upd,
 }
@@ -709,6 +718,8 @@ impl App {
             prompt: Prompt::default(),
             following: Rows::default(),
             following_refresh: Default::default(),
+            orbs: Orbs::new(),
+            glass_bg: GlassBackdrop::new(),
             drawn_screen: Screen::Home,
             refresh_images: Vec::new(),
             ch_rows: Rows::default(),
@@ -785,6 +796,7 @@ impl App {
             auth_token,
             qmenu: None,
             qpick: None,
+            qauto_max: false,
             chat_on,
             quit: false,
             upd: Default::default(),
@@ -1176,6 +1188,11 @@ impl App {
         }
     }
 
+    /// Settings › Theme: the Original liquid-glass look instead of the LG minimal one.
+    pub(super) fn original_theme(&self) -> bool {
+        self.prefs.ui_theme == UiTheme::Original
+    }
+
     pub(super) fn refresh_home(&mut self, catalog: &Catalog) {
         if self.loading {
             return;
@@ -1191,6 +1208,9 @@ impl App {
         self.in_menu = false;
         self.menu_refresh = false;
         self.home_keep = false;
+        if self.original_theme() {
+            self.orbs.push(if i >= prev { OrbPush::TabRight } else { OrbPush::TabLeft }, 0.85);
+        }
         let menu = self.menu_items();
         if i == menu.len() {
             self.screen = Screen::Settings;
@@ -1308,7 +1328,14 @@ impl App {
         if matches!(self.screen, Screen::Category | Screen::Channel | Screen::SignIn) {
             self.hit(56.0, 34.0, 180.0, 60.0, Hit::Back);
         }
-        self.sync_theme(img);
+        g.original_theme = self.original_theme();
+        let acc = self.accent.cur;
+        g.theme_acc = acc.acc;
+        g.theme_acc2 = acc.acc2;
+        g.theme_fg = acc.fg;
+        g.glass_tex = self.glass_bg.tex_id();
+        g.now_s = self.time_s;
+        self.sync_theme(g, img);
         match self.screen {
             Screen::Home => self.draw_home(g, t, img),
             Screen::Browse => self.draw_browse(g, t, img),

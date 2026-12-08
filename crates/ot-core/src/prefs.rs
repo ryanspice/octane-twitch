@@ -41,6 +41,23 @@ impl Language {
     }
 }
 
+/// The app's look (Settings › Theme): the flat LG webOS minimalism, or the original liquid-glass theme.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum UiTheme {
+    #[default]
+    Lg,
+    Original,
+}
+
+impl UiTheme {
+    pub const ALL: &'static [Self] = &[Self::Lg, Self::Original];
+
+    pub fn step(self, delta: isize) -> Self {
+        cycle(Self::ALL, self, delta)
+    }
+}
+
 /// Screen opened on app startup (`views/start-page.ts`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -102,6 +119,22 @@ impl HistoryMode {
 pub struct QualityPref {
     pub height: u32,
     pub fps: u32,
+}
+
+impl QualityPref {
+    /// Height sentinel for remembered "Auto (max)": always the best quality the stream offers, ignoring
+    /// the run's stall ceiling. (`u32::MAX` needs no schema change and survives `sanitize`, which only
+    /// clears a height of 0.)
+    pub const AUTO_MAX_HEIGHT: u32 = u32::MAX;
+
+    /// The remembered choice "Auto (max)".
+    pub fn auto_max() -> Self {
+        Self { height: Self::AUTO_MAX_HEIGHT, fps: 0 }
+    }
+
+    pub fn is_auto_max(self) -> bool {
+        self.height == Self::AUTO_MAX_HEIGHT
+    }
 }
 
 /// Chat placement when shown beside the video (`chat/prefs.ts` `chatSide`).
@@ -370,9 +403,11 @@ pub struct Prefs {
     /// A key of [`ACCENTS`]: `"dynamic"` or one fixed colour.
     pub accent: String,
     pub language: Language,
+    /// The app's look (default: the LG minimal theme).
+    pub ui_theme: UiTheme,
 
     // ---- Playback ----
-    /// Remembered starting quality (`None` = Auto).
+    /// Remembered starting quality (`None` = Auto; a height of [`QualityPref::AUTO_MAX_HEIGHT`] = Auto (max)).
     pub remembered_quality: Option<QualityPref>,
     /// Show a brief toast when a commercial break is skipped (bolli default: `true`).
     pub ads_notice: bool,
@@ -426,6 +461,7 @@ impl Default for Prefs {
             history_mode: HistoryMode::Favorites,
             accent: "dynamic".into(),
             language: Language::System,
+            ui_theme: UiTheme::Lg,
 
             remembered_quality: None,
             ads_notice: true,
@@ -495,6 +531,7 @@ impl Prefs {
             field!(history_mode);
             field!(accent);
             field!(language);
+            field!(ui_theme);
             field!(remembered_quality);
             field!(ads_notice);
             field!(mature_warning);
@@ -720,6 +757,33 @@ mod tests {
         assert!(!loaded.ads_notice);
         assert_eq!(loaded.chat_fade_secs, 30);
         assert_eq!(loaded.accent, "teal");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn theme_and_auto_max_quality_roundtrip() {
+        let dir = temp_dir("theme-quality");
+        fs::create_dir_all(&dir).unwrap();
+        let mut p = Prefs::default();
+        assert_eq!(p.ui_theme, UiTheme::Lg);
+        p.ui_theme = UiTheme::Original;
+        p.remembered_quality = Some(QualityPref::auto_max());
+        p.save(&dir).unwrap();
+        let loaded = Prefs::load(&dir);
+        assert_eq!(loaded.ui_theme, UiTheme::Original);
+        assert_eq!(loaded.remembered_quality, Some(QualityPref::auto_max()));
+        assert!(loaded.remembered_quality.is_some_and(|q| q.is_auto_max()));
+
+        // An unknown theme value falls back to the default without discarding the rest.
+        fs::write(
+            Prefs::path(&dir),
+            r#"{"ui_theme":"neon","ads_notice":false,"remembered_quality":{"height":4294967295,"fps":0}}"#,
+        )
+        .unwrap();
+        let loaded = Prefs::load(&dir);
+        assert_eq!(loaded.ui_theme, UiTheme::Lg);
+        assert!(!loaded.ads_notice);
+        assert_eq!(loaded.remembered_quality, Some(QualityPref::auto_max()));
         let _ = fs::remove_dir_all(&dir);
     }
 }

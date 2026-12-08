@@ -75,7 +75,11 @@ impl App {
                 let (qs, _) = self.quality_list(player);
                 crate::log(&format!("quality menu: {} qualities", qs.len()));
                 if !qs.is_empty() {
-                    let at = self.qpick.and_then(|h| qs.iter().position(|q| q.1 == h)).map(|i| i + 1).unwrap_or(0);
+                    let at = if self.qauto_max {
+                        1
+                    } else {
+                        self.qpick.and_then(|h| qs.iter().position(|q| q.1 == h)).map(|i| i + 2).unwrap_or(0)
+                    };
                     self.qmenu = Some(at);
                 }
             }
@@ -164,17 +168,33 @@ impl App {
         let (qs, _) = self.quality_list(player);
         match k {
             Key::Up => self.qmenu = Some(f.saturating_sub(1)),
-            Key::Down => self.qmenu = Some((f + 1).min(qs.len())),
+            Key::Down => self.qmenu = Some((f + 1).min(qs.len() + 1)),
             Key::Ok => {
-                self.qpick = if f == 0 { None } else { qs.get(f - 1).map(|q| q.1) };
+                // Menu rows: Auto, Auto (max), then each quality best first.
+                match f {
+                    0 => {
+                        self.qpick = None;
+                        self.qauto_max = false;
+                        self.prefs.remembered_quality = None;
+                    }
+                    1 => {
+                        self.qpick = None;
+                        self.qauto_max = true;
+                        self.prefs.remembered_quality = Some(QualityPref::auto_max());
+                    }
+                    _ => {
+                        self.qauto_max = false;
+                        self.qpick = qs.get(f - 2).map(|q| q.1);
+                        self.prefs.remembered_quality = self.qpick.map(|h| QualityPref { height: h, fps: 0 });
+                    }
+                }
                 // bolli session.ts: the choice is remembered for the next streams (Settings forgets it).
-                self.prefs.remembered_quality = self.qpick.map(|h| QualityPref { height: h, fps: 0 });
                 let _ = self.prefs.save(&self.data_dir);
                 if let Some(c) = self.playing.clone() {
                     if c.kind == Kind::Stream {
                         self.stalls.high_off = None;
                         self.stalls.high_stay = false;
-                        player.proxy.set_max_height(self.qpick.or(self.stalls.cap).unwrap_or(1080));
+                        player.proxy.set_max_height(self.effective_max_height());
                         player.play(&c.id);
                     } else {
                         let url = self.vod_url(player);
@@ -195,7 +215,7 @@ impl App {
             OvBtn::Full => OvLook::Text(tr("Watch Full Video").to_string()),
             OvBtn::Options => OvLook::Icon(Icon::Gear),
             OvBtn::Follow => OvLook::Text(if self.pl_follow.as_ref().is_some_and(|f| f.1) { tr("Unfollow") } else { tr("Follow") }.to_string()),
-            OvBtn::Quality => OvLook::Text(if self.qpick.is_none() { tr("Auto").to_string() } else { playing_q.to_string() }),
+            OvBtn::Quality => OvLook::Text(if self.qpick.is_none() && !self.qauto_max { tr("Auto").to_string() } else { playing_q.to_string() }),
             OvBtn::Chat => OvLook::Icon(if self.chat.is_some() { Icon::ChatOff } else { Icon::Chat }),
             OvBtn::Say => OvLook::Text(tr("Chat").to_string()),
         }
@@ -280,9 +300,10 @@ impl App {
         if let Some(f) = self.qmenu {
             let (qs, playing_q) = self.quality_list(player);
             let mut items = vec![if playing_q == "Auto" { tr("Auto").to_string() } else { trf("Auto ({0})", &[&playing_q]) }];
-            if self.qpick.is_some() || self.playing.as_ref().is_some_and(|c| c.kind != Kind::Stream) {
+            if self.qpick.is_some() || self.qauto_max || self.playing.as_ref().is_some_and(|c| c.kind != Kind::Stream) {
                 items[0] = tr("Auto").into();
             }
+            items.push(tr("Auto (max)").into());
             items.extend(qs.iter().map(|q| q.0.clone()));
             let (mw, rh) = (340.0, 58.0);
             let mh = items.len() as f32 * rh + 16.0;
@@ -294,7 +315,11 @@ impl App {
                 if i == f {
                     g.rrect(mx + 8.0, y, mw - 16.0, rh, 12.0, acc.acc);
                 }
-                let picked = if i == 0 { self.qpick.is_none() } else { self.qpick == qs.get(i - 1).map(|q| q.1) };
+                let picked = match i {
+                    0 => self.qpick.is_none() && !self.qauto_max,
+                    1 => self.qauto_max,
+                    _ => self.qpick == qs.get(i - 2).map(|q| q.1),
+                };
                 if picked {
                     g.circle(mx + 34.0, y + rh / 2.0, 6.0, if i == f { acc.fg } else { acc.acc });
                 }

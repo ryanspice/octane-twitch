@@ -1,14 +1,22 @@
-//! LG webOS minimalism theme tokens and flat primitives.
+//! LG webOS minimalism theme tokens and flat primitives (the default look, Settings › Theme).
 //!
 //! The look follows current webOS TV screens: dark neutral matte surfaces, restrained chrome,
 //! modest corner radii, muted secondary text, and the user's accent colour (see
-//! [`super::palette`]) reserved for focus, LIVE and playback state. There is no glass, blur,
-//! glare or ambient-orb layer any more: every helper below is one or two flat `Shape` quads,
-//! which batch into a single draw call and cost far less fill than the layered translucent
-//! pills they replace. Colours live here (`BG`, `SURFACE`, …); screens draw with the helpers.
+//! [`super::palette`]) reserved for focus, LIVE and playback state. Every helper below is one or
+//! two flat `Shape` quads, which batch into a single draw call and cost far less fill than the
+//! layered translucent pills they replace. When the Original theme is selected, the same helpers
+//! dispatch to the liquid-glass primitives in [`super::glass`] instead (the app hands the current
+//! theme and accent over on `Gfx` each frame), and the ambient orbs return. Colours live here
+//! (`BG`, `SURFACE`, …); screens draw with the helpers.
 
 use super::gfx::{alpha, rgba, Color, Gfx};
+use super::glass;
 use super::palette::Accent;
+
+/// The current accent as the original glass helpers take it (carried on `Gfx` for the frame).
+fn glass_accent(g: &Gfx) -> Accent {
+    Accent { acc: g.theme_acc, acc2: g.theme_acc2, acc3: g.theme_acc, acc_d: g.theme_acc, fg: g.theme_fg }
+}
 
 /// Window background: near-black neutral (the clear colour on every non-player screen).
 pub const BG: Color = rgba(10, 10, 12, 255);
@@ -36,10 +44,16 @@ pub const CARD_R: f32 = 12.0;
 /// Modest corner radius for buttons and panels.
 pub const RADIUS: f32 = 12.0;
 
-/// A flat panel in the given colour with a 1-unit hairline border.
+/// A flat panel in the given colour with a 1-unit hairline border (in the Original theme, the frosted
+/// liquid-glass shell in the same colour).
 pub fn panel_color(g: &mut Gfx, x: f32, y: f32, w: f32, h: f32, r: f32, c: Color) {
-    g.rrect(x, y, w, h, r, c);
-    g.ring(x, y, w, h, r, 1.0, BORDER);
+    if g.original_theme {
+        let a = glass_accent(g);
+        glass::lglass_shell(g, x, y, w, h, r, c, 1.0, &a, 0.5);
+    } else {
+        g.rrect(x, y, w, h, r, c);
+        g.ring(x, y, w, h, r, 1.0, BORDER);
+    }
 }
 
 /// A flat matte panel ([`SURFACE`]).
@@ -52,9 +66,14 @@ pub fn panel_overlay(g: &mut Gfx, x: f32, y: f32, w: f32, h: f32, r: f32) {
     panel_color(g, x, y, w, h, r, OVERLAY);
 }
 
-/// A focused button: one flat accent fill, nothing layered over it.
+/// A focused button: one flat accent fill, nothing layered over it (in the Original theme, the lit
+/// liquid-glass accent pill).
 pub fn accent_fill(g: &mut Gfx, x: f32, y: f32, w: f32, h: f32, r: f32, accent: &Accent) {
-    g.rrect(x, y, w, h, r, accent.acc);
+    if g.original_theme {
+        glass::lglass_accent(g, x, y, w, h, r, 1.0, accent);
+    } else {
+        g.rrect(x, y, w, h, r, accent.acc);
+    }
 }
 
 /// The thin crisp focus ring (accent, just outside the box; no glow, no shadow).
@@ -65,6 +84,10 @@ pub fn focus_ring(g: &mut Gfx, x: f32, y: f32, w: f32, h: f32, r: f32, accent: &
 /// The sliding top-menu pill: the same gentle stretch as the old elastic pill, as one flat fill
 /// at `a` opacity (the pill fades in and out as menu focus comes and goes).
 pub fn nav_pill(g: &mut Gfx, x: f32, y: f32, w: f32, h: f32, stretch: f32, a: f32, accent: &Accent) {
+    if g.original_theme {
+        glass::lglass_nav_pill(g, g.glass_tex, x, y, w, h, stretch, 0.0, a, g.now_s, accent);
+        return;
+    }
     let sw = w * (1.0 + 0.20 * stretch);
     let sh = h * (1.0 - 0.10 * stretch);
     let px = x + (w - sw) * 0.5;
@@ -72,9 +95,15 @@ pub fn nav_pill(g: &mut Gfx, x: f32, y: f32, w: f32, h: f32, stretch: f32, a: f3
     g.rrect(px, py, sw, sh, (sh * 0.5).min(RADIUS + 4.0), alpha(accent.acc, a));
 }
 
-/// A small flat badge on artwork (LIVE, counts, durations): one fill, no border or pulse.
+/// A small flat badge on artwork (LIVE, counts, durations): one fill, no border or pulse (in the Original
+/// theme, the frosted glass shell).
 pub fn chip(g: &mut Gfx, x: f32, y: f32, w: f32, h: f32, c: Color) {
-    g.rrect(x, y, w, h, 6.0, c);
+    if g.original_theme {
+        let a = glass_accent(g);
+        glass::lglass_shell(g, x, y, w, h, 6.0, c, 1.0, &a, 0.5);
+    } else {
+        g.rrect(x, y, w, h, 6.0, c);
+    }
 }
 
 /// Clean geometric magnifying-glass icon drawn with SDF primitives.

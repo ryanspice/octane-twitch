@@ -173,6 +173,9 @@ impl App {
         }
 
         let acc = self.accent.cur;
+        if self.original_theme() {
+            self.orbs.draw(g, 0.95, &acc);
+        }
 
         // Heading with a flat accent magnifier badge.
         theme::accent_fill(g, LEFT, 148.0, 58.0, 58.0, theme::RADIUS, &acc);

@@ -34,6 +34,17 @@ impl App {
         self.time_s += dt;
         self.lift = (self.lift + dt * 7.5).min(1.0);
         self.accent.tick(dt);
+        if self.original_theme() {
+            let orb_layout = match self.screen {
+                Screen::Browse | Screen::Search => 1,
+                _ => 0,
+            };
+            let orb_spread = match self.screen {
+                Screen::SignIn | Screen::Profile => 1.35,
+                _ => 1.0,
+            };
+            self.orbs.step(dt, orb_layout, orb_spread);
+        }
         if let Some(cs) = self.chatset.as_mut() {
             cs.tick();
         }
@@ -59,8 +70,14 @@ impl App {
             self.started = true;
             // Settings' Start Page and Remembered Quality (bolli start-page.ts, session.ts).
             if let Some(q) = self.prefs.remembered_quality {
-                self.qpick = Some(q.height);
-                player.proxy.set_max_height(q.height);
+                if q.is_auto_max() {
+                    // Auto (max): no fixed height; the proxy ceiling is lifted entirely.
+                    self.qauto_max = true;
+                    player.proxy.set_max_height(u32::MAX);
+                } else {
+                    self.qpick = Some(q.height);
+                    player.proxy.set_max_height(q.height);
+                }
             }
             if self.screen == Screen::Home {
                 match self.prefs.start_page {

@@ -16,6 +16,17 @@ impl App {
             self.pointer_on = false;
         }
         self.lift = 0.0;
+        if self.original_theme() {
+            let orb_k = match k {
+                Key::Left | Key::Rewind => OrbPush::Left,
+                Key::Right | Key::FastForward => OrbPush::Right,
+                Key::Up => OrbPush::Up,
+                Key::Down => OrbPush::Down,
+                Key::Ok | Key::Play | Key::Pause | Key::PlayPause => OrbPush::Ok,
+                Key::Back => OrbPush::Back,
+            };
+            self.orbs.push(orb_k, 0.55);
+        }
 
         if self.hold_key(k, player, catalog) {
             return;

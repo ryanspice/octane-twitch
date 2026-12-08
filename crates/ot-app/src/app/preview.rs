@@ -220,7 +220,7 @@ impl App {
         if p.live {
             if self.stalls.high_off.take().is_some() || self.stalls.high_stay {
                 self.stalls.high_stay = false;
-                player.proxy.set_max_height(self.qpick.or(self.stalls.cap).unwrap_or(1080));
+                player.proxy.set_max_height(self.effective_max_height());
             }
             self.rewind_open(&login, catalog);
         }

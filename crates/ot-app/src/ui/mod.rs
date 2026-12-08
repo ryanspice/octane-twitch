@@ -4,8 +4,10 @@
 //! image loader (`images.rs`).
 
 pub mod gfx;
+pub mod glass;
 pub use ot_core::emoji;
 pub mod icons;
+pub mod orbs;
 pub mod images;
 pub mod palette;
 pub mod text;

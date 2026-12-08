@@ -165,6 +165,9 @@ impl App {
     }
 
     pub(super) fn open(&mut self, card: Card, player: &mut Player, catalog: &Catalog) {
+        if self.original_theme() {
+            self.orbs.push(OrbPush::Ok, 1.0);
+        }
         match card.kind {
             Kind::Stream => {
                 self.back_to = self.screen;
@@ -254,7 +257,7 @@ impl App {
         // (a stream left at 1080p for a 1440p's break: the next one starts at the quality chosen)
         if self.stalls.high_off.take().is_some() || self.stalls.high_stay {
             self.stalls.high_stay = false;
-            player.proxy.set_max_height(self.qpick.or(self.stalls.cap).unwrap_or(1080));
+            player.proxy.set_max_height(self.effective_max_height());
         }
         self.stalls.wd.reset_for_channel();
         player.play(login);
@@ -292,13 +295,27 @@ impl App {
         }
     }
 
+    /// The proxy ceiling for what plays: the remembered pick, else the run's stall ceiling, else 1080p —
+    /// except Auto (max), which lifts it entirely and ignores the stall ceiling.
+    pub(super) fn effective_max_height(&self) -> u32 {
+        if self.qauto_max {
+            u32::MAX
+        } else {
+            self.qpick.or(self.stalls.cap).unwrap_or(1080)
+        }
+    }
+
     /// The qualities of what plays, best first (name, height), and the name of the one playing.
     pub(super) fn quality_list(&self, player: &Player) -> (Vec<(String, u32)>, String) {
         if self.playing.as_ref().is_some_and(|c| c.kind == Kind::Stream) {
             return player.proxy.qualities();
         }
         let qs: Vec<(String, u32)> = self.vod_q.iter().map(|q| (q.0.clone(), q.1)).collect();
-        let now = self.qpick.and_then(|h| self.vod_q.iter().find(|q| q.1 <= h)).map(|q| q.0.clone()).unwrap_or_else(|| "Auto".into());
+        let now = if self.qauto_max {
+            self.vod_q.first().map(|q| q.0.clone()).unwrap_or_else(|| "Auto".into())
+        } else {
+            self.qpick.and_then(|h| self.vod_q.iter().find(|q| q.1 <= h)).map(|q| q.0.clone()).unwrap_or_else(|| "Auto".into())
+        };
         (qs, now)
     }
 
@@ -306,8 +323,12 @@ impl App {
     /// One still recording plays a quality's own playlist through the local proxy, which adds its end (Auto: the
     /// best).
     pub(super) fn vod_url(&self, player: &Player) -> String {
-        // (Auto: the best, or under the run's ceiling after stalls)
-        let pick = self.qpick.or(self.stalls.cap).and_then(|h| self.vod_q.iter().find(|q| q.1 <= h));
+        // (Auto: the best, or under the run's ceiling after stalls; Auto (max): always the best)
+        let pick = if self.qauto_max {
+            self.vod_q.first()
+        } else {
+            self.qpick.or(self.stalls.cap).and_then(|h| self.vod_q.iter().find(|q| q.1 <= h))
+        };
         if self.vod_rec {
             if let Some(q) = pick.or(self.vod_q.first()) {
                 return player.proxy.vod_url(&q.2);
@@ -515,5 +536,8 @@ impl App {
         }
         self.screen = self.back_to;
         self.playing = None;
+        if self.original_theme() {
+            self.orbs.push(OrbPush::Back, 1.0);
+        }
     }
 }

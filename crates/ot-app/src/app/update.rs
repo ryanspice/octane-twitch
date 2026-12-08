@@ -277,6 +277,9 @@ impl App {
     /// What's new: the version's points (Up and Down scroll), the Ko-fi line and its code, Continue.
     pub(super) fn draw_news(&self, g: &mut Gfx, t: &mut Text) {
         let acc = self.accent.cur;
+        if self.original_theme() {
+            self.orbs.draw(g, 0.95, &acc);
+        }
         let (px, py, pw, ph) = (150.0, 80.0, W - 300.0, H - 160.0);
         theme::panel_color(g, px, py, pw, ph, 16.0, theme::OVERLAY);
         let tx = px + 80.0;

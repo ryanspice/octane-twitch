@@ -185,6 +185,9 @@ impl App {
     /// The player's options page (bolli options.ts): Go Back alone over full-width rows.
     pub(super) fn draw_options(&mut self, g: &mut Gfx, t: &mut Text) {
         let acc = self.accent.cur;
+        if self.original_theme() {
+            self.orbs.draw(g, 0.95, &acc);
+        }
         if self.opt_focus.is_none() {
             theme::accent_fill(g, 56.0, 38.0, 174.0, 54.0, theme::RADIUS, &acc);
             t.draw_centered(g, tr("‹  Go Back"), 56.0 + 87.0, 51.0, 24, Weight::Bold, acc.fg);
@@ -214,6 +217,9 @@ impl App {
     /// Twitch's QR pages (bolli qr.ts): a title, its line and the address, the code at the right.
     pub(super) fn draw_qr_page(&mut self, g: &mut Gfx, t: &mut Text) {
         let acc = self.accent.cur;
+        if self.original_theme() {
+            self.orbs.draw(g, 0.95, &acc);
+        }
         theme::accent_fill(g, 56.0, 38.0, 174.0, 54.0, theme::RADIUS, &acc);
         t.draw_centered(g, tr("‹  Go Back"), 56.0 + 87.0, 51.0, 24, Weight::Bold, acc.fg);
         let Some((title, text, url, qr)) = &self.qr_page else { return };
@@ -239,6 +245,9 @@ impl App {
     /// bolli not-interested.ts: "Are you sure?" with Go Back and Yes, I'm sure.
     pub(super) fn draw_not_interested(&mut self, g: &mut Gfx, t: &mut Text) {
         let acc = self.accent.cur;
+        if self.original_theme() {
+            self.orbs.draw(g, 0.95, &acc);
+        }
         let name = self.pl_channel.as_ref().map(|c| c.display_name.clone()).unwrap_or_default();
         t.draw_centered(g, tr("Are you sure?"), W / 2.0, 400.0, 52, Weight::Bold, TEXT);
         t.draw_centered(g, &trf("We will no longer recommend content by {0} to you.", &[&name]), W / 2.0, 480.0, 28, Weight::Regular, MUTED);

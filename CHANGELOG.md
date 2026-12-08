@@ -15,6 +15,11 @@ ongoing recording refuses to play), plus row preview pictures refreshing when re
   pages, Favorites, History, the player overlay, prompts and Settings).
 - 4K: the app renders at the display's native resolution up to 3840×2160 (1080p fallback), with text rasterised at
   the surface resolution so it stays crisp, in the same 1920×1080 layout as before.
+- Quality: a remembered "Auto (max)" choice (quality menu, and Settings › Remembered Quality with Left/Right)
+  always pushes the best quality the stream offers and never steps down after stalls; the stall ceiling and the
+  1440p ad-break drop still apply under plain Auto.
+- Settings › Theme switches between the LG Minimal look and the original liquid-glass look (frosted panels,
+  ambient orbs, glow), in the same layout.
 
 ## [0.4.0]
 

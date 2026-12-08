@@ -69,13 +69,31 @@ impl App {
                 self.prefs.start_page = STARTS[(i + d).rem_euclid(STARTS.len() as isize) as usize];
             }
             Set::Accent if matches!(k, Key::Left | Key::Right) => self.prefs.step_accent(if k == Key::Left { -1 } else { 1 }),
+            Set::Theme if flip => {
+                self.prefs.ui_theme = self.prefs.ui_theme.step(if k == Key::Left { -1 } else { 1 });
+            }
             Set::Language if flip => {
                 self.prefs.language = self.prefs.language.step(if k == Key::Left { -1 } else { 1 });
                 self.apply_lang();
             }
+            Set::Quality if matches!(k, Key::Left | Key::Right) => {
+                // Cycle Auto, Auto (max), and the remembered height when there is one.
+                let old = self.prefs.remembered_quality;
+                let mut options = vec![None, Some(QualityPref::auto_max())];
+                if let Some(q) = old.filter(|q| !q.is_auto_max()) {
+                    options.push(Some(q));
+                }
+                let i = options.iter().position(|o| *o == old).unwrap_or(0) as isize;
+                let d = if k == Key::Left { -1 } else { 1 };
+                let next = options[(i + d).rem_euclid(options.len() as isize) as usize];
+                self.prefs.remembered_quality = next;
+                self.qauto_max = next.is_some_and(|q| q.is_auto_max());
+                self.qpick = next.and_then(|q| (!q.is_auto_max()).then_some(q.height));
+            }
             Set::Quality if k == Key::Ok => {
                 self.prefs.remembered_quality = None;
                 self.qpick = None;
+                self.qauto_max = false;
             }
             Set::Mature if flip => self.prefs.mature_warning = !self.prefs.mature_warning,
             Set::AdsNotice if flip => self.prefs.ads_notice = !self.prefs.ads_notice,
@@ -164,6 +182,10 @@ impl App {
                     trf("Every screen keeps {0}, whatever is in focus.", &[name])
                 })
             }
+            Set::Theme => match self.prefs.ui_theme {
+                UiTheme::Lg => (tr("Theme"), tr("LG Minimal").into(), tr("The flat minimal look: matte surfaces, thin focus ring.").into()),
+                UiTheme::Original => (tr("Theme"), tr("Original").into(), tr("The liquid-glass look: frosted panels, ambient orbs and glow.").into()),
+            },
             Set::Language => {
                 let val = match self.prefs.language {
                     Language::System => match self.sys_lang {
@@ -177,6 +199,7 @@ impl App {
             }
             Set::Quality => match self.prefs.remembered_quality {
                 None => (tr("Remembered Quality"), tr("Auto").into(), tr("New streams start at Auto: no quality is remembered.").into()),
+                Some(q) if q.is_auto_max() => (tr("Remembered Quality"), tr("Auto (max)").into(), tr("New streams start at the best quality available, even after stalls. OK forgets it: they start at Auto.").into()),
                 Some(q) => {
                     let h = q.height.to_string();
                     (tr("Remembered Quality"), format!("{h}p"), trf("New streams start at {0}p. OK forgets it: they start at Auto.", &[&h]))
@@ -253,6 +276,9 @@ impl App {
 
     pub(super) fn draw_settings(&mut self, g: &mut Gfx, t: &mut Text) {
         let acc = self.accent.cur;
+        if self.original_theme() {
+            self.orbs.draw(g, 0.95, &acc);
+        }
         t.draw(g, tr("Settings"), LEFT, 150.0, 52, Weight::Bold, TEXT);
         let (rh, top) = (104.0, 240.0);
         let scroll = (self.set_focus as f32 - 5.0).max(0.0) * rh;

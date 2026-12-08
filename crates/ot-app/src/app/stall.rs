@@ -148,7 +148,7 @@ impl App {
                     crate::log("high: the break is over: back to the 1440p");
                     self.stalls.high_off = None;
                     self.stalls.high_back = Some(Instant::now());
-                    player.proxy.set_max_height(self.qpick.or(self.stalls.cap).unwrap_or(1080));
+                    player.proxy.set_max_height(self.effective_max_height());
                     player.play(&login);
                 }
             }
@@ -156,8 +156,11 @@ impl App {
         }
     }
 
-    /// Auto one quality below the one playing, for the rest of the run.
+    /// Auto one quality below the one playing, for the rest of the run. (Auto (max) never steps down.)
     fn step_down(&mut self, player: &mut Player) -> bool {
+        if self.qauto_max {
+            return false;
+        }
         let live = self.playing.as_ref().is_some_and(|c| c.kind == Kind::Stream);
         let heights: Vec<u32> = if live {
             player.proxy.qualities().0.iter().map(|q| q.1).collect()

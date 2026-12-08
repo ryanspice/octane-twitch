@@ -40,8 +40,9 @@ impl App {
         }
     }
 
-    /// Updates the dynamic cover-art accent (or holds Settings' fixed one) and the backdrop crossfade.
-    pub(super) fn sync_theme(&mut self, img: &mut Images) {
+    /// Updates the dynamic cover-art accent (or holds Settings' fixed one), the backdrop crossfade, and
+    /// (in the Original theme) bakes the blurred liquid-glass backdrop the glass panels refract.
+    pub(super) fn sync_theme(&mut self, g: &mut Gfx, img: &mut Images) {
         // Settings' fixed Accent Color (Stremio Origin `fixed_accent`) holds on every screen.
         let fixed = self.prefs.accent_index();
         if fixed > 0 {
@@ -77,26 +78,44 @@ impl App {
                 self.bg_fade = 0.0;
             }
         }
+
+        if self.original_theme() {
+            let hero_tex_ref = if !self.bg_cur.is_empty() {
+                img.get(&self.bg_cur)
+            } else if !self.bg_prev.is_empty() {
+                img.get(&self.bg_prev)
+            } else {
+                None
+            };
+            let acc = self.accent.cur;
+            self.glass_bg.update(g, hero_tex_ref, &self.orbs, &acc, BG, self.time_s);
+        }
     }
 
-    /// The full-bleed crossfading backdrop, muted by one flat scrim so it stays a calm
-    /// background for the hero text and rows (no vignette layer, no ambient orbs).
+    /// The full-bleed crossfading backdrop: muted by one flat scrim in the LG theme, brighter with the
+    /// smooth oval vignette and breathing ambient orbs in the Original theme.
     pub(super) fn draw_backdrop(&self, g: &mut Gfx, img: &mut Images) {
         let k = ease(self.bg_fade);
         let has_prev = !self.bg_prev.is_empty();
         let has_cur = !self.bg_cur.is_empty();
+        let a0 = if self.original_theme() { 0.86 } else { 0.62 };
         if has_prev && (!has_cur || k < 0.999) {
-            let a = if has_cur { 0.62 } else { 0.62 * (1.0 - k) };
+            let a = if has_cur { a0 } else { a0 * (1.0 - k) };
             if let Some(tex) = img.get(&self.bg_prev) {
                 g.image(tex, 0.0, 0.0, W, H, 0.0, alpha(0xffff_ffff, a));
             }
         }
         if has_cur {
             if let Some(tex) = img.get(&self.bg_cur) {
-                g.image(tex, 0.0, 0.0, W, H, 0.0, alpha(0xffff_ffff, 0.62 * k));
+                g.image(tex, 0.0, 0.0, W, H, 0.0, alpha(0xffff_ffff, a0 * k));
             }
         }
-        if has_prev || has_cur {
+        if self.original_theme() {
+            if has_prev || has_cur {
+                g.draw_vignette(false, BG);
+            }
+            self.orbs.draw(g, 0.85, &self.accent.cur);
+        } else if has_prev || has_cur {
             g.rect(0.0, 0.0, W, H, rgba(10, 10, 12, 105));
         }
     }
@@ -478,6 +497,15 @@ impl App {
         // Browse is a dense 8-column portrait poster wall on the flat background (the
         // posters carry it; no stretched full-screen art behind them). The focused
         // category still sets the accent colour via sync_theme.
+        if self.original_theme() {
+            // The blurred ambient wash from the focused category's cover art, behind the poster wall.
+            let btex = self.glass_bg.tex_id();
+            if btex != 0 {
+                g.image_uv_id(btex, 0.0, 0.0, W, H, 0.0, alpha(0xffff_ffff, 0.62), [0.0, 1.0, 1.0, 0.0]);
+                g.draw_vignette(false, BG);
+            }
+            self.orbs.draw(g, 0.88, &self.accent.cur);
+        }
         if self.browse.is_empty() {
             self.draw_menu(g, t);
             if self.failed_shown() {
@@ -690,6 +718,9 @@ impl App {
 
     pub(super) fn draw_signin(&self, g: &mut Gfx, t: &mut Text) {
         let acc = self.accent.cur;
+        if self.original_theme() {
+            self.orbs.draw(g, 1.05, &acc);
+        }
 
         theme::panel(g, 56.0, 34.0, 152.0, 52.0, theme::RADIUS);
         t.draw_centered(g, tr("‹  Back"), 56.0 + 76.0, 46.0, 24, Weight::Bold, TEXT);
@@ -730,6 +761,9 @@ impl App {
 
     pub(super) fn draw_profile(&mut self, g: &mut Gfx, t: &mut Text) {
         let acc = self.accent.cur;
+        if self.original_theme() {
+            self.orbs.draw(g, 0.95, &acc);
+        }
 
         t.draw(g, tr("Your Profile"), LEFT, 176.0, 52, Weight::Bold, TEXT);
         if let Some(a) = &self.account {
