@@ -157,10 +157,16 @@ impl Upstream {
         Ok(hls::parse_master(&master, &master_url))
     }
 
+    /// Backup sessions re-resolve twice as eagerly as main: a session that
+    /// drew a stitched preroll can flip clean on the next token, and the
+    /// fetch error path (url=None) covers expiry.
+    const BACKUP_STALL: Duration = Duration::from_secs(6);
+
     /// The segments not handed out before (oldest first). The URL is only asked again on an error or
     /// a stall: a periodic re-resolve would draw a fresh preroll each time.
     pub fn fetch_new(&mut self, tw: &Twitch, login: &str) -> anyhow::Result<Vec<Segment>> {
-        if self.last_new.is_some_and(|t| t.elapsed() > STALL) {
+        let stall = if self.high { STALL } else { Self::BACKUP_STALL };
+        if self.last_new.is_some_and(|t| t.elapsed() > stall) {
             self.url = None; // no new segment for several target durations
             self.last_new = None;
         }
@@ -414,7 +420,7 @@ mod tests {
         let tw = crate::twitch::Twitch::new(Default::default(), None);
         let mut s = super::LiveSession::new(&tw, "ch", 1080);
         let n = s.backups.len();
-        assert_eq!(n, 7);
+        assert_eq!(n, tw.cfg.backup.len());
         assert_eq!(s.backup_at, 0);
         // Every rotated-to way must resolve fresh (no warm stitched session reuse).
         s.backups[1].url = Some("warm".into());
