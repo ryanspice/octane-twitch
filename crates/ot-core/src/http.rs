@@ -65,6 +65,19 @@ pub fn agent(user_agent: &str) -> Agent {
         .build()
 }
 
+/// Short-budget agent for backup fetches: a slow backup resolve must never
+/// gate main-playlist publication (Neon #6 / DS-latency F5).
+pub fn agent_fast(user_agent: &str) -> Agent {
+    ureq::AgentBuilder::new()
+        .user_agent(user_agent)
+        .timeout_connect(Duration::from_millis(900))
+        .timeout_read(Duration::from_millis(1500))
+        .timeout_write(Duration::from_millis(900))
+        .max_idle_connections_per_host(2)
+        .redirects(3)
+        .build()
+}
+
 /// A capped read of a response body (Status errors included): returns at
 /// most cap+1 bytes and rejects anything larger.
 pub fn capped_text(r: ureq::Response, cap: u64) -> anyhow::Result<String> {

@@ -12,6 +12,7 @@ const USHER: &str = "https://usher.ttvnw.net";
 pub struct Twitch {
     pub cfg: Config,
     agent: Agent,
+    fast_agent: Agent,
     device_id: String,
     /// OAuth token of the signed-in account (None: guest).
     pub auth: Option<String>,
@@ -45,7 +46,13 @@ pub struct LiveStream {
 impl Twitch {
     pub fn new(cfg: Config, device_id: Option<String>) -> Twitch {
         let agent = http::agent(&cfg.user_agent);
-        Twitch { cfg, agent, device_id: device_id.unwrap_or_else(|| random_id(32)), auth: None }
+        let fast_agent = http::agent_fast(&cfg.user_agent);
+        Twitch { cfg, agent, fast_agent, device_id: device_id.unwrap_or_else(|| random_id(32)), auth: None }
+    }
+
+    /// Short-budget agent for backup fetches (never gates main publication).
+    pub fn fast_agent(&self) -> &Agent {
+        &self.fast_agent
     }
 
     pub fn device_id(&self) -> &str {
@@ -170,6 +177,11 @@ impl Twitch {
 
     pub fn get(&self, url: &str) -> anyhow::Result<String> {
         http::get_text(&self.agent, url)
+    }
+
+    /// Short-budget GET for backup upstreams (see fast_agent).
+    pub fn get_fast(&self, url: &str) -> anyhow::Result<String> {
+        http::get_text(&self.fast_agent, url)
     }
 }
 
