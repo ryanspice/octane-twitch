@@ -6,7 +6,7 @@
 use crate::catalog::{self, Ask, Card, Catalog, Kind, Msg, Row};
 use crate::chat::{ChatPanel, Look};
 use crate::chatlayout::Rect;
-use crate::prefs::{Backgrounds, Language, Prefs, QualityPref, StartPage, UiTheme};
+use crate::prefs::{Backgrounds, Language, PointsPos, Prefs, QualityPref, StartPage, UiTheme};
 use crate::watch::Watch;
 use crate::player::{Phase, Player};
 use crate::signin::{self, SignIn};
@@ -149,6 +149,7 @@ enum Set {
     Accent,
     Theme,
     BackgroundAnimation,
+    PointsPos,
     Language,
     Mature,
     Quality,
@@ -166,12 +167,13 @@ enum Set {
     Updates,
     Version,
 }
-const SETTINGS: [Set; 21] = [
+const SETTINGS: [Set; 22] = [
     Set::Profile,
     Set::StartPage,
     Set::Accent,
     Set::Theme,
     Set::BackgroundAnimation,
+    Set::PointsPos,
     Set::Language,
     Set::WatchHistory,
     Set::ClearHistory,
@@ -1209,6 +1211,16 @@ impl App {
     /// Settings › Backgrounds: Enhanced brings the full backdrop picture and vignette in every theme.
     pub(super) fn enhanced_backgrounds(&self) -> bool {
         self.prefs.backgrounds == Backgrounds::Enhanced
+    }
+
+    /// Settings › Channel Points, resolved: an explicit choice sticks across themes; Theme default
+    /// follows the theme (beside the viewers in LG Minimal +, a chip elsewhere).
+    pub(super) fn points_beside_viewers(&self) -> bool {
+        match self.prefs.points_pos {
+            PointsPos::Chip => false,
+            PointsPos::BesideViewers => true,
+            PointsPos::ThemeDefault => self.lg_plus(),
+        }
     }
 
     pub(super) fn refresh_home(&mut self, catalog: &Catalog) {

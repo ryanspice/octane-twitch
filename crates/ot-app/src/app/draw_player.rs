@@ -76,7 +76,7 @@ impl App {
                 self.draw_pl_avatar(g, t, img, LEFT, H - 262.0, 104.0, false);
                 self.draw_track(g, t, &c, player, vr, left - LEFT - 32.0 - 128.0);
                 self.draw_ov_menus(g, t, player, vr, H - 274.0);
-                if self.pl_focus == PlFocus::Avatar {
+                if self.pl_focus == PlFocus::Avatar && !self.lg_plus() {
                     self.draw_pl_bubble(g, t, LEFT, H - 262.0 - 110.0);
                 }
                 return;
@@ -104,6 +104,11 @@ impl App {
             if c.viewers > 0 {
                 parts.push(catalog::viewers(c.viewers));
             }
+            if self.points_beside_viewers() {
+                if let Some(b) = self.watch.as_ref().and_then(|w| w.balance) {
+                    parts.push(trf("{0} points", &[&catalog::count(b)]));
+                }
+            }
             let line = t.fit(&parts.into_iter().filter(|p| !p.is_empty()).collect::<Vec<_>>().join("  •  "), 24, Weight::Regular, text_w);
             t.draw(g, &line, tx, y + 94.0, 24, Weight::Regular, MUTED);
             let (bx, by, bw) = (LEFT, H - 96.0, vr - 2.0 * LEFT - 150.0);
@@ -116,19 +121,21 @@ impl App {
                 t.draw_centered(g, &el, bx + bw, by + 22.0, 22, Weight::Bold, TEXT);
                 t.draw(g, &el, bx + bw + 28.0, by - 12.0, 24, Weight::Bold, TEXT);
             }
-            // The viewer's channel points (signed in).
-            if let Some(b) = self.watch.as_ref().and_then(|w| w.balance) {
-                let label = trf("{0} points", &[&catalog::count(b)]);
-                let pw = t.measure(&label, 22, Weight::Bold) + 48.0;
-                let (px, py) = (LEFT, H - 120.0 - 70.0 - 260.0);
-                if self.lg_plus() {
-                    g.ring(px, py, pw, 40.0, 6.0, 1.0, theme::BORDER);
-                } else {
-                    theme::chip(g, px, py, pw, 40.0, theme::CHIP);
+            // The viewer's channel points (signed in), as a chip unless they sit beside the viewers.
+            if !self.points_beside_viewers() {
+                if let Some(b) = self.watch.as_ref().and_then(|w| w.balance) {
+                    let label = trf("{0} points", &[&catalog::count(b)]);
+                    let pw = t.measure(&label, 22, Weight::Bold) + 48.0;
+                    let (px, py) = (LEFT, H - 120.0 - 70.0 - 260.0);
+                    if self.lg_plus() {
+                        g.ring(px, py, pw, 40.0, 6.0, 1.0, theme::BORDER);
+                    } else {
+                        theme::chip(g, px, py, pw, 40.0, theme::CHIP);
+                    }
+                    t.draw(g, &label, px + 18.0, py + 8.0, 22, Weight::Bold, TEXT);
                 }
-                t.draw(g, &label, px + 18.0, py + 8.0, 22, Weight::Bold, TEXT);
             }
-            if self.pl_focus == PlFocus::Avatar {
+            if self.pl_focus == PlFocus::Avatar && !self.lg_plus() {
                 self.draw_pl_bubble(g, t, LEFT, if up_row { btn_y - 110.0 } else { H - 262.0 - 110.0 });
             }
             if let Some((text, kb)) = &self.compose {

@@ -115,8 +115,13 @@ impl App {
         match (self.pl_focus, k) {
             (PlFocus::Back, Key::Down) => self.pl_focus = PlFocus::Knob,
             (PlFocus::Back, Key::Ok) => self.leave_player(player),
-            (PlFocus::Knob, Key::Up) => self.pl_focus = PlFocus::Back,
-            (PlFocus::Knob, Key::Down) => self.pl_focus = PlFocus::Avatar,
+            // From the track: Up to the gear, Down to Go Back at the top.
+            (PlFocus::Knob, Key::Up) => {
+                self.pl_focus = PlFocus::Btn;
+                self.ov_btn = OvBtn::Options;
+                self.ov_btn_set = true;
+            }
+            (PlFocus::Knob, Key::Down) => self.pl_focus = PlFocus::Back,
             (PlFocus::Avatar, Key::Up) => self.pl_focus = PlFocus::Knob,
             (PlFocus::Avatar, Key::Right) if !btns.is_empty() => self.pl_focus = PlFocus::Btn,
             (PlFocus::Avatar, Key::Ok) => {

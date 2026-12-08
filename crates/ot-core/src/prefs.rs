@@ -81,6 +81,26 @@ impl Backgrounds {
     }
 }
 
+/// Where the channel-points balance shows in the player (Settings › Channel Points): as a chip of
+/// its own, beside the viewer count, or whichever the selected theme defaults to (a chip, except in
+/// LG Minimal + where it sits beside the viewers) until the viewer picks one explicitly.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum PointsPos {
+    #[default]
+    ThemeDefault,
+    Chip,
+    BesideViewers,
+}
+
+impl PointsPos {
+    pub const ALL: &'static [Self] = &[Self::ThemeDefault, Self::Chip, Self::BesideViewers];
+
+    pub fn step(self, delta: isize) -> Self {
+        cycle(Self::ALL, self, delta)
+    }
+}
+
 /// Screen opened on app startup (`views/start-page.ts`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -473,6 +493,8 @@ pub struct Prefs {
     pub extra_notices: bool,
     /// Auto-claim channel points bonus while watching signed in (bolli default: `true`).
     pub claim_points_bonus: bool,
+    /// Where the channel-points balance shows (default: following the theme).
+    pub points_pos: PointsPos,
 
     // ---- Favorites ----
     pub favorites_live_row: bool,
@@ -517,6 +539,7 @@ impl Default for Prefs {
             extra_notices: true,
             // bolli's default is on; here it waits for the viewer to switch it on (it acts on their account).
             claim_points_bonus: false,
+            points_pos: PointsPos::ThemeDefault,
 
             favorites_live_row: true,
             favorites_all_row: true,
@@ -589,6 +612,7 @@ impl Prefs {
             field!(chat_emotes_word);
             field!(extra_notices);
             field!(claim_points_bonus);
+            field!(points_pos);
             field!(favorites_live_row);
             field!(favorites_all_row);
             p
@@ -808,11 +832,16 @@ mod tests {
         assert_eq!(UiTheme::Original.step(1), UiTheme::Lg);
         p.ui_theme = UiTheme::LgPlus;
         p.backgrounds = Backgrounds::Enhanced;
+        assert_eq!(p.points_pos, PointsPos::ThemeDefault);
+        assert_eq!(PointsPos::ThemeDefault.step(1), PointsPos::Chip);
+        assert_eq!(PointsPos::Chip.step(1), PointsPos::BesideViewers);
+        p.points_pos = PointsPos::BesideViewers;
         p.remembered_quality = Some(QualityPref::auto_max());
         p.save(&dir).unwrap();
         let loaded = Prefs::load(&dir);
         assert_eq!(loaded.ui_theme, UiTheme::LgPlus);
         assert_eq!(loaded.backgrounds, Backgrounds::Enhanced);
+        assert_eq!(loaded.points_pos, PointsPos::BesideViewers);
         assert_eq!(loaded.remembered_quality, Some(QualityPref::auto_max()));
         assert!(loaded.remembered_quality.is_some_and(|q| q.is_auto_max()));
 

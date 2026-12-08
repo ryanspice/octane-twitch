@@ -22,6 +22,12 @@ ongoing recording refuses to play), plus row preview pictures refreshing when re
   ambient orbs, glow), in the same layout. LG Minimal + goes further: no backdrop picture, tile, bar or row
   backgrounds, the logo mark without the wordmark or its panel, and no account panel — the clock takes its place
   (highlight it and OK opens Settings).
+- LG Minimal + player: loading is bare text, the Ad-free badge is accent-coloured text with no fill, the overlay
+  buttons, clock and points are outline-only, Go Back is a transparent highlighted arrow with no text, the gear
+  sits right of the chat buttons, and Unfollow left the player (it stays on the channel page popup). From the
+  scrub bar, Up goes to the gear and Down to Go Back. Settings › Channel Points chooses where the points balance
+  shows (chip or beside the viewer count); Theme default follows the theme (beside the viewers in LG Minimal +)
+  until changed explicitly.
 - Settings › Backgrounds (under Theme) is Off, On or Enhanced, independent of the theme so it stays as set when
   switching between LG Minimal, LG Minimal + and Original: Off is a flat background, On is the ambient moving
   light alone, and Enhanced adds the full backdrop picture and vignette as authored by the selected theme. (The

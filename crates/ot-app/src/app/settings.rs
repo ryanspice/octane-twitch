@@ -75,6 +75,9 @@ impl App {
             Set::BackgroundAnimation if flip => {
                 self.prefs.backgrounds = self.prefs.backgrounds.step(if k == Key::Left { -1 } else { 1 });
             }
+            Set::PointsPos if flip => {
+                self.prefs.points_pos = self.prefs.points_pos.step(if k == Key::Left { -1 } else { 1 });
+            }
             Set::Language if flip => {
                 self.prefs.language = self.prefs.language.step(if k == Key::Left { -1 } else { 1 });
                 self.apply_lang();
@@ -190,6 +193,15 @@ impl App {
                 UiTheme::LgPlus => (tr("Theme"), tr("LG Minimal +").into(), tr("LG Minimal without the chrome: no bar, tile or row backgrounds.").into()),
                 UiTheme::Original => (tr("Theme"), tr("Original").into(), tr("The liquid-glass look: frosted panels, ambient orbs and glow.").into()),
             },
+            Set::PointsPos => {
+                let desc = tr("Where the channel-points balance shows. Theme default follows the theme (beside the viewers in LG Minimal +).");
+                let value = match self.prefs.points_pos {
+                    PointsPos::ThemeDefault => tr("Theme default"),
+                    PointsPos::Chip => tr("Chip"),
+                    PointsPos::BesideViewers => tr("Beside viewers"),
+                };
+                (tr("Channel Points"), value.into(), desc.into())
+            }
             Set::BackgroundAnimation => match self.prefs.backgrounds {
                 Backgrounds::Off => (tr("Backgrounds"), tr("Off").into(), tr("Flat background: no picture and no moving light.").into()),
                 Backgrounds::On => (tr("Backgrounds"), tr("On").into(), tr("Ambient moving light behind the screens, in any theme.").into()),
