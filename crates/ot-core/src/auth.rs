@@ -43,9 +43,9 @@ pub enum Poll {
 fn form(tw: &Twitch, url: &str, pairs: &[(&str, &str)]) -> anyhow::Result<(u16, Value)> {
     let r = tw.agent().post(url).send_form(pairs);
     let (code, text) = match r {
-        Ok(r) => (r.status(), r.into_string()?),
-        Err(ureq::Error::Status(c, r)) => (c, r.into_string().unwrap_or_default()),
-        Err(e) => return Err(e.into()),
+        Ok(r) => (r.status(), crate::http::capped_text(r, 256 * 1024)?),
+        Err(ureq::Error::Status(c, r)) => (c, crate::http::error_body_pub(r)),
+        Err(e) => return Err(crate::http::sanitize_error(e)),
     };
     Ok((code, serde_json::from_str(&text).unwrap_or(Value::Null)))
 }
@@ -90,9 +90,8 @@ pub fn followed_live(tw: &Twitch, n: u32) -> anyhow::Result<Vec<LiveStream>> {
     let url = format!("https://api.twitch.tv/helix/streams/followed?user_id={id}&first={}", n.clamp(1, 100));
     let r = tw.agent().get(&url).set("Client-ID", &tw.cfg.client_id).set("Authorization", &format!("Bearer {token}")).call();
     let v: Value = match r {
-        Ok(r) => serde_json::from_str(&r.into_string()?)?,
-        Err(ureq::Error::Status(c, r)) => bail!("helix followed: HTTP {c} {}", r.into_string().unwrap_or_default()),
-        Err(e) => return Err(e.into()),
+        Ok(r) => serde_json::from_str(&crate::http::capped_text(r, 1024 * 1024)?)?,
+        Err(e) => return Err(crate::http::sanitize_error(e)),
     };
     let mut out: Vec<LiveStream> = v["data"]
         .as_array()
@@ -113,7 +112,7 @@ pub fn followed_live(tw: &Twitch, n: u32) -> anyhow::Result<Vec<LiveStream>> {
 pub fn scopes(tw: &Twitch) -> anyhow::Result<Vec<String>> {
     let t = tw.auth.as_deref().ok_or_else(|| anyhow::anyhow!("signed out"))?;
     let r = tw.agent().get("https://id.twitch.tv/oauth2/validate").set("Authorization", &format!("OAuth {t}")).call()?;
-    let v: serde_json::Value = serde_json::from_str(&r.into_string()?)?;
+    let v: serde_json::Value = serde_json::from_str(&crate::http::capped_text(r, 256 * 1024)?)?;
     Ok(v["scopes"].as_array().into_iter().flatten().filter_map(|s| s.as_str().map(str::to_string)).collect())
 }
 

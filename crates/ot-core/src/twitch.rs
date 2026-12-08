@@ -90,8 +90,7 @@ impl Twitch {
 
     fn gql_data(response: Result<ureq::Response, ureq::Error>) -> anyhow::Result<Value> {
         let reply: Value = match response {
-            Ok(r) => serde_json::from_str(&r.into_string()?)?,
-            Err(ureq::Error::Status(code, r)) => bail!("gql HTTP {code}: {}", r.into_string().unwrap_or_default()),
+            Ok(r) => serde_json::from_str(&http::capped_text(r, 1024 * 1024)?)?,
             Err(e) => return Err(http::sanitize_error(e)),
         };
         match reply.get("data") {

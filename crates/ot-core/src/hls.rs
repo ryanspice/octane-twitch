@@ -159,7 +159,8 @@ pub fn parse_media(text: &str, base: &str, ad_class: &str) -> MediaPlaylist {
             seq = v.parse().unwrap_or(0);
             p.media_sequence = seq;
         } else if let Some(v) = line.strip_prefix("#EXT-X-TARGETDURATION:") {
-            p.target_duration = v.parse().unwrap_or(6.0);
+            let td: f64 = v.parse().unwrap_or(6.0);
+            p.target_duration = if td.is_finite() && (0.5..=600.0).contains(&td) { td } else { 6.0 };
         } else if let Some(v) = line.strip_prefix("#EXT-X-MAP:") {
             let uri = attr(v, "URI").map(|u| resolve(base, u)).unwrap_or_default();
             map = Some(format!("#EXT-X-MAP:URI=\"{uri}\""));
@@ -175,7 +176,8 @@ pub fn parse_media(text: &str, base: &str, ad_class: &str) -> MediaPlaylist {
             }
         } else if let Some(v) = line.strip_prefix("#EXTINF:") {
             let (d, t) = v.split_once(',').unwrap_or((v, ""));
-            dur = d.parse().unwrap_or(0.0);
+            let parsed: f64 = d.parse().unwrap_or(0.0);
+            dur = if parsed.is_finite() && (0.0..=600.0).contains(&parsed) { parsed } else { 0.0 };
             title = t.to_string();
         } else if !line.is_empty() && !line.starts_with('#') {
             p.segments.push(Segment {

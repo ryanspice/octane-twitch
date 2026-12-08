@@ -14,11 +14,25 @@ pub fn strip_query(url: &str) -> &str {
     url.split('?').next().unwrap_or(url)
 }
 
+/// Error body, capped: usher refusal bodies can echo the signed URL, so
+/// read at most 64 KiB and keep only a validated error_code.
+pub fn error_body_pub(r: ureq::Response) -> String {
+    error_body(r)
+}
+
+fn error_body(r: ureq::Response) -> String {
+    let mut body = String::new();
+    let _ = r.into_reader().take(64 * 1024).read_to_string(&mut body);
+    let code = crate::gate::usher_code(&body);
+    let code = (code.len() <= 64 && code.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_')).then_some(code).unwrap_or_default();
+    if code.is_empty() { String::new() } else { format!("{{\"error_code\":\"{code}\"}}") }
+}
+
 pub fn sanitize_error(e: ureq::Error) -> anyhow::Error {
     match e {
         ureq::Error::Status(code, r) => {
-            let body = r.into_string().unwrap_or_default();
-            anyhow::anyhow!("HTTP {code}: {}", body.chars().take(200).collect::<String>())
+            let body = error_body(r);
+            anyhow::anyhow!("HTTP {code}{}", if body.is_empty() { String::new() } else { format!(": {body}") })
         }
         ureq::Error::Transport(t) => {
             let mut msg = String::new();
@@ -47,7 +61,17 @@ pub fn agent(user_agent: &str) -> Agent {
         .timeout_read(Duration::from_secs(10))
         .timeout_write(Duration::from_secs(10))
         .max_idle_connections_per_host(4)
+        .redirects(3)
         .build()
+}
+
+/// A capped read of a response body (Status errors included): returns at
+/// most cap+1 bytes and rejects anything larger.
+pub fn capped_text(r: ureq::Response, cap: u64) -> anyhow::Result<String> {
+    let mut v = Vec::new();
+    r.into_reader().take(cap + 1).read_to_end(&mut v)?;
+    anyhow::ensure!(v.len() as u64 <= cap, "response exceeds {cap} bytes");
+    Ok(String::from_utf8_lossy(&v).into_owned())
 }
 
 pub fn get_bytes(a: &Agent, url: &str) -> anyhow::Result<Vec<u8>> {
@@ -65,12 +89,7 @@ pub fn get_bytes(a: &Agent, url: &str) -> anyhow::Result<Vec<u8>> {
 
 pub fn get_text(a: &Agent, url: &str) -> anyhow::Result<String> {
     match a.get(url).call() {
-        Ok(r) => {
-            let mut v = Vec::new();
-            r.into_reader().take(MAX_TEXT_BYTES + 1).read_to_end(&mut v)?;
-            anyhow::ensure!(v.len() as u64 <= MAX_TEXT_BYTES, "response exceeds {MAX_TEXT_BYTES} bytes");
-            Ok(String::from_utf8_lossy(&v).into_owned())
-        }
+        Ok(r) => capped_text(r, MAX_TEXT_BYTES),
         Err(e) => Err(sanitize_error(e)),
     }
 }
@@ -81,11 +100,8 @@ pub fn get_hls(a: &Agent, url: &str) -> anyhow::Result<String> {
     match a.get(url).call() {
         Ok(r) => Ok(r.into_string()?),
         Err(ureq::Error::Status(status, r)) => {
-            let mut body = String::new();
-            let _ = r.into_reader().take(64 * 1024).read_to_string(&mut body);
-            let code = crate::gate::usher_code(&body);
-            let code = (code.len() <= 64 && code.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_')).then_some(code).unwrap_or_default();
-            anyhow::bail!("HTTP {status}: {}", serde_json::json!({ "error_code": code }));
+            let body = error_body(r);
+            anyhow::bail!("HTTP {status}: {body}");
         }
         Err(e) => Err(sanitize_error(e)),
     }

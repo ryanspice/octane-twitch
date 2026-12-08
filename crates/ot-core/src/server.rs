@@ -65,6 +65,9 @@ pub struct State {
     /// A past broadcast's media playlist served at /vod.m3u8 with an end added (live rewind: the broadcast's
     /// recording, which has none while it records), and whether the last one served still recorded.
     vod: String,
+    /// Cached transform of `vod` (body + recording flag), fetched at most
+    /// once per VOD_CACHE_TTL so repeated TV polls don't re-download.
+    vod_cache: Option<(Instant, String, bool)>,
     pub vod_recording: bool,
     debug_log: Option<DebugFn>,
     debug_status: Option<DebugFn>,
@@ -104,6 +107,7 @@ impl State {
             high: false,
             auth: None,
             vod: String::new(),
+            vod_cache: None,
             vod_recording: false,
             debug_log: None,
             debug_status: None,
@@ -389,15 +393,27 @@ fn serve(mut stream: TcpStream, st: &Arc<Mutex<State>>, port: u16, agent: &ureq:
         let path = parts.next().unwrap_or("/").to_string();
         let mut headers_ok = false;
         let mut close = false;
+        let mut host_ok = false;
         for _ in 0..MAX_HEADERS {
             let mut h = String::new();
             if read_line_limited(&mut reader, &mut h, MAX_LINE_BYTES)? == 0 || h == "\r\n" || h == "\n" {
                 headers_ok = true;
                 break;
             }
-            if h.to_ascii_lowercase().starts_with("connection:") && h.to_ascii_lowercase().contains("close") {
+            let lower = h.to_ascii_lowercase();
+            if lower.starts_with("connection:") && lower.contains("close") {
                 close = true;
             }
+            if let Some(v) = lower.strip_prefix("host:") {
+                let v = v.trim();
+                host_ok = v == format!("127.0.0.1:{port}") || v == format!("localhost:{port}") || v == "127.0.0.1" || v == "localhost";
+            }
+        }
+        // DNS-rebinding defense: only our own loopback Host is served.
+        if !host_ok {
+            write!(stream, "HTTP/1.1 421 Misdirected Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")?;
+            stream.flush()?;
+            return Ok(());
         }
         if !headers_ok {
             write!(stream, "HTTP/1.1 431 Request Header Fields Too Large\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")?;
@@ -418,16 +434,30 @@ fn serve(mut stream: TcpStream, st: &Arc<Mutex<State>>, port: u16, agent: &ureq:
             let b = format!("#EXTM3U\n#EXT-X-STREAM-INF:{inf}\nhttp://127.0.0.1:{port}/live.m3u8\n");
             ("200 OK", "application/vnd.apple.mpegurl", b)
         } else if path.starts_with("/vod.m3u8") {
-            // (fetched each time: a broadcast still recording grows, and a start again picks that up)
+            // Cached transform (a recording broadcast grows; the TTL picks
+            // that up on the next expiry instead of per-poll re-downloads).
+            const VOD_CACHE_TTL: Duration = Duration::from_secs(30);
+            let cached = {
+                let g = st.lock().unwrap();
+                g.vod_cache.as_ref().filter(|(at, _, _)| at.elapsed() < VOD_CACHE_TTL).map(|(_, b, _)| b.clone())
+            };
+            if let Some(b) = cached {
+                ("200 OK", "application/vnd.apple.mpegurl", b)
+            } else {
             let src = st.lock().unwrap().vod.clone();
             match crate::http::get_text(agent, &src) {
                 Ok(text) => {
                     let (b, recording) = crate::hls::past_broadcast(&text, &src);
-                    st.lock().unwrap().vod_recording = recording;
+                    {
+                        let mut g = st.lock().unwrap();
+                        g.vod_recording = recording;
+                        g.vod_cache = Some((Instant::now(), b.clone(), recording));
+                    }
                     ("200 OK", "application/vnd.apple.mpegurl", b)
                 }
                 Err(e) => ("502 Bad Gateway", "text/plain", format!("{e:#}
 ")),
+            }
             }
         } else if path.starts_with("/live.m3u8") {
             let mut g = st.lock().unwrap();
@@ -495,6 +525,7 @@ impl Proxy {
     pub fn vod_url(&self, src: &str) -> String {
         let mut g = self.state.lock().unwrap();
         g.vod = src.to_string();
+        g.vod_cache = None;
         g.requests += 1;
         format!("http://127.0.0.1:{}/vod.m3u8?n={}", self.port, g.requests)
     }
