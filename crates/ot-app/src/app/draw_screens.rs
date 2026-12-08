@@ -99,14 +99,18 @@ impl App {
         let k = ease(self.bg_fade);
         let has_prev = !self.bg_prev.is_empty();
         let has_cur = !self.bg_cur.is_empty();
-        if self.lg_plus() {
+        if self.prefs.backgrounds == Backgrounds::Off {
+            return;
+        }
+        let enhanced = self.enhanced_backgrounds();
+        if self.lg_plus() && !enhanced {
             // LG Minimal + removes the backdrop picture: the flat background carries the rows.
             if self.background_animation() {
                 self.orbs.draw(g, 0.85, &self.accent.cur);
             }
             return;
         }
-        let a0 = if self.original_theme() { 0.86 } else { 0.62 };
+        let a0 = if self.original_theme() || enhanced { 0.86 } else { 0.62 };
         if has_prev && (!has_cur || k < 0.999) {
             let a = if has_cur { a0 } else { a0 * (1.0 - k) };
             if let Some(tex) = img.get(&self.bg_prev) {
@@ -118,7 +122,7 @@ impl App {
                 g.image(tex, 0.0, 0.0, W, H, 0.0, alpha(0xffff_ffff, a0 * k));
             }
         }
-        if self.original_theme() {
+        if self.original_theme() || enhanced {
             if has_prev || has_cur {
                 g.draw_vignette(false, BG);
             }

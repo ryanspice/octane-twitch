@@ -61,6 +61,26 @@ impl UiTheme {
     }
 }
 
+/// What sits behind the screens (Settings › Backgrounds), in any theme: nothing (flat), the ambient
+/// moving light alone (On), or the full backdrop picture with vignette and moving light as authored
+/// by the selected theme (Enhanced).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum Backgrounds {
+    #[default]
+    Off,
+    On,
+    Enhanced,
+}
+
+impl Backgrounds {
+    pub const ALL: &'static [Self] = &[Self::Off, Self::On, Self::Enhanced];
+
+    pub fn step(self, delta: isize) -> Self {
+        cycle(Self::ALL, self, delta)
+    }
+}
+
 /// Screen opened on app startup (`views/start-page.ts`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -408,8 +428,8 @@ pub struct Prefs {
     pub language: Language,
     /// The app's look (default: the LG minimal theme).
     pub ui_theme: UiTheme,
-    /// Ambient moving background light (Settings › Background Animation), in any theme.
-    pub background_animation: bool,
+    /// What sits behind the screens (Settings › Backgrounds), in any theme.
+    pub backgrounds: Backgrounds,
 
     // ---- Playback ----
     /// Remembered starting quality (`None` = Auto; a height of [`QualityPref::AUTO_MAX_HEIGHT`] = Auto (max)).
@@ -467,7 +487,7 @@ impl Default for Prefs {
             accent: "dynamic".into(),
             language: Language::System,
             ui_theme: UiTheme::Lg,
-            background_animation: false,
+            backgrounds: Backgrounds::Off,
 
             remembered_quality: None,
             ads_notice: true,
@@ -520,6 +540,10 @@ impl Prefs {
         let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) else {
             return Self::default();
         };
+        // A prefs file from the On/Off Background Animation toggle (a boolean under the old key) maps
+        // onto Backgrounds when the new key is absent.
+        let legacy_animation = val.get("background_animation").and_then(|v| v.as_bool());
+        let has_backgrounds = val.get("backgrounds").is_some();
         let mut prefs = if let Ok(p) = serde_json::from_value::<Self>(val.clone()) {
             p
         } else if let Some(map) = val.as_object() {
@@ -538,7 +562,7 @@ impl Prefs {
             field!(accent);
             field!(language);
             field!(ui_theme);
-            field!(background_animation);
+            field!(backgrounds);
             field!(remembered_quality);
             field!(ads_notice);
             field!(mature_warning);
@@ -571,6 +595,11 @@ impl Prefs {
         } else {
             Self::default()
         };
+        if !has_backgrounds {
+            if let Some(on) = legacy_animation {
+                prefs.backgrounds = if on { Backgrounds::On } else { Backgrounds::Off };
+            }
+        }
         prefs.sanitize();
         prefs
     }
@@ -773,17 +802,17 @@ mod tests {
         fs::create_dir_all(&dir).unwrap();
         let mut p = Prefs::default();
         assert_eq!(p.ui_theme, UiTheme::Lg);
-        assert!(!p.background_animation);
+        assert_eq!(p.backgrounds, Backgrounds::Off);
         assert_eq!(UiTheme::Lg.step(1), UiTheme::LgPlus);
         assert_eq!(UiTheme::LgPlus.step(1), UiTheme::Original);
         assert_eq!(UiTheme::Original.step(1), UiTheme::Lg);
         p.ui_theme = UiTheme::LgPlus;
-        p.background_animation = true;
+        p.backgrounds = Backgrounds::Enhanced;
         p.remembered_quality = Some(QualityPref::auto_max());
         p.save(&dir).unwrap();
         let loaded = Prefs::load(&dir);
         assert_eq!(loaded.ui_theme, UiTheme::LgPlus);
-        assert!(loaded.background_animation);
+        assert_eq!(loaded.backgrounds, Backgrounds::Enhanced);
         assert_eq!(loaded.remembered_quality, Some(QualityPref::auto_max()));
         assert!(loaded.remembered_quality.is_some_and(|q| q.is_auto_max()));
 
@@ -797,6 +826,15 @@ mod tests {
         assert_eq!(loaded.ui_theme, UiTheme::Lg);
         assert!(!loaded.ads_notice);
         assert_eq!(loaded.remembered_quality, Some(QualityPref::auto_max()));
+
+        // The old boolean Background Animation key maps onto Backgrounds.
+        assert_eq!(Backgrounds::Off.step(1), Backgrounds::On);
+        assert_eq!(Backgrounds::On.step(1), Backgrounds::Enhanced);
+        assert_eq!(Backgrounds::Enhanced.step(1), Backgrounds::Off);
+        fs::write(Prefs::path(&dir), r#"{"background_animation":true}"#).unwrap();
+        assert_eq!(Prefs::load(&dir).backgrounds, Backgrounds::On);
+        fs::write(Prefs::path(&dir), r#"{"background_animation":false}"#).unwrap();
+        assert_eq!(Prefs::load(&dir).backgrounds, Backgrounds::Off);
         let _ = fs::remove_dir_all(&dir);
     }
 }

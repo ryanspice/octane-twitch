@@ -73,7 +73,7 @@ impl App {
                 self.prefs.ui_theme = self.prefs.ui_theme.step(if k == Key::Left { -1 } else { 1 });
             }
             Set::BackgroundAnimation if flip => {
-                self.prefs.background_animation = !self.prefs.background_animation;
+                self.prefs.backgrounds = self.prefs.backgrounds.step(if k == Key::Left { -1 } else { 1 });
             }
             Set::Language if flip => {
                 self.prefs.language = self.prefs.language.step(if k == Key::Left { -1 } else { 1 });
@@ -190,7 +190,11 @@ impl App {
                 UiTheme::LgPlus => (tr("Theme"), tr("LG Minimal +").into(), tr("LG Minimal without the chrome: no bar, tile or row backgrounds.").into()),
                 UiTheme::Original => (tr("Theme"), tr("Original").into(), tr("The liquid-glass look: frosted panels, ambient orbs and glow.").into()),
             },
-            Set::BackgroundAnimation => (tr("Background Animation"), on(self.prefs.background_animation), tr("Ambient moving light behind the screens, in any theme.").into()),
+            Set::BackgroundAnimation => match self.prefs.backgrounds {
+                Backgrounds::Off => (tr("Backgrounds"), tr("Off").into(), tr("Flat background: no picture and no moving light.").into()),
+                Backgrounds::On => (tr("Backgrounds"), tr("On").into(), tr("Ambient moving light behind the screens, in any theme.").into()),
+                Backgrounds::Enhanced => (tr("Backgrounds"), tr("Enhanced").into(), tr("The full background: backdrop picture, vignette and moving light, as authored by the selected theme.").into()),
+            },
             Set::Language => {
                 let val = match self.prefs.language {
                     Language::System => match self.sys_lang {

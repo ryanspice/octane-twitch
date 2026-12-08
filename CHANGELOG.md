@@ -22,8 +22,10 @@ ongoing recording refuses to play), plus row preview pictures refreshing when re
   ambient orbs, glow), in the same layout. LG Minimal + goes further: no backdrop picture, tile, bar or row
   backgrounds, the logo mark without the wordmark or its panel, and no account panel — the clock takes its place
   (highlight it and OK opens Settings).
-- Settings › Background Animation (under Theme) turns the ambient moving light on or off independently of the
-  theme, so it stays as set when switching between LG Minimal, LG Minimal + and Original.
+- Settings › Backgrounds (under Theme) is Off, On or Enhanced, independent of the theme so it stays as set when
+  switching between LG Minimal, LG Minimal + and Original: Off is a flat background, On is the ambient moving
+  light alone, and Enhanced adds the full backdrop picture and vignette as authored by the selected theme. (The
+  earlier On/Off Background Animation toggle maps onto On/Off.)
 
 ## [0.4.0]
 

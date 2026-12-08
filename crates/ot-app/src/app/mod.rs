@@ -6,7 +6,7 @@
 use crate::catalog::{self, Ask, Card, Catalog, Kind, Msg, Row};
 use crate::chat::{ChatPanel, Look};
 use crate::chatlayout::Rect;
-use crate::prefs::{Language, Prefs, QualityPref, StartPage, UiTheme};
+use crate::prefs::{Backgrounds, Language, Prefs, QualityPref, StartPage, UiTheme};
 use crate::watch::Watch;
 use crate::player::{Phase, Player};
 use crate::signin::{self, SignIn};
@@ -1201,9 +1201,14 @@ impl App {
         self.prefs.ui_theme == UiTheme::LgPlus
     }
 
-    /// Settings › Background Animation: the ambient moving light, kept across themes.
+    /// Settings › Backgrounds: the ambient moving light runs on On and Enhanced alike, in any theme.
     pub(super) fn background_animation(&self) -> bool {
-        self.prefs.background_animation
+        self.prefs.backgrounds != Backgrounds::Off
+    }
+
+    /// Settings › Backgrounds: Enhanced brings the full backdrop picture and vignette in every theme.
+    pub(super) fn enhanced_backgrounds(&self) -> bool {
+        self.prefs.backgrounds == Backgrounds::Enhanced
     }
 
     pub(super) fn refresh_home(&mut self, catalog: &Catalog) {
