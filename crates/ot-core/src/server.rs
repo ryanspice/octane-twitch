@@ -92,6 +92,12 @@ pub struct State {
     pub vod_recording: bool,
     debug_log: Option<DebugFn>,
     debug_status: Option<DebugFn>,
+    /// Pre-break backup pool carried across same-login restarts (way, URL,
+    /// cursor): a session resolved before a break may stay clean while a
+    /// token resolved during one is stitched.
+    backup_pool: Vec<(crate::config::Way, Option<String>, crate::live::Cursor)>,
+    /// Login the backup pool belongs to.
+    pool_login: String,
 }
 
 #[derive(Clone)]
@@ -135,6 +141,8 @@ impl State {
             vod_recording: false,
             debug_log: None,
             debug_status: None,
+            backup_pool: Vec::new(),
+            pool_login: String::new(),
         }
     }
 
@@ -317,6 +325,14 @@ fn refresher(mut tw: Twitch, st: Arc<Mutex<State>>, log: Log) {
         };
         if let Some((login, want_epoch, max_height, fake_break, fake_stuck, fake_error, allow_repeats)) = init {
             let mut s = LiveSession::new(&tw, &login, max_height);
+            // Same-login restart (1440p break down/up-switch): restore the
+            // pre-break backup pool instead of resolving fresh mid-break.
+            {
+                let mut g = st.lock().unwrap();
+                if g.pool_login == login.to_lowercase() && !g.backup_pool.is_empty() {
+                    s.restore_backup_pool(std::mem::take(&mut g.backup_pool));
+                }
+            }
             if let Some((from, len)) = fake_break {
                 let t = Instant::now() + from;
                 s.fake_break = Some((t, t + len));
@@ -366,6 +382,17 @@ fn refresher(mut tw: Twitch, st: Arc<Mutex<State>>, log: Log) {
         }
         if st.lock().unwrap().want.is_some() {
             continue;
+        }
+        // Keep the backup pool fresh for a possible restart: snapshot
+        // resolved URLs/cursors while the session is published.
+        {
+            let mut g = st.lock().unwrap();
+            if let Some(s) = g.session.as_mut() {
+                let login = s.login.clone();
+                let pool = s.take_backup_pool();
+                g.pool_login = login;
+                g.backup_pool = pool;
+            }
         }
         // Refresh outside the lock (network), then publish.
         let (mut taken, lent_at) = {

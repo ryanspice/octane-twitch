@@ -183,15 +183,19 @@ impl Upstream {
         Ok(hls::parse_master(&master, &master_url))
     }
 
-    /// Backup sessions re-resolve twice as eagerly as main: a session that
-    /// drew a stitched preroll can flip clean on the next token, and the
-    /// fetch error path (url=None) covers expiry.
+    /// Backup stall re-resolve: only OUTSIDE a break (a stitched preroll
+    /// session can flip clean on a fresh token). Inside a break a fresh
+    /// token is provably stitched, so the pre-break session is kept.
     const BACKUP_STALL: Duration = Duration::from_secs(6);
 
     /// The segments not handed out before (oldest first). The URL is only asked again on an error or
     /// a stall: a periodic re-resolve would draw a fresh preroll each time.
     pub fn fetch_new(&mut self, tw: &Twitch, login: &str) -> anyhow::Result<Vec<Segment>> {
-        let stall = if self.high { STALL } else { Self::BACKUP_STALL };
+        self.fetch_new_breaking(tw, login, false)
+    }
+
+    pub fn fetch_new_breaking(&mut self, tw: &Twitch, login: &str, breaking: bool) -> anyhow::Result<Vec<Segment>> {
+        let stall = if self.high { STALL } else if breaking { Duration::from_secs(3600) } else { Self::BACKUP_STALL };
         if self.last_new.is_some_and(|t| t.elapsed() > stall) {
             self.url = None; // no new segment for several target durations
             self.last_new = None;
@@ -255,6 +259,9 @@ pub struct LiveSession {
     /// Last backup batch's clean segments, kept one refresh so a break that
     /// starts between polls can splice immediately instead of starving.
     warm_backup: Vec<Segment>,
+    /// Ways whose pre-break sessions carry over a same-login restart
+    /// (1440p break down-switch): (way, resolved URL, cursor) snapshots.
+    pub pooled_backups: Vec<(Way, Option<String>, Cursor)>,
     pub last_error: Option<String>,
     /// Test hook: main segments between these instants count as a stitched break.
     pub fake_break: Option<(Instant, Instant)>,
@@ -265,7 +272,7 @@ impl LiveSession {
         let mut main = Upstream::new(Way { player_type: tw.cfg.main_player_type.clone(), platform: tw.cfg.platform.clone() }, max_height);
         main.high = true;
         let backups = tw.cfg.backup.iter().map(|w| Upstream::new(w.clone(), max_height)).collect();
-        LiveSession { login: login.to_lowercase(), main, backups, timeline: Timeline::new(8), backup_at: 0, backup_ad_rotations: 0, backup_cycles: 0, backup_ad_streak: 0, starved_refreshes: 0, warm_backup: Vec::new(), last_error: None, fake_break: None }
+        LiveSession { login: login.to_lowercase(), main, backups, timeline: Timeline::new(8), backup_at: 0, backup_ad_rotations: 0, backup_cycles: 0, backup_ad_streak: 0, starved_refreshes: 0, warm_backup: Vec::new(), pooled_backups: Vec::new(), last_error: None, fake_break: None }
     }
 
     fn rotate_backup(&mut self) {
@@ -322,11 +329,15 @@ impl LiveSession {
         // Main and backup are fetched in parallel (a new session resolves two tokens: zapping time).
         let login = self.login.clone();
         let bi = if self.backups.is_empty() { None } else { Some(self.backup_at % self.backups.len()) };
+        // Breaking is decided from main's batch, but the backup fetch must
+        // not stall-re-resolve inside a break: peek at main first (cheap
+        // when its URL is warm), then fetch both with the right policy.
+        let breaking_peek = self.timeline.in_break();
         let (main_r, backup_r) = {
             let main = &mut self.main;
             let backup = bi.map(|i| &mut self.backups[i]);
             std::thread::scope(|sc| {
-                let h = backup.map(|b| sc.spawn(|| b.fetch_new(tw, &login)));
+                let h = backup.map(|b| sc.spawn(|| b.fetch_new_breaking(tw, &login, breaking_peek)));
                 let m = main.fetch_new(tw, &login);
                 (m, h.map(|h| h.join().unwrap_or_else(|_| Err(anyhow::anyhow!("backup thread panicked")))))
             })
@@ -351,7 +362,7 @@ impl LiveSession {
                 }
             }
         }
-        let breaking = self.main_breaking(&main_new, &live_title);
+        let breaking = breaking_peek || self.main_breaking(&main_new, &live_title);
         // Take the warm batch BEFORE this refresh's fetch overwrites it:
         // the spend below needs last refresh's segments, not this one's.
         let warm_prev = std::mem::take(&mut self.warm_backup);
@@ -429,6 +440,24 @@ impl LiveSession {
 
     fn main_breaking(&self, main_new: &[Segment], live_title: &str) -> bool {
         main_new.iter().any(|s| s.is_ad(live_title)) || (main_new.is_empty() && self.timeline.in_break())
+    }
+
+    /// Snapshot the backup pool for a same-login restart (1440p down-switch):
+    /// resolved URLs + cursors survive; the way list itself is config-fixed.
+    pub fn take_backup_pool(&mut self) -> Vec<(Way, Option<String>, Cursor)> {
+        self.backups.iter().map(|b| (b.way.clone(), b.url.clone(), b.cursor.clone())).collect()
+    }
+
+    /// Restore pooled backup sessions (same login only; caller checks).
+    pub fn restore_backup_pool(&mut self, pool: Vec<(Way, Option<String>, Cursor)>) {
+        for (way, url, cursor) in pool {
+            if let Some(b) = self.backups.iter_mut().find(|b| b.way == way) {
+                b.url = url;
+                b.cursor = cursor;
+                b.last_new = None;
+            }
+        }
+        self.pooled_backups.clear();
     }
 
     /// Consecutive starved refreshes (post-dedup); exposed for /status.
