@@ -353,6 +353,23 @@ const LATEST_TITLE: &str = "Latest Broadcasts";
 const GRID_MARK: char = '\u{1}';
 const GRID_PER: usize = 4;
 
+/// The preview picture URLs of these cards, to fetch again (a list answered, or its screen shown again): kept
+/// by URL, a picture would otherwise stay the one from when it was first drawn, however fresh the list is.
+fn push_preview_images(into: &mut Vec<String>, cards: &[Card]) {
+    for card in cards {
+        if !card.image.is_empty() {
+            into.push(card.image.clone());
+        }
+    }
+}
+
+/// [`push_preview_images`] for every card of every row.
+fn push_row_preview_images(into: &mut Vec<String>, rows: &[Row]) {
+    for row in rows {
+        push_preview_images(into, &row.cards);
+    }
+}
+
 /// A row of a grid (its column carries up and down, it never scrolls sideways).
 fn is_grid(title: &str) -> bool {
     title == LATEST_TITLE || title.starts_with(GRID_MARK)
@@ -510,6 +527,10 @@ pub struct App {
     // Following
     following: Rows,
     following_refresh: ot_core::follow::FollowingRefresh,
+    /// The screen last drawn: arriving at a list screen again fetches its rows' preview pictures anew (draw).
+    drawn_screen: Screen,
+    /// Preview pictures a fresh list answer asks to fetch again (let go in `draw`, which owns the pictures).
+    refresh_images: Vec<String>,
     // Channel page rows and buttons
     ch_rows: Rows,
     ch_latest: Option<Card>,
@@ -700,6 +721,8 @@ impl App {
             prompt: Prompt::default(),
             following: Rows::default(),
             following_refresh: Default::default(),
+            drawn_screen: Screen::Home,
+            refresh_images: Vec::new(),
             ch_rows: Rows::default(),
             ch_latest: None,
             ch_in_rows: false,
@@ -831,22 +854,26 @@ impl App {
             Msg::Home(rows) => {
                 self.list_answered();
                 self.home_keep = false;
+                push_row_preview_images(&mut self.refresh_images, &rows);
                 self.home.keep(rows);
                 self.loading = false;
                 self.error = None;
             }
             Msg::Browse(cards) => {
                 self.list_answered();
+                push_preview_images(&mut self.refresh_images, &cards);
                 self.browse = cards;
                 self.loading = false;
             }
             Msg::Category(name, cards) if name == self.cat_name => {
                 self.list_answered();
+                push_preview_images(&mut self.refresh_images, &cards);
                 self.cat_cards = cards;
                 self.loading = false;
             }
             Msg::Search(term, rows) if term == self.results_for => {
                 self.list_answered();
+                push_row_preview_images(&mut self.refresh_images, &rows);
                 self.results = Rows::default();
                 self.results.set(rows);
                 self.searching = false;
@@ -861,6 +888,7 @@ impl App {
             }
             Msg::ChannelRows(login, rows, latest) if login.eq_ignore_ascii_case(&self.ch_login) => {
                 self.list_answered();
+                push_row_preview_images(&mut self.refresh_images, &rows);
                 self.ch_rows = Rows::default();
                 self.ch_rows.set(rows);
                 self.ch_latest = latest;
@@ -869,6 +897,7 @@ impl App {
                 if !self.following_refresh.finish(session) {
                     return;
                 }
+                push_row_preview_images(&mut self.refresh_images, &rows);
                 self.following.keep(rows);
                 if self.screen == Screen::Following {
                     self.list_answered();
@@ -965,6 +994,8 @@ impl App {
                 }
                 self.rebuild_favorites();
                 self.rebuild_history();
+                push_row_preview_images(&mut self.refresh_images, &self.fav_rows.rows);
+                push_row_preview_images(&mut self.refresh_images, &self.hist_rows.rows);
             }
             Msg::FavoritesMore(states) => {
                 crate::log(&format!("favorites: {} more came", states.len()));
@@ -978,6 +1009,8 @@ impl App {
                 self.latest.seed(self.favs.items(), &self.fav_states);
                 self.rebuild_favorites();
                 self.rebuild_history();
+                push_row_preview_images(&mut self.refresh_images, &self.fav_rows.rows);
+                push_row_preview_images(&mut self.refresh_images, &self.hist_rows.rows);
             }
             Msg::Latest(due, pages) => {
                 self.latest_asking = false;
@@ -988,6 +1021,7 @@ impl App {
                     }
                 }
                 self.rebuild_favorites();
+                push_row_preview_images(&mut self.refresh_images, &self.fav_rows.rows);
             }
             Msg::History(answer) => {
                 if let Some(a) = answer {
@@ -996,6 +1030,8 @@ impl App {
                 }
                 self.rebuild_favorites();
                 self.rebuild_history();
+                push_row_preview_images(&mut self.refresh_images, &self.fav_rows.rows);
+                push_row_preview_images(&mut self.refresh_images, &self.hist_rows.rows);
             }
             Msg::Watched(channel, video) => {
                 let what = video.as_ref().map(|v| format!("video {}", v.id)).unwrap_or_else(|| "live".into());
@@ -1006,6 +1042,8 @@ impl App {
                     self.hist_asked = None;
                     self.rebuild_favorites();
                     self.rebuild_history();
+                    push_row_preview_images(&mut self.refresh_images, &self.fav_rows.rows);
+                    push_row_preview_images(&mut self.refresh_images, &self.hist_rows.rows);
                 }
             }
             Msg::Category(..) | Msg::Search(..) | Msg::Suggest(..) | Msg::Channel(..) | Msg::ChannelRows(..) => {}
@@ -1126,6 +1164,27 @@ impl App {
             if text.chars().count() < 500 {
                 text.push_str(s);
             }
+        }
+    }
+
+    /// The preview pictures of the rows of the screen being shown: let go, so each is fetched again instead of
+    /// keeping the picture it had when the screen was left (pictures are kept by URL and never refresh by
+    /// themselves, so a stream that changed or ended would look as it did).
+    fn forget_screen_previews(&self, img: &mut Images) {
+        let mut urls = Vec::new();
+        match self.screen {
+            Screen::Home => push_row_preview_images(&mut urls, &self.home.rows),
+            Screen::Following => push_row_preview_images(&mut urls, &self.following.rows),
+            Screen::Search => push_row_preview_images(&mut urls, &self.results.rows),
+            Screen::Channel => push_row_preview_images(&mut urls, &self.ch_rows.rows),
+            Screen::Favorites => push_row_preview_images(&mut urls, &self.fav_rows.rows),
+            Screen::History => push_row_preview_images(&mut urls, &self.hist_rows.rows),
+            Screen::Category => push_preview_images(&mut urls, &self.cat_cards),
+            Screen::Browse => push_preview_images(&mut urls, &self.browse),
+            _ => {}
+        }
+        for url in &urls {
+            img.forget(url);
         }
     }
 
@@ -1250,6 +1309,15 @@ impl App {
     pub fn draw(&mut self, g: &mut Gfx, t: &mut Text, img: &mut Images, player: &Player) {
         self.hits.borrow_mut().clear();
         self.ov_drawn.set(false);
+        // Back at a screen (from the player or a channel, or by the menu): its rows' preview pictures are
+        // fetched again, and so are those of a list that was just answered while this screen stayed up.
+        if self.screen != self.drawn_screen {
+            self.drawn_screen = self.screen;
+            self.forget_screen_previews(img);
+        }
+        for url in self.refresh_images.drain(..) {
+            img.forget(&url);
+        }
         if matches!(self.screen, Screen::Category | Screen::Channel | Screen::SignIn) {
             self.hit(56.0, 34.0, 180.0, 60.0, Hit::Back);
         }
@@ -1348,4 +1416,28 @@ fn local_clock() -> String {
         .map(|d| d.as_secs())
         .unwrap_or(0);
     format!("{:02}:{:02}", (s / 3600) % 24, (s / 60) % 60)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn card(image: &str) -> Card {
+        Card { image: image.to_string(), ..Default::default() }
+    }
+
+    /// Every row's cards contribute their preview picture (empty ones skipped), in row order.
+    #[test]
+    fn row_preview_images_cover_every_row_and_skip_empty() {
+        let rows = vec![
+            Row { title: "Live".into(), cards: vec![card("a.jpg"), card("")] },
+            Row { title: "Later".into(), cards: vec![card("b.jpg"), card("a.jpg")] },
+        ];
+        let mut urls = Vec::new();
+        push_row_preview_images(&mut urls, &rows);
+        assert_eq!(urls, ["a.jpg", "b.jpg", "a.jpg"]);
+        let mut urls = Vec::new();
+        push_preview_images(&mut urls, &rows[0].cards);
+        assert_eq!(urls, ["a.jpg"]);
+    }
 }

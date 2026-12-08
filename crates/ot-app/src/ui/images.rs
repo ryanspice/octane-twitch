@@ -284,7 +284,7 @@ impl Images {
         }
     }
 
-    #[allow(dead_code)]
+    /// Let a picture go: the next ask for its URL fetches it again (a list shown again, or answered afresh).
     pub fn forget(&mut self, url: &str) {
         self.slots.remove(url);
     }
@@ -295,5 +295,23 @@ impl Drop for Images {
         let (lock, cvar) = &*self.jobs;
         lock.lock().unwrap_or_else(|e| e.into_inner()).closed = true;
         cvar.notify_all();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Letting a picture go drops its slot, and asking for it again queues a fresh fetch.
+    #[test]
+    fn forget_drops_the_picture_and_the_next_ask_fetches_again() {
+        let mut img = Images::new(0);
+        let url = "https://example.test/preview.jpg";
+        assert!(img.get(url).is_none());
+        assert!(matches!(img.slots.get(url), Some(Slot::Loading)));
+        img.forget(url);
+        assert!(!img.slots.contains_key(url));
+        assert!(img.get(url).is_none());
+        assert!(matches!(img.slots.get(url), Some(Slot::Loading)));
     }
 }
