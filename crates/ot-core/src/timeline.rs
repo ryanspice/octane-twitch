@@ -40,6 +40,8 @@ pub struct Stats {
     pub breaks: u64,
     /// Segments dropped because their picture was handed out already (a rejoin, a switch of way).
     pub repeats: u64,
+    /// Main ad segments actually appended via the ads fallback (played, not dropped).
+    pub ads_played: u64,
 }
 
 /// Maximum backward timestamp difference (ms) treated as a cross-source overlap rather than clock skew.
@@ -94,7 +96,12 @@ impl Timeline {
         };
         let same_src_repeat = at > 0 && same_src_last > 0 && at <= same_src_last;
         let cross_overlap = at > 0 && self.last_at > 0 && at <= self.last_at && (self.last_at - at) <= MAX_CROSS_SKEW_MS;
-        if same_src_repeat || cross_overlap {
+        // A backup segment dated behind the picture is stale (its way lagged
+        // the live edge): appending it rewinds the viewer. Only main may
+        // reset the clock after a >10s skew (the skewed-backup case); backup
+        // segments at/behind last_at are dropped regardless of skew.
+        let backup_behind = src == Source::Backup && at > 0 && self.last_at > 0 && at <= self.last_at;
+        if same_src_repeat || cross_overlap || backup_behind {
             self.stats.repeats += 1;
             // (the test hook keeps it, as 0.1.0 did: counted only)
             if !self.allow_repeats {
@@ -136,7 +143,8 @@ impl Timeline {
     }
 
     /// One refresh: the new segments of each upstream (oldest first). `live_title`: see hls::Segment::is_ad.
-    pub fn push(&mut self, main_new: &[Segment], backup_new: &[Segment], live_title: &str) {
+    /// Returns how many clean backup segments were actually appended.
+    pub fn push(&mut self, main_new: &[Segment], backup_new: &[Segment], live_title: &str) -> usize {
         let ads = main_new.iter().filter(|s| s.is_ad(live_title)).count();
         let lives: Vec<&Segment> = main_new.iter().filter(|s| !s.is_ad(live_title)).collect();
         let ends_in_ad = main_new.last().is_some_and(|s| s.is_ad(live_title));
@@ -155,16 +163,23 @@ impl Timeline {
                 // No clean backup anywhere: a moving picture with ads beats a
                 // frozen frame for the rest of the break.
                 for s in main_new.iter().filter(|s| s.is_ad(live_title)) {
+                    let before = self.stats.main;
                     self.append(s, Source::Main);
+                    if self.stats.main > before {
+                        self.stats.ads_played += 1;
+                    }
                 }
+                return 0;
             } else {
                 self.stats.ads_dropped += ads as u64;
                 if clean.is_empty() && ads > 0 {
                     self.stats.starved += 1;
                 }
+                let before = self.stats.backup;
                 for s in clean {
                     self.append(s, Source::Backup);
                 }
+                return (self.stats.backup - before) as usize;
             }
         } else {
             self.stats.ads_dropped += ads as u64;
@@ -172,6 +187,7 @@ impl Timeline {
                 self.in_break = false;
             }
         }
+        0
     }
 
     pub fn render(&self) -> String {
@@ -341,6 +357,26 @@ mod tests {
         t.push(&[dated(12, 24, "Amazon|1", "ad")], &[dated(52, 24, "live", "b")], "live");
         assert_eq!(t.stats.breaks, 1);
         assert_eq!(t.sketch(), "M|bb");
+    }
+
+    #[test]
+    fn lagging_backup_does_not_rewind_the_picture() {
+        let dated_min = |seq: u64, min: u64, sec: u64, title: &str, map: &str| Segment {
+            program_date_time: Some(format!("#EXT-X-PROGRAM-DATE-TIME:2026-11-30T12:{min:02}:{sec:02}.000Z")),
+            ..seg(seq, title, map)
+        };
+        let mut t = Timeline::new(8);
+        t.push(&[dated_min(1, 1, 0, "live", "m")], &[], "live");
+        // Break: a backup 30 s behind the picture must not rewind it.
+        t.push(&[dated_min(2, 1, 2, "Amazon|1", "ad")], &[dated_min(50, 0, 30, "live", "b")], "live");
+        assert_eq!(t.sketch(), "M");
+        assert_eq!(t.stats.repeats, 1);
+        // A backup at the live edge still splices in.
+        t.push(&[dated_min(3, 1, 4, "Amazon|1", "ad")], &[dated_min(51, 1, 2, "live", "b")], "live");
+        assert_eq!(t.sketch(), "M|b");
+        // Main returning behind a skewed backup still lands (clock reset).
+        t.push(&[dated_min(4, 1, 6, "live", "m")], &[], "live");
+        assert_eq!(t.sketch(), "M|b|M");
     }
 
     #[test]

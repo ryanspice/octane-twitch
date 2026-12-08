@@ -249,6 +249,13 @@ impl Proxy {
         self.state.lock().unwrap().playlist_seq
     }
 
+    /// The session is playing main's ads through a starved break (known
+    /// degraded state: the watchdog must not reload-cut it).
+    pub fn ads_fallback(&self) -> bool {
+        let g = self.state.lock().unwrap();
+        g.in_break && g.session.as_ref().is_some_and(|s| s.timeline.ads_fallback)
+    }
+
     pub fn set_debug(&self, log: DebugFn, status: DebugFn) {
         let mut g = self.state.lock().unwrap();
         g.debug_log = Some(log);
@@ -265,6 +272,7 @@ fn status_json(g: &State, s: &LiveSession, refreshing: bool) -> serde_json::Valu
         "breaks": x.breaks, "repeats": x.repeats, "main_quality": s.main.quality, "main_resets": s.main.resets(),
         "backup_quality": s.backup_quality(), "backup_way": s.backup_way(),
         "backup_cycles": s.backup_cycles, "ads_fallback": s.timeline.ads_fallback,
+        "ads_played": x.ads_played, "starved_refreshes": s.starved_refreshes(),
         "playlist_seq": g.playlist_seq,
         "last_publish_age_s": g.last_publish.map(|t| t.elapsed().as_secs()),
         "refreshing": refreshing,
@@ -381,6 +389,13 @@ fn refresher(mut tw: Twitch, st: Arc<Mutex<State>>, log: Log) {
                 }
                 g.in_break = s.timeline.in_break();
                 g.breaks = s.timeline.stats.breaks;
+                // Republish the envelope every refresh: an in-session
+                // re-resolve can change the pick (1440p HEVC <-> 1080p H.264)
+                // and a stale master would strand the TV decoder.
+                g.qualities = s.main.variants.clone();
+                g.quality = s.main.quality.clone();
+                g.inf = s.main.inf.clone();
+                g.high = s.main.playing_high;
                 g.last_status = Some(status_json(&g, &s, false));
                 g.session = Some(s);
             }

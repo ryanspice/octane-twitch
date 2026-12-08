@@ -220,8 +220,15 @@ pub struct LiveSession {
     /// Full cycles through every backup way during ad breaks (each new way
     /// resolves a fresh token; see rotate_backup).
     pub backup_cycles: usize,
-    /// Consecutive breaking refreshes with main ads and no clean backup.
+    /// Consecutive purely-ad backup batches from the current way; the way
+    /// gets this many chances to flip clean before rotation (a mixed batch
+    /// with any clean segment never counts).
+    backup_ad_streak: usize,
+    /// Consecutive breaking refreshes with main ads and no appended clean backup.
     starved_refreshes: usize,
+    /// Last backup batch's clean segments, kept one refresh so a break that
+    /// starts between polls can splice immediately instead of starving.
+    warm_backup: Vec<Segment>,
     pub last_error: Option<String>,
     /// Test hook: main segments between these instants count as a stitched break.
     pub fake_break: Option<(Instant, Instant)>,
@@ -232,7 +239,7 @@ impl LiveSession {
         let mut main = Upstream::new(Way { player_type: tw.cfg.main_player_type.clone(), platform: tw.cfg.platform.clone() }, max_height);
         main.high = true;
         let backups = tw.cfg.backup.iter().map(|w| Upstream::new(w.clone(), max_height)).collect();
-        LiveSession { login: login.to_lowercase(), main, backups, timeline: Timeline::new(8), backup_at: 0, backup_ad_rotations: 0, backup_cycles: 0, starved_refreshes: 0, last_error: None, fake_break: None }
+        LiveSession { login: login.to_lowercase(), main, backups, timeline: Timeline::new(8), backup_at: 0, backup_ad_rotations: 0, backup_cycles: 0, backup_ad_streak: 0, starved_refreshes: 0, warm_backup: Vec::new(), last_error: None, fake_break: None }
     }
 
     fn rotate_backup(&mut self) {
@@ -248,12 +255,28 @@ impl LiveSession {
         self.backups[self.backup_at].cursor.drop_cursor();
     }
 
+    /// Purely-ad batches needed on one way before rotating away from it.
+    const BACKUP_AD_GRACE: usize = 3;
+
     fn on_backup_result(&mut self, breaking: bool, had_ad: bool, had_clean: bool) {
         if !breaking {
             self.backup_ad_rotations = 0;
+            self.backup_ad_streak = 0;
+            return;
+        }
+        if had_clean {
+            // Any clean segment: this way is (becoming) usable — stay,
+            // even if the same batch also carried an ad segment.
+            self.backup_ad_rotations = 0;
+            self.backup_ad_streak = 0;
             return;
         }
         if had_ad {
+            self.backup_ad_streak += 1;
+            if self.backup_ad_streak < Self::BACKUP_AD_GRACE {
+                return; // give this session a few chances to flip clean
+            }
+            self.backup_ad_streak = 0;
             if self.backup_ad_rotations < self.backups.len().saturating_sub(1) {
                 self.backup_ad_rotations += 1;
             } else {
@@ -264,8 +287,6 @@ impl LiveSession {
                 self.backup_cycles += 1;
             }
             self.rotate_backup();
-        } else if had_clean {
-            self.backup_ad_rotations = 0;
         }
     }
 
@@ -312,6 +333,9 @@ impl LiveSession {
                     let had_ad = b.iter().any(|s| s.is_ad(&live_title));
                     let had_clean = b.iter().any(|s| !s.is_ad(&live_title));
                     self.on_backup_result(breaking, had_ad, had_clean);
+                    // Keep this batch's clean segments warm for a break that
+                    // starts between polls (dedupe guards repeats).
+                    self.warm_backup = b.iter().filter(|s| !s.is_ad(&live_title)).cloned().collect();
                     backup_new = b;
                 }
                 Err(e) => {
@@ -320,23 +344,34 @@ impl LiveSession {
                 }
             }
         }
+        // Break starting on a refresh whose fresh backup batch brought
+        // nothing clean: spend last refresh's warm clean segments now.
+        if breaking && !backup_new.iter().any(|s| !s.is_ad(&live_title)) && !self.warm_backup.is_empty() {
+            backup_new = std::mem::take(&mut self.warm_backup);
+        }
+        // Starved counting is post-dedup: only segments the timeline
+        // actually appended reset the counter (a clean-but-fully-deduped
+        // batch appends nothing and must not clear the fallback).
+        let main_ads = main_new.iter().any(|s| s.is_ad(&live_title));
+        self.timeline.ads_fallback = self.starved_refreshes >= 3;
+        let appended_clean = if let Some(e) = main_err {
+            if backup_new.iter().any(|s| !s.is_ad(&live_title)) {
+                self.last_error = Some(format!("main: {e:#}"));
+                self.timeline.push(&[], &backup_new, &live_title)
+            } else {
+                return Err(e);
+            }
+        } else {
+            self.timeline.push(&main_new, &backup_new, &live_title)
+        };
         self.starved_refreshes = Self::starved_update(
             self.starved_refreshes,
             breaking,
-            main_new.iter().any(|s| s.is_ad(&live_title)),
-            backup_new.iter().any(|s| !s.is_ad(&live_title)),
+            main_ads,
+            appended_clean > 0,
         );
-        // ~6 s without any clean segment: play main's ads rather than freeze.
+        // ~6 s without any appended clean segment: play main's ads rather than freeze.
         self.timeline.ads_fallback = self.starved_refreshes >= 3;
-        if let Some(e) = main_err {
-            if backup_new.iter().any(|s| !s.is_ad(&live_title)) {
-                self.last_error = Some(format!("main: {e:#}"));
-                self.timeline.push(&[], &backup_new, &live_title);
-                return Ok(());
-            }
-            return Err(e);
-        }
-        self.timeline.push(&main_new, &backup_new, &live_title);
         Ok(())
     }
 
@@ -355,6 +390,11 @@ impl LiveSession {
 
     fn main_breaking(&self, main_new: &[Segment], live_title: &str) -> bool {
         main_new.iter().any(|s| s.is_ad(live_title)) || (main_new.is_empty() && self.timeline.in_break())
+    }
+
+    /// Consecutive starved refreshes (post-dedup); exposed for /status.
+    pub fn starved_refreshes(&self) -> usize {
+        self.starved_refreshes
     }
 
     pub fn backup_quality(&self) -> &str {
@@ -425,20 +465,32 @@ mod tests {
         // Every rotated-to way must resolve fresh (no warm stitched session reuse).
         s.backups[1].url = Some("warm".into());
 
+        // Grace: a way gets BACKUP_AD_GRACE purely-ad batches before rotating.
         for expected in 1..n {
-            s.on_backup_result(true, true, false);
+            for _ in 0..super::LiveSession::BACKUP_AD_GRACE {
+                s.on_backup_result(true, true, false);
+            }
             assert_eq!(s.backup_at, expected);
         }
         assert_eq!(s.backups[1].url, None);
         // All ways carried ads: cycle again from the first way instead of
         // parking on the last session for the rest of the break.
-        s.on_backup_result(true, true, false);
+        for _ in 0..super::LiveSession::BACKUP_AD_GRACE {
+            s.on_backup_result(true, true, false);
+        }
         assert_eq!(s.backup_at, 0);
         assert_eq!(s.backup_cycles, 1);
         assert_eq!(s.backup_ad_rotations, 0);
-        s.on_backup_result(true, true, false);
+        for _ in 0..super::LiveSession::BACKUP_AD_GRACE {
+            s.on_backup_result(true, true, false);
+        }
         assert_eq!(s.backup_at, 1);
         assert_eq!(s.backup_ad_rotations, 1);
+        // A mixed batch (ad + clean) never rotates and resets the streak.
+        s.on_backup_result(true, true, true);
+        assert_eq!(s.backup_at, 1);
+        assert_eq!(s.backup_ad_streak, 0);
+        assert_eq!(s.backup_ad_rotations, 0);
 
         // Once the break ends, rotation budget resets.
         s.on_backup_result(false, false, true);

@@ -92,7 +92,14 @@ impl App {
             }
             let fatal = player.live_fatal.take();
             let playing_live = player.phase == Phase::Playing && !player.paused;
+            // Mid-break with the ads fallback engaged the picture advancing
+            // on ads is the intended degraded state: a still-reload would
+            // only cut to Loading. Fatal pipeline events still act.
+            let suppressed = fatal.is_none() && player.proxy.ads_fallback();
             match self.stalls.wd.tick(now_ms, playing_live, player.proxy.playlist_seq(), fatal.is_some(), self.qpick.is_none()) {
+                _ if suppressed => {
+                    self.stalls.wd.reset_for_load(now_ms);
+                }
                 ot_core::watchdog::WatchAction::None => {}
                 ot_core::watchdog::WatchAction::Reload => {
                     let why = fatal.as_deref().unwrap_or("picture still");
@@ -129,12 +136,15 @@ impl App {
         let login = player.login.clone();
         match self.stalls.high_off {
             None if player.proxy.high() && player.in_break() => {
-                if self.stalls.high_back.is_some_and(|t| t.elapsed() < Duration::from_secs(60)) {
-                    self.stalls.high_stay = true;
-                    crate::log("high: a break again soon after the 1440p came back: this stream stays at 1080p");
+                // A break soon after restoring is handled the same way (the
+                // codec restart is unavoidable either way); remember it so
+                // restore below stays truthful.
+                let again_soon = self.stalls.high_back.is_some_and(|t| t.elapsed() < Duration::from_secs(60));
+                crate::log(if again_soon {
+                    "high: a break soon after the 1440p came back: down to 1080p again"
                 } else {
-                    crate::log("high: a commercial break under the 1440p: the stream starts again at 1080p");
-                }
+                    "high: a commercial break under the 1440p: the stream starts again at 1080p"
+                });
                 self.stalls.high_off = Some(Instant::now());
                 self.stalls.saw_break = false;
                 player.proxy.set_max_height(1080);
@@ -143,9 +153,25 @@ impl App {
             // (the guest's session is published within a moment: what showed before is the 1440p's)
             Some(t) if !self.stalls.high_stay && t.elapsed() >= SETTLE => {
                 self.stalls.saw_break |= player.in_break();
-                let over = (self.stalls.saw_break && !player.in_break()) || (!self.stalls.saw_break && t.elapsed() >= Duration::from_secs(60));
+                // Restore only on observed truth: the break was seen AND has
+                // ended. If the guest session never observed a break (fast
+                // break missed between polls), wait until the 1080p session
+                // is stable instead of a blind 60 s guess: restore after
+                // 10 s of continuous no-break *with position advancing*.
+                let over = if self.stalls.saw_break {
+                    !player.in_break()
+                } else {
+                    t.elapsed() >= Duration::from_secs(10)
+                        && !player.in_break()
+                        && player.phase == Phase::Playing
+                        && !player.paused
+                };
                 if over {
-                    crate::log("high: the break is over: back to the 1440p");
+                    if self.stalls.saw_break {
+                        crate::log("high: the break is over: back to the 1440p");
+                    } else {
+                        crate::log("high: no break observed on the guest session; stable 10s: back to the 1440p");
+                    }
                     self.stalls.high_off = None;
                     self.stalls.high_back = Some(Instant::now());
                     player.proxy.set_max_height(self.effective_max_height());
