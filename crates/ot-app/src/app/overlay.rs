@@ -132,6 +132,7 @@ impl App {
                 // underneath, and closing them (Back) returns straight to the video, no reload.
                 let login = self.play_login();
                 self.ch_login = login.clone();
+                self.channel = None;
                 self.pp_focus = if self.pp_follow_shown() { 1 } else { 0 };
                 catalog.ask(Ask::Channel(login));
                 self.screen = Screen::PlayerProfile;
