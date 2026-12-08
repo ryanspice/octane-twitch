@@ -75,6 +75,9 @@ pub struct Timeline {
     /// (same batch, PDTs at/ahead of the dropped ad's slot) is exempt from
     /// overlap drops until the first main-live append or a behind segment.
     warm_splice_open: bool,
+    /// Ad segments dropped while starved, retained so the fallback can
+    /// start the pod at its beginning instead of mid-pod.
+    retained_ads: Vec<Segment>,
     /// A main-live segment was appended earlier in this push (mid-refresh
     /// break): same-batch overlaps then dedupe normally, no splice entry.
     push_main_appended: bool,
@@ -83,7 +86,7 @@ pub struct Timeline {
 
 impl Timeline {
     pub fn new(window: usize) -> Timeline {
-        Timeline { window: window.max(3), segs: Vec::new(), first_seq: 0, disc_seq: 0, target_duration: 3, last: None, in_break: false, last_at: 0, last_main_at: 0, last_backup_at: 0, last_live_at: 0, disc_pending: false, allow_repeats: false, ads_fallback: false, warm_splice_open: false, push_main_appended: false, stats: Stats::default() }
+        Timeline { window: window.max(3), segs: Vec::new(), first_seq: 0, disc_seq: 0, target_duration: 3, last: None, in_break: false, last_at: 0, last_main_at: 0, last_backup_at: 0, last_live_at: 0, disc_pending: false, allow_repeats: false, ads_fallback: false, warm_splice_open: false, push_main_appended: false, retained_ads: Vec::new(), stats: Stats::default() }
     }
 
     pub fn in_break(&self) -> bool {
@@ -124,13 +127,12 @@ impl Timeline {
         // sit at/behind last_at by design (it is last refresh's edge,
         // contiguous with the picture). Allow exactly that one (marked
         // discontinuity by the source change), then normal rules resume.
-        // The warm splice is exactly the boundary: a backup segment whose
-        // start equals the picture's last segment start (contiguous edge),
-        // arriving while the last appended source is still main AND no
-        // main-live segment was appended in this push yet (lives go first,
-        // so last==Main here means a prior push's segment — the mid-refresh
-        // case has at == last_main_at from *this* batch and dedupes).
-        let splice_entry = src == Source::Backup && self.in_break && at > 0 && at == self.last_at
+        // The warm splice entry is the first backup segment STRICTLY BEYOND
+        // the picture (at > last_at): admitting at == last_at replays the
+        // last main segment's own 2 s (verified by both DeepSeek splice
+        // reviewers). Segments at/behind last_at dedupe as repeats; the
+        // warm batch still supplies the at > last_at followers.
+        let splice_entry = src == Source::Backup && self.in_break && at > 0 && at > self.last_at
             && matches!(self.last, Some((Source::Main, _)))
             && !self.push_main_appended;
         // Judge lag against the last LIVE picture, not the ad pod's clock:
@@ -222,7 +224,16 @@ impl Timeline {
             let clean: Vec<&Segment> = backup_new.iter().filter(|s| !s.is_ad(live_title)).collect();
             if clean.is_empty() && ads > 0 && self.ads_fallback {
                 // No clean backup anywhere: a moving picture with ads beats a
-                // frozen frame for the rest of the break.
+                // frozen frame for the rest of the break. Play the retained
+                // pod head first so the break starts at the pod's beginning.
+                let head: Vec<Segment> = std::mem::take(&mut self.retained_ads);
+                for s in &head {
+                    let before = self.stats.main;
+                    self.append_liveflag(s, Source::Main, false);
+                    if self.stats.main > before {
+                        self.stats.ads_played += 1;
+                    }
+                }
                 for s in main_new.iter().filter(|s| s.is_ad(live_title)) {
                     let before = self.stats.main;
                     self.append_liveflag(s, Source::Main, false);
@@ -235,6 +246,12 @@ impl Timeline {
                 self.stats.ads_dropped += ads as u64;
                 if clean.is_empty() && ads > 0 {
                     self.stats.starved += 1;
+                    // Retain the pod head (bounded) for the fallback.
+                    for s in main_new.iter().filter(|s| s.is_ad(live_title)) {
+                        if self.retained_ads.len() < 16 {
+                            self.retained_ads.push(s.clone());
+                        }
+                    }
                 }
                 let before = self.stats.backup;
                 for s in clean {
@@ -243,6 +260,7 @@ impl Timeline {
                 return (self.stats.backup - before) as usize;
             }
         } else {
+            self.retained_ads.clear();
             self.stats.ads_dropped += ads as u64;
             if !lives.is_empty() {
                 self.in_break = false;
@@ -344,20 +362,22 @@ mod tests {
         t.push(&[seg(1, "Amazon|1", "ad")], &[seg(9, "Amazon|1", "ad")], "live");
         assert_eq!(t.stats.starved, 1);
         assert_eq!(t.sketch(), "M");
-        // Fallback on: main's ads play (moving picture) instead of freezing.
+        // Fallback on: the retained pod head (seg1) plays first, then the
+        // current ad — the pod starts at its beginning, not mid-pod.
         t.ads_fallback = true;
         t.push(&[seg(2, "Amazon|1", "ad")], &[seg(10, "Amazon|1", "ad")], "live");
-        assert_eq!(t.sketch(), "M|M");
+        assert_eq!(t.sketch(), "M|MM");
+        assert_eq!(t.stats.ads_played, 2);
         assert_eq!(t.stats.starved, 1);
         assert_eq!(t.stats.ads_dropped, 1);
         // A clean backup segment takes over again without dropping the ads count.
         t.push(&[seg(3, "Amazon|1", "ad")], &[seg(11, "live", "b")], "live");
-        assert_eq!(t.sketch(), "M|M|b");
+        assert_eq!(t.sketch(), "M|MM|b");
         assert_eq!(t.stats.ads_dropped, 2);
         // Break over: back to main live segments.
         t.push(&[seg(4, "live", "m")], &[], "live");
         assert!(!t.in_break());
-        assert_eq!(t.sketch(), "M|M|b|M");
+        assert_eq!(t.sketch(), "M|MM|b|M");
     }
 
     #[test]
@@ -427,16 +447,18 @@ mod tests {
             ..seg(seq, title, map)
         };
         let mut t = Timeline::new(8);
-        // Live main at 12:01:00; warm backup batch's newest segment is at
-        // 12:01:00 (last refresh's edge) — at last_at, would be dropped.
+        // Live main at 12:01:00. Warm batch: one segment AT last_at (the
+        // boundary duplicate — must NOT replay) and one beyond the picture.
         t.push(&[dated_min(1, 1, 0, "live", "m")], &[], "live");
-        t.push(&[dated_min(2, 1, 2, "Amazon|1", "ad")], &[dated_min(50, 1, 0, "live", "b"), dated_min(51, 1, 2, "live", "b")], "live");
-        // Entry splice lands (discontinuity), next segment follows normally.
-        assert_eq!(t.sketch(), "M|bb");
+        let appended = t.push(&[dated_min(2, 1, 2, "Amazon|1", "ad")], &[dated_min(50, 1, 0, "live", "b"), dated_min(51, 1, 2, "live", "b")], "live");
+        // Only the beyond-picture segment lands (discontinuity via source change).
+        assert_eq!(t.sketch(), "M|b");
+        assert_eq!(appended, 1);
+        assert_eq!(t.stats.repeats, 1);
         // A further behind segment is dropped (no rewind past the entry);
         // the at-edge follower appends same-source (no new discontinuity).
         t.push(&[dated_min(3, 1, 4, "Amazon|1", "ad")], &[dated_min(52, 0, 58, "live", "b"), dated_min(53, 1, 4, "live", "b")], "live");
-        assert_eq!(t.sketch(), "M|bbb");
+        assert_eq!(t.sketch(), "M|bb");
     }
 
     #[test]

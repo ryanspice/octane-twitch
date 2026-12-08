@@ -395,12 +395,15 @@ impl LiveSession {
         // batch appends nothing and must not clear the fallback).
         // Arm the fallback from the CURRENT counter before pushing so a
         // session born into a break (starved seeded >= 3 by the caller)
-        // publishes ads on its first refresh, not its fourth.
+        // publishes ads on its first refresh, not its fourth. Threshold 1:
+        // once a breaking refresh appended no clean segment, a freeze
+        // buys nothing — the retained pod head plays immediately instead
+        // of ~6 s of still picture. (The counter still tracks depth.)
         let main_ads = main_new.iter().any(|s| s.is_ad(&live_title));
         if breaking && self.starved_refreshes == 0 && self.timeline.segments().is_empty() {
             self.starved_refreshes = 3;
         }
-        self.timeline.ads_fallback = self.starved_refreshes >= 3;
+        self.timeline.ads_fallback = self.starved_refreshes >= 1;
         let appended_clean = if let Some(e) = main_err {
             if backup_new.iter().any(|s| !s.is_ad(&live_title)) {
                 self.last_error = Some(format!("main: {e:#}"));
@@ -417,11 +420,10 @@ impl LiveSession {
             main_ads,
             appended_clean > 0,
         );
-        // ~6 s without any appended clean segment: play main's ads rather than freeze.
-        // (The pre-push assignment above arms it for THIS push when the
-        // counter already crossed; this one takes effect next push — the
-        // pair is intentional, do not collapse.)
-        self.timeline.ads_fallback = self.starved_refreshes >= 3;
+        // No appended clean segment this breaking refresh: play main's ads
+        // (pod head retained) rather than freeze. The pre-push assignment
+        // above arms it for THIS push; this one keeps it armed next push.
+        self.timeline.ads_fallback = self.starved_refreshes >= 1;
         Ok(())
     }
 
