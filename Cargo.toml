@@ -4,7 +4,7 @@ members = ["crates/ot-core", "crates/otctl", "crates/ot-app"]
 default-members = ["crates/ot-core", "crates/otctl"]
 
 [workspace.package]
-version = "0.4.0"
+version = "0.4.1"
 edition = "2021"
 license = "GPL-3.0-only"
 repository = "https://github.com/andreswhr/octane-twitch"

@@ -4,6 +4,11 @@ Each release's ipk is attached to its GitHub Release. Versions follow [Semantic 
 
 ## [Unreleased]
 
+## [0.4.1]
+
+Local build on 0.4.0 retaining draft PR #12 (player navigation and playback isolation, live playback offered when an
+ongoing recording refuses to play), plus row preview pictures refreshing when returning to a screen or list.
+
 ## [0.4.0]
 
 - Player overlay: compact icon buttons for Options (gear), Show/Hide Chat (rounded speech bubble) and Go Back (`<`),
