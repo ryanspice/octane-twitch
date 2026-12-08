@@ -592,7 +592,7 @@ impl App {
             let acc = self.accent.cur;
             if self.lg_plus() {
                 theme::accent_fill(g, 56.0, 34.0, 54.0, 54.0, theme::RADIUS, &acc);
-                self.icons.draw(g, Icon::Back, 68.0, 45.0, 30.0, acc.fg);
+                self.icons.draw(g, Icon::Back, 68.0, 46.0, 30.0, acc.fg);
             } else {
                 theme::accent_fill(g, 56.0, 34.0, 152.0, 52.0, theme::RADIUS, &acc);
                 t.draw_centered(g, tr("‹  Back"), 56.0 + 76.0, 46.0, 24, Weight::Bold, acc.fg);

@@ -22,7 +22,7 @@ impl App {
             // LG Minimal + merges Home's refresh into the logo itself.
             self.hit(bx, by, brand_w, brand_h, Hit::Refresh);
             if self.in_menu && self.menu_refresh {
-                theme::accent_fill(g, bx + 1.0, bar_cy - 27.0, 54.0, 54.0, theme::RADIUS, &acc);
+                theme::accent_fill(g, bx + 7.0, bar_cy - 27.0, 54.0, 54.0, theme::RADIUS, &acc);
             }
         }
         let logo = self.logo.get_or_insert_with(|| {
