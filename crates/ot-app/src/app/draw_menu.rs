@@ -10,17 +10,22 @@ impl App {
         let acc = self.accent.cur;
         let bar_cy = 58.0;
 
-        // 1. Top-left brand panel (wider, measured against "Octane").
-        let brand_w = 12.0 + 44.0 + 12.0 + t.measure("Octane", 30, Weight::Bold) + 28.0;
+        // 1. Top-left brand: the panel and wordmark, or (LG Minimal +) the logo mark alone, no chrome.
+        let plus = self.lg_plus();
+        let brand_w = if plus { 12.0 + 44.0 } else { 12.0 + 44.0 + 12.0 + t.measure("Octane", 30, Weight::Bold) + 28.0 };
         let brand_h = 64.0;
         let (bx, by) = (56.0, bar_cy - brand_h / 2.0);
-        theme::panel(g, bx, by, brand_w, brand_h, theme::RADIUS);
+        if !plus {
+            theme::panel(g, bx, by, brand_w, brand_h, theme::RADIUS);
+        }
         let logo = self.logo.get_or_insert_with(|| {
             let im = image::load_from_memory(include_bytes!("../ui/logo-menu.png")).expect("logo").to_rgba8();
             crate::ui::gfx::Texture::upload(im.as_raw(), im.width() as i32, im.height() as i32, false, 1.0)
         });
         g.image(logo, bx + 12.0, bar_cy - 22.0, 44.0, 44.0, 0.0, rgba(255, 255, 255, 255));
-        t.draw(g, "Octane", bx + 68.0, bar_cy - 18.0, 30, Weight::Bold, TEXT);
+        if !plus {
+            t.draw(g, "Octane", bx + 68.0, bar_cy - 18.0, 30, Weight::Bold, TEXT);
+        }
 
         // 1b. Home's refresh button right of the brand panel.
         if self.screen == Screen::Home {
@@ -29,7 +34,7 @@ impl App {
             self.hit(rx, ry, 64.0, 64.0, Hit::Refresh);
             if ref_focused {
                 theme::accent_fill(g, rx, ry, 64.0, 64.0, theme::RADIUS, &acc);
-            } else {
+            } else if !plus {
                 theme::panel(g, rx, ry, 64.0, 64.0, theme::RADIUS);
             }
             let base_fg = if ref_focused { acc.fg } else { TEXT };
@@ -84,7 +89,9 @@ impl App {
         let cap_h = 74.0;
         let cap_x = ((W - total_w) / 2.0).max(left_bound);
         let cap_y = bar_cy - cap_h / 2.0;
-        theme::panel(g, cap_x, cap_y, total_w, cap_h, 18.0);
+        if !plus {
+            theme::panel(g, cap_x, cap_y, total_w, cap_h, 18.0);
+        }
 
         let mut tab_x = vec![0.0f32; menu.len()];
         let mut cx = cap_x + 8.0;
@@ -112,7 +119,7 @@ impl App {
         }
 
         // Current tab's flat marker when focus is in the content.
-        if (!self.in_menu || self.menu_refresh) && current < menu.len() {
+        if (!self.in_menu || self.menu_refresh) && current < menu.len() && !plus {
             let (tx, tw) = (tab_x[current], widths[current]);
             let (ty, th) = (bar_cy - 29.0, 58.0);
             g.rrect(tx, ty, tw, th, theme::RADIUS, rgba(255, 255, 255, 22));
@@ -132,11 +139,21 @@ impl App {
             self.hit(tab_x[i], cap_y, widths[i], cap_h, Hit::Menu(i));
         }
 
-        // 3. Far-right: the 24h clock panel (`23:21`).
+        // 3. Far-right: the 24h clock. In LG Minimal + there is no account panel: the clock itself takes
+        // its place in the menu focus (highlight it and OK opens Settings, as the account panel did).
         let clock = local_clock();
         let clock_w = t.measure(&clock, 28, Weight::Bold) + 46.0;
         let clock_h = 64.0;
         let (clk_x, clk_y) = (W - 56.0 - clock_w, bar_cy - clock_h / 2.0);
+        if plus {
+            let focused = self.in_menu && !self.menu_refresh && self.menu == menu.len();
+            self.hit(clk_x, clk_y, clock_w, clock_h, Hit::Menu(menu.len()));
+            if focused {
+                theme::accent_fill(g, clk_x, clk_y, clock_w, clock_h, theme::RADIUS, &acc);
+            }
+            t.draw_centered(g, &clock, clk_x + clock_w / 2.0, bar_cy - 17.0, 28, Weight::Bold, if focused { acc.fg } else { TEXT });
+            return;
+        }
         theme::panel(g, clk_x, clk_y, clock_w, clock_h, theme::RADIUS);
         t.draw_centered(g, &clock, clk_x + clock_w / 2.0, bar_cy - 17.0, 28, Weight::Bold, TEXT);
 

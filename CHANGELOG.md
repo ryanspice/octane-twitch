@@ -19,7 +19,11 @@ ongoing recording refuses to play), plus row preview pictures refreshing when re
   always pushes the best quality the stream offers and never steps down after stalls; the stall ceiling and the
   1440p ad-break drop still apply under plain Auto.
 - Settings › Theme switches between the LG Minimal look and the original liquid-glass look (frosted panels,
-  ambient orbs, glow), in the same layout.
+  ambient orbs, glow), in the same layout. LG Minimal + goes further: no backdrop picture, tile, bar or row
+  backgrounds, the logo mark without the wordmark or its panel, and no account panel — the clock takes its place
+  (highlight it and OK opens Settings).
+- Settings › Background Animation (under Theme) turns the ambient moving light on or off independently of the
+  theme, so it stays as set when switching between LG Minimal, LG Minimal + and Original.
 
 ## [0.4.0]
 

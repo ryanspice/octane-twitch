@@ -148,6 +148,7 @@ enum Set {
     StartPage,
     Accent,
     Theme,
+    BackgroundAnimation,
     Language,
     Mature,
     Quality,
@@ -165,11 +166,12 @@ enum Set {
     Updates,
     Version,
 }
-const SETTINGS: [Set; 20] = [
+const SETTINGS: [Set; 21] = [
     Set::Profile,
     Set::StartPage,
     Set::Accent,
     Set::Theme,
+    Set::BackgroundAnimation,
     Set::Language,
     Set::WatchHistory,
     Set::ClearHistory,
@@ -1193,6 +1195,17 @@ impl App {
         self.prefs.ui_theme == UiTheme::Original
     }
 
+    /// Settings › Theme: LG Minimal + — the minimal look without the chrome (no bar, tile or row
+    /// backgrounds; logo mark only; the clock in place of the account panel).
+    pub(super) fn lg_plus(&self) -> bool {
+        self.prefs.ui_theme == UiTheme::LgPlus
+    }
+
+    /// Settings › Background Animation: the ambient moving light, kept across themes.
+    pub(super) fn background_animation(&self) -> bool {
+        self.prefs.background_animation
+    }
+
     pub(super) fn refresh_home(&mut self, catalog: &Catalog) {
         if self.loading {
             return;
@@ -1208,7 +1221,7 @@ impl App {
         self.in_menu = false;
         self.menu_refresh = false;
         self.home_keep = false;
-        if self.original_theme() {
+        if self.background_animation() {
             self.orbs.push(if i >= prev { OrbPush::TabRight } else { OrbPush::TabLeft }, 0.85);
         }
         let menu = self.menu_items();

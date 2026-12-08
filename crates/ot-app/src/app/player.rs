@@ -165,7 +165,7 @@ impl App {
     }
 
     pub(super) fn open(&mut self, card: Card, player: &mut Player, catalog: &Catalog) {
-        if self.original_theme() {
+        if self.background_animation() {
             self.orbs.push(OrbPush::Ok, 1.0);
         }
         match card.kind {
@@ -536,7 +536,7 @@ impl App {
         }
         self.screen = self.back_to;
         self.playing = None;
-        if self.original_theme() {
+        if self.background_animation() {
             self.orbs.push(OrbPush::Back, 1.0);
         }
     }

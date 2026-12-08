@@ -45,7 +45,7 @@ impl GlassBackdrop {
 
     /// Re-bakes the small blurred glass backdrop when the hero image or accent changes (or every
     /// ~0.25 s while orbs drift). Runs into a tiny 240x135 FBO (~0.5 ms on TV GPU).
-    pub fn update(&mut self, g: &mut Gfx, hero: Option<&Texture>, orbs: &Orbs, accent: &Accent, bg: Color, now_s: f32) {
+    pub fn update(&mut self, g: &mut Gfx, hero: Option<&Texture>, orbs: &Orbs, orb_strength: f32, accent: &Accent, bg: Color, now_s: f32) {
         if self.broken {
             return;
         }
@@ -73,7 +73,7 @@ impl GlassBackdrop {
             g.image(tex, 0.0, 0.0, W, H, 0.0, alpha(0xffff_ffff, 0.88));
             g.draw_vignette(false, bg);
         }
-        orbs.draw(g, 0.85, accent);
+        orbs.draw(g, orb_strength, accent);
         g.target_end();
 
         // 2. Downsample to 240x135 (FBO textures are bottom-up, so flip v: 1..0).

@@ -41,17 +41,20 @@ impl Language {
     }
 }
 
-/// The app's look (Settings › Theme): the flat LG webOS minimalism, or the original liquid-glass theme.
+/// The app's look (Settings › Theme): the flat LG webOS minimalism, LG Minimal + (the same without
+/// the chrome: no bar/tile/row backgrounds, logo mark only, the clock in place of the account
+/// panel), or the original liquid-glass theme.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "lowercase")]
 pub enum UiTheme {
     #[default]
     Lg,
+    LgPlus,
     Original,
 }
 
 impl UiTheme {
-    pub const ALL: &'static [Self] = &[Self::Lg, Self::Original];
+    pub const ALL: &'static [Self] = &[Self::Lg, Self::LgPlus, Self::Original];
 
     pub fn step(self, delta: isize) -> Self {
         cycle(Self::ALL, self, delta)
@@ -405,6 +408,8 @@ pub struct Prefs {
     pub language: Language,
     /// The app's look (default: the LG minimal theme).
     pub ui_theme: UiTheme,
+    /// Ambient moving background light (Settings › Background Animation), in any theme.
+    pub background_animation: bool,
 
     // ---- Playback ----
     /// Remembered starting quality (`None` = Auto; a height of [`QualityPref::AUTO_MAX_HEIGHT`] = Auto (max)).
@@ -462,6 +467,7 @@ impl Default for Prefs {
             accent: "dynamic".into(),
             language: Language::System,
             ui_theme: UiTheme::Lg,
+            background_animation: false,
 
             remembered_quality: None,
             ads_notice: true,
@@ -532,6 +538,7 @@ impl Prefs {
             field!(accent);
             field!(language);
             field!(ui_theme);
+            field!(background_animation);
             field!(remembered_quality);
             field!(ads_notice);
             field!(mature_warning);
@@ -766,11 +773,17 @@ mod tests {
         fs::create_dir_all(&dir).unwrap();
         let mut p = Prefs::default();
         assert_eq!(p.ui_theme, UiTheme::Lg);
-        p.ui_theme = UiTheme::Original;
+        assert!(!p.background_animation);
+        assert_eq!(UiTheme::Lg.step(1), UiTheme::LgPlus);
+        assert_eq!(UiTheme::LgPlus.step(1), UiTheme::Original);
+        assert_eq!(UiTheme::Original.step(1), UiTheme::Lg);
+        p.ui_theme = UiTheme::LgPlus;
+        p.background_animation = true;
         p.remembered_quality = Some(QualityPref::auto_max());
         p.save(&dir).unwrap();
         let loaded = Prefs::load(&dir);
-        assert_eq!(loaded.ui_theme, UiTheme::Original);
+        assert_eq!(loaded.ui_theme, UiTheme::LgPlus);
+        assert!(loaded.background_animation);
         assert_eq!(loaded.remembered_quality, Some(QualityPref::auto_max()));
         assert!(loaded.remembered_quality.is_some_and(|q| q.is_auto_max()));
 

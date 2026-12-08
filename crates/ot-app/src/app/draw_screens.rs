@@ -88,7 +88,8 @@ impl App {
                 None
             };
             let acc = self.accent.cur;
-            self.glass_bg.update(g, hero_tex_ref, &self.orbs, &acc, BG, self.time_s);
+            let orb_strength = if self.background_animation() { 0.85 } else { 0.0 };
+            self.glass_bg.update(g, hero_tex_ref, &self.orbs, orb_strength, &acc, BG, self.time_s);
         }
     }
 
@@ -98,6 +99,13 @@ impl App {
         let k = ease(self.bg_fade);
         let has_prev = !self.bg_prev.is_empty();
         let has_cur = !self.bg_cur.is_empty();
+        if self.lg_plus() {
+            // LG Minimal + removes the backdrop picture: the flat background carries the rows.
+            if self.background_animation() {
+                self.orbs.draw(g, 0.85, &self.accent.cur);
+            }
+            return;
+        }
         let a0 = if self.original_theme() { 0.86 } else { 0.62 };
         if has_prev && (!has_cur || k < 0.999) {
             let a = if has_cur { a0 } else { a0 * (1.0 - k) };
@@ -114,9 +122,11 @@ impl App {
             if has_prev || has_cur {
                 g.draw_vignette(false, BG);
             }
-            self.orbs.draw(g, 0.85, &self.accent.cur);
         } else if has_prev || has_cur {
             g.rect(0.0, 0.0, W, H, rgba(10, 10, 12, 105));
+        }
+        if self.background_animation() {
+            self.orbs.draw(g, 0.85, &self.accent.cur);
         }
     }
 
@@ -143,7 +153,9 @@ impl App {
 
         let fade = img.fade(&c.image);
         if c.kind == Kind::Channel {
-            g.rrect(cx, cy, cw, ch, rad, SURFACE);
+            if !self.lg_plus() {
+                g.rrect(cx, cy, cw, ch, rad, SURFACE);
+            }
             let d = ch * 0.58;
             let fade = if c.ghost { fade * 0.45 } else { fade };
             match img.get(&c.image) {
@@ -152,7 +164,9 @@ impl App {
             }
             g.ring(cx + (cw - d) / 2.0, cy + (ch - d) / 2.0 - 8.0, d, d, d / 2.0, 2.0, rgba(255, 255, 255, 40));
         } else {
-            g.rrect(cx, cy, cw, ch, rad, SURFACE);
+            if !self.lg_plus() {
+                g.rrect(cx, cy, cw, ch, rad, SURFACE);
+            }
             if let Some(tex) = img.get(&c.image) {
                 g.image(tex, cx, cy, cw, ch, rad, alpha(0xffff_ffff, fade));
             }
@@ -160,7 +174,7 @@ impl App {
 
         if focused {
             theme::focus_ring(g, cx, cy, cw, ch, rad, &acc);
-        } else {
+        } else if !self.lg_plus() {
             g.ring(cx, cy, cw, ch, rad, 1.0, theme::BORDER);
         }
 
@@ -475,7 +489,7 @@ impl App {
             let lw = t.measure(live_lbl, 17, Weight::Bold) + 24.0;
             g.rrect(cx + (d - lw) / 2.0, cy + d - 18.0, lw, 30.0, 8.0, LIVE);
             t.draw_centered(g, live_lbl, cx + d / 2.0, cy + d - 14.0, 17, Weight::Bold, TEXT);
-        } else {
+        } else if !self.lg_plus() {
             g.ring(cx, cy, d, d, r, 1.5, rgba(255, 255, 255, 40));
         }
         if focused {
@@ -504,6 +518,8 @@ impl App {
                 g.image_uv_id(btex, 0.0, 0.0, W, H, 0.0, alpha(0xffff_ffff, 0.62), [0.0, 1.0, 1.0, 0.0]);
                 g.draw_vignette(false, BG);
             }
+        }
+        if self.background_animation() {
             self.orbs.draw(g, 0.88, &self.accent.cur);
         }
         if self.browse.is_empty() {
@@ -718,7 +734,7 @@ impl App {
 
     pub(super) fn draw_signin(&self, g: &mut Gfx, t: &mut Text) {
         let acc = self.accent.cur;
-        if self.original_theme() {
+        if self.background_animation() {
             self.orbs.draw(g, 1.05, &acc);
         }
 
@@ -761,7 +777,7 @@ impl App {
 
     pub(super) fn draw_profile(&mut self, g: &mut Gfx, t: &mut Text) {
         let acc = self.accent.cur;
-        if self.original_theme() {
+        if self.background_animation() {
             self.orbs.draw(g, 0.95, &acc);
         }
 

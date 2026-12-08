@@ -16,7 +16,7 @@ impl App {
             self.pointer_on = false;
         }
         self.lift = 0.0;
-        if self.original_theme() {
+        if self.background_animation() {
             let orb_k = match k {
                 Key::Left | Key::Rewind => OrbPush::Left,
                 Key::Right | Key::FastForward => OrbPush::Right,

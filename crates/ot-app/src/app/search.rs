@@ -173,7 +173,7 @@ impl App {
         }
 
         let acc = self.accent.cur;
-        if self.original_theme() {
+        if self.background_animation() {
             self.orbs.draw(g, 0.95, &acc);
         }
 

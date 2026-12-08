@@ -34,7 +34,7 @@ impl App {
         self.time_s += dt;
         self.lift = (self.lift + dt * 7.5).min(1.0);
         self.accent.tick(dt);
-        if self.original_theme() {
+        if self.background_animation() {
             let orb_layout = match self.screen {
                 Screen::Browse | Screen::Search => 1,
                 _ => 0,

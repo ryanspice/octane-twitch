@@ -72,6 +72,9 @@ impl App {
             Set::Theme if flip => {
                 self.prefs.ui_theme = self.prefs.ui_theme.step(if k == Key::Left { -1 } else { 1 });
             }
+            Set::BackgroundAnimation if flip => {
+                self.prefs.background_animation = !self.prefs.background_animation;
+            }
             Set::Language if flip => {
                 self.prefs.language = self.prefs.language.step(if k == Key::Left { -1 } else { 1 });
                 self.apply_lang();
@@ -184,8 +187,10 @@ impl App {
             }
             Set::Theme => match self.prefs.ui_theme {
                 UiTheme::Lg => (tr("Theme"), tr("LG Minimal").into(), tr("The flat minimal look: matte surfaces, thin focus ring.").into()),
+                UiTheme::LgPlus => (tr("Theme"), tr("LG Minimal +").into(), tr("LG Minimal without the chrome: no bar, tile or row backgrounds.").into()),
                 UiTheme::Original => (tr("Theme"), tr("Original").into(), tr("The liquid-glass look: frosted panels, ambient orbs and glow.").into()),
             },
+            Set::BackgroundAnimation => (tr("Background Animation"), on(self.prefs.background_animation), tr("Ambient moving light behind the screens, in any theme.").into()),
             Set::Language => {
                 let val = match self.prefs.language {
                     Language::System => match self.sys_lang {
@@ -276,7 +281,7 @@ impl App {
 
     pub(super) fn draw_settings(&mut self, g: &mut Gfx, t: &mut Text) {
         let acc = self.accent.cur;
-        if self.original_theme() {
+        if self.background_animation() {
             self.orbs.draw(g, 0.95, &acc);
         }
         t.draw(g, tr("Settings"), LEFT, 150.0, 52, Weight::Bold, TEXT);
@@ -293,7 +298,7 @@ impl App {
             self.hit(LEFT, y, w, rh - 14.0, Hit::Setting(i));
             if focused {
                 theme::accent_fill(g, LEFT, y, w, rh - 14.0, theme::RADIUS, &acc);
-            } else {
+            } else if !self.lg_plus() {
                 theme::panel(g, LEFT, y, w, rh - 14.0, theme::RADIUS);
             }
             let fg = if focused { acc.fg } else { TEXT };

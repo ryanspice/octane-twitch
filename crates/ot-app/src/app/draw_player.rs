@@ -185,7 +185,7 @@ impl App {
     /// The player's options page (bolli options.ts): Go Back alone over full-width rows.
     pub(super) fn draw_options(&mut self, g: &mut Gfx, t: &mut Text) {
         let acc = self.accent.cur;
-        if self.original_theme() {
+        if self.background_animation() {
             self.orbs.draw(g, 0.95, &acc);
         }
         if self.opt_focus.is_none() {
@@ -217,7 +217,7 @@ impl App {
     /// Twitch's QR pages (bolli qr.ts): a title, its line and the address, the code at the right.
     pub(super) fn draw_qr_page(&mut self, g: &mut Gfx, t: &mut Text) {
         let acc = self.accent.cur;
-        if self.original_theme() {
+        if self.background_animation() {
             self.orbs.draw(g, 0.95, &acc);
         }
         theme::accent_fill(g, 56.0, 38.0, 174.0, 54.0, theme::RADIUS, &acc);
@@ -245,7 +245,7 @@ impl App {
     /// bolli not-interested.ts: "Are you sure?" with Go Back and Yes, I'm sure.
     pub(super) fn draw_not_interested(&mut self, g: &mut Gfx, t: &mut Text) {
         let acc = self.accent.cur;
-        if self.original_theme() {
+        if self.background_animation() {
             self.orbs.draw(g, 0.95, &acc);
         }
         let name = self.pl_channel.as_ref().map(|c| c.display_name.clone()).unwrap_or_default();
