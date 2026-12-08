@@ -12,14 +12,16 @@ pub type SetFn = unsafe extern "C" fn(*const c_char, *mut SdlRect, *mut SdlRect)
 struct Plane {
     id: CString,
     set: SetFn,
+    /// Physical surface pixels per 1920x1080 layout unit (2.0 on a 3840x2160 surface, 1.0 on 1080p).
+    scale: f32,
 }
 
 static PLANE: OnceLock<Plane> = OnceLock::new();
 static LAST: std::sync::Mutex<(i32, i32, i32, i32)> = std::sync::Mutex::new((0, 0, 1920, 1080));
 
-pub fn init(id: &str, set: SetFn) {
+pub fn init(id: &str, set: SetFn, scale: f32) {
     if let Ok(id) = CString::new(id) {
-        let _ = PLANE.set(Plane { id, set });
+        let _ = PLANE.set(Plane { id, set, scale: if scale > 0.0 { scale } else { 1.0 } });
     }
 }
 
@@ -34,7 +36,10 @@ pub fn set(x: i32, y: i32, w: i32, h: i32) {
         *last = (x, y, w, h);
     }
     let mut src = SdlRect { x: 0, y: 0, w: 1920, h: 1080 };
-    let mut dst = SdlRect { x, y, w, h };
+    // The destination is in surface pixels: the same logical rect, scaled to the surface (identity at 1080p).
+    let s = p.scale;
+    let scaled = |v: i32| ((v as f32 * s).round() as i32).max(1);
+    let mut dst = SdlRect { x: (x as f32 * s).round() as i32, y: (y as f32 * s).round() as i32, w: scaled(w), h: scaled(h) };
     unsafe {
         (p.set)(p.id.as_ptr(), &mut src, &mut dst);
     }

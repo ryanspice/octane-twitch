@@ -40,6 +40,10 @@ pub enum Weight {
 const FALLBACKS: [&str; 3] = ["/usr/share/fonts/DroidSansFallback.ttf", "/usr/share/fonts/LG_Display_JP.ttf", "/usr/share/fonts/LG_Smart_UI_SC.ttf"];
 
 pub struct Text {
+    /// Rasterisation scale: glyphs are rendered at `px * density` and drawn back at `px` layout units,
+    /// so a 3840x2160 surface (density 2) gets native-resolution glyphs instead of a blurry 1080p upscale.
+    /// Fixed once at start-up from the surface size (main.rs); changing it clears every cache.
+    density: f32,
     path: CString,
     fallback: Option<CString>,
     /// (size, weight, fallback font)
@@ -60,6 +64,7 @@ impl Text {
         anyhow::ensure!(unsafe { TTF_Init() } == 0, "TTF_Init failed");
         let fallback = FALLBACKS.iter().find(|p| std::path::Path::new(p).exists()).and_then(|p| CString::new(*p).ok());
         Ok(Text {
+            density: 1.0,
             path: CString::new(font_path)?,
             fallback,
             fonts: HashMap::new(),
@@ -71,6 +76,26 @@ impl Text {
             frame: 0,
             emoji: super::images::Images::new(1),
         })
+    }
+
+    /// Sets the rasterisation scale (surface width / 1920, clamped to 1..=2) and drops all cached
+    /// glyphs and widths, which were rasterised at the old scale. Called once, before the first draw.
+    pub fn set_density(&mut self, density: f32) {
+        let density = density.clamp(1.0, 2.0);
+        if (density - self.density).abs() < f32::EPSILON {
+            return;
+        }
+        self.density = density;
+        self.fonts.clear();
+        self.cache.clear();
+        self.cache_len = 0;
+        self.widths.clear();
+        self.widths_len = 0;
+    }
+
+    /// A layout size as a raster size at this density.
+    fn raster_px(&self, px: i32) -> i32 {
+        ((px as f32 * self.density).round() as i32).max(1)
     }
 
     fn font_of(&mut self, px: i32, w: Weight, fb: bool) -> *mut c_void {
@@ -145,11 +170,13 @@ impl Text {
         if let Some(&width) = self.widths.get(&(px, w)).and_then(|m| m.get(s.as_ref())) {
             return width;
         }
-        let width = if self.fallback.is_none() || s.is_ascii() {
-            self.size_of(&s, px, w, false)
+        // Measured at the raster size, reported back in layout units (the caches key on layout `px`).
+        let raster = self.raster_px(px);
+        let width = (if self.fallback.is_none() || s.is_ascii() {
+            self.size_of(&s, raster, w, false)
         } else {
-            self.runs(&s).iter().map(|(r, fb)| self.size_of(r, px, w, *fb)).sum()
-        };
+            self.runs(&s).iter().map(|(r, fb)| self.size_of(r, raster, w, *fb)).sum::<f32>()
+        }) / self.density;
         if self.widths_len >= 2000 {
             self.widths.clear();
             self.widths_len = 0;
@@ -242,7 +269,8 @@ impl Text {
             entry.1 = self.frame;
             return Some(&entry.0);
         }
-        let parts: Vec<(Vec<u8>, i32, i32, i32)> = self.runs(&s).iter().filter_map(|(r, fb)| self.render(r, px, w, *fb)).collect();
+        let raster = self.raster_px(px);
+        let parts: Vec<(Vec<u8>, i32, i32, i32)> = self.runs(&s).iter().filter_map(|(r, fb)| self.render(r, raster, w, *fb)).collect();
         if parts.is_empty() {
             return None;
         }
@@ -268,7 +296,8 @@ impl Text {
             }
             x0 += pw;
         }
-        let tex = Texture::upload(&a, tw, th, true, 1.0);
+        // `density` tells alpha_tex to draw the raster texture at layout size (texels / density).
+        let tex = Texture::upload(&a, tw, th, true, self.density);
         let key = s.into_owned();
         let map = self.cache.entry((px, w)).or_default();
         map.insert(key.clone(), (tex, self.frame));
@@ -329,7 +358,7 @@ impl Text {
     fn draw_plain(&mut self, g: &mut Gfx, s: &str, x: f32, y: f32, px: i32, w: Weight, c: Color) -> f32 {
         match self.texture(s, px, w) {
             Some(t) => {
-                let tw = t.w as f32;
+                let tw = t.w as f32 / t.density;
                 g.alpha_tex(t, x, y, c);
                 tw
             }
@@ -342,7 +371,7 @@ impl Text {
         let tw = if super::emoji::has_emoji(s) {
             self.measure(s, px, w)
         } else if let Some(t) = self.texture(s, px, w) {
-            t.w as f32
+            t.w as f32 / t.density
         } else {
             self.measure_plain(s, px, w)
         };
@@ -353,7 +382,9 @@ impl Text {
     pub fn end_frame(&mut self) {
         self.frame += 1;
         self.emoji.pump(2);
-        if self.cache_len > 600 {
+        // (at density 2 each glyph texture carries 4x the texels, so the cache is kept smaller)
+        let limit = if self.density > 1.25 { 400 } else { 600 };
+        if self.cache_len > limit {
             let now = self.frame;
             let mut n = 0usize;
             for m in self.cache.values_mut() {

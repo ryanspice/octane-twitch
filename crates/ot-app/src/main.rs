@@ -118,6 +118,31 @@ fn key_of(ev: &SdlEvent) -> Option<app::Key> {
     })
 }
 
+/// The current display mode's size in pixels (1920x1080 when SDL cannot say).
+fn display_size() -> (i32, i32) {
+    let mut mode = SdlDisplayMode { format: 0, w: 0, h: 0, refresh_rate: 0, driver_data: std::ptr::null_mut() };
+    if unsafe { SDL_GetCurrentDisplayMode(0, &mut mode) } == 0 && mode.w > 0 && mode.h > 0 {
+        (mode.w, mode.h)
+    } else {
+        (1920, 1080)
+    }
+}
+
+/// The window size to ask for on a display of (w, h): the native size up to 3840x2160, else 1080p.
+/// The size SDL actually gives the GL surface (SDL_GL_GetDrawableSize) decides the render scale, so a
+/// backend that keeps a 1920x1080 surface on a 4K panel simply renders at scale 1 as before.
+fn pick_surface(w: i32, h: i32) -> (i32, i32) {
+    if w >= 3840 && h >= 2160 {
+        (3840, 2160)
+    } else if w >= 1920 && h >= 1080 {
+        (1920, 1080)
+    } else if w > 0 && h > 0 {
+        (w, h)
+    } else {
+        (1920, 1080)
+    }
+}
+
 fn run() -> anyhow::Result<()> {
     let launch: serde_json::Value = std::env::args().nth(1).and_then(|a| serde_json::from_str(&a).ok()).unwrap_or_default();
     let params = launch.get("parameters").cloned().unwrap_or(launch.clone());
@@ -133,17 +158,33 @@ fn run() -> anyhow::Result<()> {
         SDL_GL_SetAttribute(SDL_GL_CONTEXT_MAJOR_VERSION, 2);
         SDL_GL_SetAttribute(SDL_GL_ALPHA_SIZE, 8);
     }
-    let win = unsafe { SDL_CreateWindow(cstr("octane-twitch").as_ptr(), 0, 0, 1920, 1080, SDL_WINDOW_OPENGL | SDL_WINDOW_FULLSCREEN) };
+    let (disp_w, disp_h) = display_size();
+    let (req_w, req_h) = pick_surface(disp_w, disp_h);
+    let win = unsafe { SDL_CreateWindow(cstr("octane-twitch").as_ptr(), 0, 0, req_w, req_h, SDL_WINDOW_OPENGL | SDL_WINDOW_FULLSCREEN) };
     anyhow::ensure!(!win.is_null(), "SDL_CreateWindow: {}", sdl_error());
     let ctx = unsafe { SDL_GL_CreateContext(win) };
     anyhow::ensure!(!ctx.is_null(), "SDL_GL_CreateContext: {}", sdl_error());
     unsafe { SDL_GL_SetSwapInterval(1) };
-    let window_id = exported_window();
+    // The GL drawable is the surface every scale below derives from: 3840x2160 on a 4K panel that
+    // honours the request, 1920x1080 where it (or the display) does not. One 1920x1080 logical
+    // space is scaled to it in the vertex shader, so all draw and hit rects stay as they are.
+    let (mut surf_w, mut surf_h) = (req_w, req_h);
+    unsafe { SDL_GL_GetDrawableSize(win, &mut surf_w, &mut surf_h) };
+    if surf_w <= 0 || surf_h <= 0 {
+        (surf_w, surf_h) = (req_w, req_h);
+    }
+    let scale = surf_w as f32 / 1920.0;
+    log(&format!("display {disp_w}x{disp_h}, requested {req_w}x{req_h}, surface {surf_w}x{surf_h} (scale {scale:.2})"));
+    // A larger still decode only bounds the full-screen backdrop's softness on 4K; the 64 MiB /
+    // 450-slot budgets in ui/images.rs still bound every picture.
+    ui::images::set_decode_max_w(if scale > 1.25 { 1280 } else { 960 });
+    let window_id = exported_window(surf_w, surf_h, scale);
     log(&format!("exported window: {window_id:?}"));
 
-    let mut gfx = ui::gfx::Gfx::new(1920, 1080)?;
+    let mut gfx = ui::gfx::Gfx::new(surf_w, surf_h)?;
     let font = app_dir().join("inter.ttf");
     let mut text = ui::text::Text::new(&font.to_string_lossy())?;
+    text.set_density(scale);
     let mut images = ui::images::Images::new(4);
 
     let (lunah, replies) = luna::Luna::open(APP_ID)?;
@@ -486,6 +527,7 @@ fn run() -> anyhow::Result<()> {
                 "t_s": t0.elapsed().as_secs(), "screen": app.screen_name(), "phase": format!("{:?}", player.phase),
                 "channel": player.login, "video": player.video, "first_frame_ms": player.first_frame_ms,
                 "buffering": player.buffering, "in_break": player.in_break(), "ui_fps": fps, "draw_calls": gfx.draw_calls,
+                "surf_w": surf_w, "surf_h": surf_h, "scale": scale,
                 "rss_kb": rss_kb(), "pos": player.position, "dur": player.duration, "paused": player.paused,
                 "reloads": player.reloads, "seen_time": player.seen_time, "media_id": player.media_id_present(),
                 "last_event_age_s": player.last_event_at.map(|t| t.elapsed().as_secs()),
@@ -507,7 +549,9 @@ fn run() -> anyhow::Result<()> {
 }
 
 /// webOS 5+: the exported window the media pipeline renders into, covering the whole screen.
-fn exported_window() -> Option<String> {
+/// (surf_w, surf_h) is the GL surface in pixels; `scale` (surf_w / 1920) maps plane rects drawn in
+/// the 1920x1080 layout onto it (plane.rs).
+fn exported_window(surf_w: i32, surf_h: i32, scale: f32) -> Option<String> {
     type Create = unsafe extern "C" fn(i32) -> *const c_char;
     type Set = unsafe extern "C" fn(*const c_char, *mut SdlRect, *mut SdlRect) -> u32;
     unsafe {
@@ -521,13 +565,29 @@ fn exported_window() -> Option<String> {
         let id_s = std::ffi::CStr::from_ptr(id).to_string_lossy().into_owned();
         if let Some(set) = set {
             let mut src = SdlRect { x: 0, y: 0, w: 1920, h: 1080 };
-            let mut dst = SdlRect { x: 0, y: 0, w: 1920, h: 1080 };
+            let mut dst = SdlRect { x: 0, y: 0, w: surf_w, h: surf_h };
             set(id, &mut src, &mut dst);
         }
         if let Some(set) = set {
-            plane::init(&id_s, set);
+            plane::init(&id_s, set, scale);
         }
         Some(id_s).filter(|s| !s.is_empty())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::pick_surface;
+
+    /// The surface asked for: native up to 3840x2160, 1080p below that, never a zero size.
+    #[test]
+    fn pick_surface_caps_at_4k_and_falls_back_to_1080p() {
+        assert_eq!(pick_surface(3840, 2160), (3840, 2160));
+        assert_eq!(pick_surface(7680, 4320), (3840, 2160));
+        assert_eq!(pick_surface(1920, 1080), (1920, 1080));
+        assert_eq!(pick_surface(2560, 1440), (1920, 1080));
+        assert_eq!(pick_surface(1280, 720), (1280, 720));
+        assert_eq!(pick_surface(0, 0), (1920, 1080));
     }
 }
 

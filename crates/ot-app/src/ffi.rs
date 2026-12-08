@@ -75,6 +75,16 @@ impl Visibility {
     }
 }
 
+/// SDL_DisplayMode (SDL_video.h): pixel format, size in pixels, refresh rate, driver data.
+#[repr(C)]
+pub struct SdlDisplayMode {
+    pub format: u32,
+    pub w: c_int,
+    pub h: c_int,
+    pub refresh_rate: c_int,
+    pub driver_data: *mut c_void,
+}
+
 impl SdlEvent {
     pub fn kind(&self) -> u32 {
         u32::from_ne_bytes(self.0[0..4].try_into().unwrap())
@@ -105,6 +115,8 @@ extern "C" {
     pub fn SDL_GL_SetSwapInterval(i: c_int) -> c_int;
     pub fn SDL_PollEvent(e: *mut SdlEvent) -> c_int;
     pub fn SDL_GetWindowSize(w: *mut c_void, x: *mut c_int, y: *mut c_int);
+    pub fn SDL_GetCurrentDisplayMode(display_index: c_int, mode: *mut SdlDisplayMode) -> c_int;
+    pub fn SDL_GL_GetDrawableSize(w: *mut c_void, x: *mut c_int, y: *mut c_int);
     pub fn SDL_StartTextInput();
     pub fn SDL_StopTextInput();
     pub fn SDL_ShowCursor(toggle: c_int) -> c_int;

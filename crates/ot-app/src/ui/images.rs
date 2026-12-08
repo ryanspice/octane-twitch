@@ -21,6 +21,15 @@ const SHEET_W: u32 = 2048;
 const MAX_SLOTS: usize = 450;
 const MAX_VRAM_BYTES: usize = 64 * 1024 * 1024;
 const KEEP_S: u64 = 30;
+/// Widest a still is decoded to (its height follows its aspect). 960 at 1080p; main.rs raises it to
+/// 1280 on a >1080p surface so the full-screen hero backdrop is not a 960px upscale on a 4K panel.
+/// Still bounded by MAX_SLOTS / MAX_VRAM_BYTES like every other picture.
+static DECODE_MAX_W: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(960);
+
+/// Sets the still decode cap (clamped to a sane range). Called once at start-up, before any fetch.
+pub fn set_decode_max_w(w: u32) {
+    DECODE_MAX_W.store(w.clamp(640, 1920), std::sync::atomic::Ordering::Relaxed);
+}
 
 /// A sprite sheet's layout: frames of fw x fh, `cols` to a row, each shown until its `ends` (ms, cumulative).
 #[derive(Clone)]
@@ -133,7 +142,8 @@ fn decode(b: &[u8]) -> Option<Decoded> {
         }
     }
     let im = image::load_from_memory(b).ok()?;
-    let im = if im.width() > 960 { im.thumbnail(960, 960) } else { im };
+    let cap = DECODE_MAX_W.load(std::sync::atomic::Ordering::Relaxed);
+    let im = if im.width() > cap { im.thumbnail(cap, cap) } else { im };
     let rgba = im.to_rgba8();
     let (w, h) = rgba.dimensions();
     let raw = rgba.into_raw();
