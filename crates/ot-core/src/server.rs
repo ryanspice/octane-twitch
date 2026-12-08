@@ -22,6 +22,20 @@ impl Drop for ClientGuard {
     }
 }
 
+fn random_token_hex() -> String {
+    let mut buf = [0u8; 16];
+    // Best-effort entropy mix; the token only needs to stop casual local readers.
+    let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
+    let mut x = (nanos ^ ((std::process::id() as u128) << 64) ^ 0x9e37_79b9_7f4a_7c15u128) as u64;
+    for b in buf.iter_mut() {
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        *b = (x >> 32) as u8;
+    }
+    buf.iter().map(|b| format!("{b:02x}")).collect()
+}
+
 pub type Log = Arc<dyn Fn(&str) + Send + Sync>;
 pub type DebugFn = Arc<dyn Fn() -> String + Send + Sync>;
 
@@ -68,6 +82,9 @@ pub struct State {
     /// Cached transform of `vod` (body + recording flag), fetched at most
     /// once per VOD_CACHE_TTL so repeated TV polls don't re-download.
     vod_cache: Option<(Instant, String, bool)>,
+    /// Per-boot token required on /status and /debug/* (the TV player
+    /// cannot send headers, so it stays on the URL-token playlist paths).
+    pub api_token: String,
     pub vod_recording: bool,
     debug_log: Option<DebugFn>,
     debug_status: Option<DebugFn>,
@@ -108,6 +125,7 @@ impl State {
             auth: None,
             vod: String::new(),
             vod_cache: None,
+            api_token: random_token_hex(),
             vod_recording: false,
             debug_log: None,
             debug_status: None,
@@ -390,7 +408,13 @@ fn serve(mut stream: TcpStream, st: &Arc<Mutex<State>>, port: u16, agent: &ureq:
         }
         let mut parts = line.split_whitespace();
         let method = parts.next().unwrap_or("");
-        let path = parts.next().unwrap_or("/").to_string();
+        let raw_path = parts.next().unwrap_or("/").to_string();
+        // /status and /debug/* need ?t=<api_token>; playlist paths stay bare.
+        let (path, query) = match raw_path.split_once('?') {
+            Some((p, q)) => (p.to_string(), q.to_string()),
+            None => (raw_path.clone(), String::new()),
+        };
+        let token_ok = query.split('&').any(|kv| kv == format!("t={}", st.lock().unwrap().api_token));
         let mut headers_ok = false;
         let mut close = false;
         let mut host_ok = false;
@@ -467,7 +491,7 @@ fn serve(mut stream: TcpStream, st: &Arc<Mutex<State>>, port: u16, agent: &ureq:
             } else {
                 ("200 OK", "application/vnd.apple.mpegurl", g.playlist.clone())
             }
-        } else if path.starts_with("/status") {
+        } else if path.starts_with("/status") && token_ok {
             let g = st.lock().unwrap();
             let b = match &g.session {
                 Some(s) => status_json(&g, s, false).to_string(),
@@ -483,13 +507,13 @@ fn serve(mut stream: TcpStream, st: &Arc<Mutex<State>>, port: u16, agent: &ureq:
                 },
             };
             ("200 OK", "application/json", b)
-        } else if path.starts_with("/debug/log") {
+        } else if path.starts_with("/debug/log") && token_ok {
             let f = st.lock().unwrap().debug_log.clone();
             match f {
                 Some(f) => ("200 OK", "text/plain; charset=utf-8", f()),
                 None => ("404 Not Found", "text/plain", "not found\n".into()),
             }
-        } else if path.starts_with("/debug/status") {
+        } else if path.starts_with("/debug/status") && token_ok {
             let f = st.lock().unwrap().debug_status.clone();
             match f {
                 Some(f) => ("200 OK", "application/json", f()),
@@ -632,7 +656,11 @@ mod tests {
         assert_eq!(http_get(proxy.port, "/debug/status").0, 404);
 
         proxy.set_debug(Arc::new(|| "line1\n".into()), Arc::new(|| r#"{"ok":true}"#.into()));
-        assert_eq!(http_get(proxy.port, "/debug/log"), (200, "line1\n".into()));
-        assert_eq!(http_get(proxy.port, "/debug/status"), (200, r#"{"ok":true}"#.into()));
+        // Wired but tokenless: still 404 (token forms below).
+        assert_eq!(http_get(proxy.port, "/debug/log").0, 404);
+        assert_eq!(http_get(proxy.port, "/debug/status").0, 404);
+        let tok = proxy.state.lock().unwrap().api_token.clone();
+        assert_eq!(http_get(proxy.port, &format!("/debug/log?t={tok}")), (200, "line1\n".into()));
+        assert_eq!(http_get(proxy.port, &format!("/debug/status?t={tok}")), (200, r#"{"ok":true}"#.into()));
     }
 }
