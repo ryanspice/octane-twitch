@@ -281,7 +281,7 @@ impl App {
             match self.ov_kind(b, &playing_q) {
                 OvLook::Icon(icon) => {
                     self.icons.draw(g, icon, bx + 14.0, y + 14.0, 30.0, fg);
-                    if focused {
+                    if focused && !self.lg_plus() {
                         if let Some(tip) = self.ov_tip(b) {
                             let tw = t.measure(tip, 20, Weight::Bold) + 28.0;
                             let tx = (bx + bw / 2.0 - tw / 2.0).clamp(LEFT, vr - 56.0 - tw);

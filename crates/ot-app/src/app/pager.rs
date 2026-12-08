@@ -122,7 +122,11 @@ impl App {
             theme::accent_fill(g, bx, by, w, 66.0, theme::RADIUS, &acc);
             t.draw_centered(g, label, W / 2.0, by + 17.0, 27, Weight::Bold, acc.fg);
         } else {
-            theme::panel_color(g, bx, by, w, 66.0, theme::RADIUS, theme::OVERLAY);
+            if self.lg_plus() {
+                g.ring(bx, by, w, 66.0, theme::RADIUS, 1.0, theme::BORDER);
+            } else {
+                theme::panel_color(g, bx, by, w, 66.0, theme::RADIUS, theme::OVERLAY);
+            }
             t.draw_centered(g, label, W / 2.0, by + 17.0, 27, Weight::Bold, TEXT);
         }
     }

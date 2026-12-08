@@ -209,7 +209,14 @@ impl App {
         if self.background_animation() {
             self.orbs.draw(g, 0.95, &acc);
         }
-        if self.opt_focus.is_none() {
+        if self.lg_plus() {
+            if self.opt_focus.is_none() {
+                theme::accent_fill(g, 56.0, 38.0, 54.0, 54.0, theme::RADIUS, &acc);
+                self.icons.draw(g, Icon::Back, 68.0, 50.0, 30.0, acc.fg);
+            } else {
+                self.icons.draw(g, Icon::Back, 68.0, 50.0, 30.0, acc.acc);
+            }
+        } else if self.opt_focus.is_none() {
             theme::accent_fill(g, 56.0, 38.0, 174.0, 54.0, theme::RADIUS, &acc);
             t.draw_centered(g, tr("‹  Go Back"), 56.0 + 87.0, 51.0, 24, Weight::Bold, acc.fg);
         } else {
@@ -225,6 +232,8 @@ impl App {
             self.hit(LEFT, y, w, rh - 16.0, Hit::Setting(i));
             if focused {
                 theme::accent_fill(g, LEFT, y, w, rh - 16.0, theme::RADIUS, &acc);
+            } else if self.lg_plus() {
+                g.ring(LEFT, y, w, rh - 16.0, theme::RADIUS, 1.0, theme::BORDER);
             } else {
                 theme::panel(g, LEFT, y, w, rh - 16.0, theme::RADIUS);
             }
@@ -241,8 +250,12 @@ impl App {
         if self.background_animation() {
             self.orbs.draw(g, 0.95, &acc);
         }
-        theme::accent_fill(g, 56.0, 38.0, 174.0, 54.0, theme::RADIUS, &acc);
-        t.draw_centered(g, tr("‹  Go Back"), 56.0 + 87.0, 51.0, 24, Weight::Bold, acc.fg);
+        if self.lg_plus() {
+            self.icons.draw(g, Icon::Back, 68.0, 50.0, 30.0, acc.acc);
+        } else {
+            theme::accent_fill(g, 56.0, 38.0, 174.0, 54.0, theme::RADIUS, &acc);
+            t.draw_centered(g, tr("‹  Go Back"), 56.0 + 87.0, 51.0, 24, Weight::Bold, acc.fg);
+        }
         let Some((title, text, url, qr)) = &self.qr_page else { return };
         t.draw(g, title, 156.0, 300.0, 56, Weight::Bold, TEXT);
         for (i, line) in t.wrap(text, 28, Weight::Regular, 900.0, 3).iter().enumerate() {
@@ -373,6 +386,8 @@ impl App {
             let focused = self.prompt.focus == i;
             if focused {
                 theme::accent_fill(g, x, by, w, 66.0, theme::RADIUS, &acc);
+            } else if self.lg_plus() {
+                g.ring(x, by, w, 66.0, theme::RADIUS, 1.0, theme::BORDER);
             } else {
                 theme::panel(g, x, by, w, 66.0, theme::RADIUS);
             }

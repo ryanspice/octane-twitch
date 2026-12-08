@@ -183,7 +183,9 @@ impl App {
         t.draw(g, tr("Find your favorite category or channel:"), LEFT + 76.0, 160.0, 32, Weight::Bold, TEXT);
 
         // The search input: one flat panel, accent ring while it is the screen's focus.
-        theme::panel(g, LEFT, 236.0, 1040.0, 82.0, theme::RADIUS);
+        if !self.lg_plus() {
+            theme::panel(g, LEFT, 236.0, 1040.0, 82.0, theme::RADIUS);
+        }
         g.ring(LEFT, 236.0, 1040.0, 82.0, theme::RADIUS, 1.5, acc.acc);
         let shown = if self.text.is_empty() { tr("Search channels or categories…").to_string() } else { self.text.clone() };
         let tw = t.draw(g, &shown, LEFT + 30.0, 257.0, 34, Weight::Regular, if self.text.is_empty() { MUTED } else { TEXT });
@@ -200,6 +202,8 @@ impl App {
                 let focused = !self.in_menu && self.sfocus == SearchFocus::Keyboard && self.kb == (r, c);
                 if focused {
                     theme::accent_fill(g, x, y, w, h, theme::RADIUS, &acc);
+                } else if self.lg_plus() {
+                    g.ring(x, y, w, h, theme::RADIUS, 1.0, theme::BORDER);
                 } else {
                     let fill = if label.len() > 1 { SURFACE_HI } else { theme::KEY_FILL };
                     g.rrect(x, y, w, h, theme::RADIUS, fill);
@@ -223,7 +227,7 @@ impl App {
             let focused = !self.in_menu && self.sfocus == SearchFocus::List && self.list_focus == i;
             if focused {
                 theme::accent_fill(g, LIST_X - 18.0, y - 4.0, 540.0, 66.0, theme::RADIUS, &acc);
-            } else {
+            } else if !self.lg_plus() {
                 g.rrect(LIST_X - 18.0, y - 4.0, 540.0, 66.0, theme::RADIUS, rgba(255, 255, 255, 12));
             }
             let (label, tag, is_live_tag) = match it {

@@ -3,6 +3,12 @@
 
 use super::*;
 
+/// LG Minimal + back affordance: a bare accent arrow at the top-left, no panel and no text
+/// (like the player's Go Back there).
+fn draw_back_arrow(icons: &mut Icons, g: &mut Gfx, col: Color) {
+    icons.draw(g, Icon::Back, 68.0, 45.0, 30.0, col);
+}
+
 impl App {
     /// Determines the active artwork URL for dynamic palette & hero backdrop on the current screen.
     pub(super) fn active_art(&self) -> (Option<String>, Option<String>) {
@@ -193,7 +199,9 @@ impl App {
                 if c.viewers > 0 {
                     let v = catalog::viewers(c.viewers);
                     let vw = t.measure(&v, 18, Weight::Bold) + 22.0;
-                    theme::chip(g, cx + 12.0, cy + ch - 40.0, vw, 28.0, theme::CHIP);
+                    if !self.lg_plus() {
+                        theme::chip(g, cx + 12.0, cy + ch - 40.0, vw, 28.0, theme::CHIP);
+                    }
                     t.draw(g, &v, cx + 23.0, cy + ch - 36.0, 18, Weight::Bold, TEXT);
                 }
                 let name = t.fit(&c.id, 25, Weight::Bold, w);
@@ -216,11 +224,15 @@ impl App {
                 // bolli tiles.ts videoItem: the length at the top, the views at the bottom, the watched part as a bar.
                 let len = catalog::clock(c.length);
                 let lw = t.measure(&len, 17, Weight::Bold) + 22.0;
-                theme::chip(g, cx + 12.0, cy + 12.0, lw, 30.0, theme::CHIP);
+                if !self.lg_plus() {
+                    theme::chip(g, cx + 12.0, cy + 12.0, lw, 30.0, theme::CHIP);
+                }
                 t.draw(g, &len, cx + 23.0, cy + 16.0, 17, Weight::Bold, TEXT);
                 let v = trf("{0} views", &[&catalog::count(c.viewers)]);
                 let vw = t.measure(&v, 18, Weight::Bold) + 22.0;
-                theme::chip(g, cx + 12.0, cy + ch - 40.0, vw, 28.0, theme::CHIP);
+                if !self.lg_plus() {
+                    theme::chip(g, cx + 12.0, cy + ch - 40.0, vw, 28.0, theme::CHIP);
+                }
                 t.draw(g, &v, cx + 23.0, cy + ch - 36.0, 18, Weight::Bold, TEXT);
                 if c.kind == Kind::Video {
                     let part = vodplay::watched_part(&self.resume, &c.id, c.position, c.length) as f32;
@@ -250,7 +262,9 @@ impl App {
                 if !c.subtitle.is_empty() {
                     let gw = t.measure(&c.subtitle, 19, Weight::Bold) + 28.0;
                     let gx = LEFT + lw + 12.0;
-                    theme::chip(g, gx, y0, gw, 34.0, theme::CHIP);
+                    if !self.lg_plus() {
+                        theme::chip(g, gx, y0, gw, 34.0, theme::CHIP);
+                    }
                     t.draw(g, &c.subtitle, gx + 14.0, y0 + 6.0, 19, Weight::Bold, TEXT);
                 }
 
@@ -267,7 +281,9 @@ impl App {
             Kind::Category => {
                 let tag = tr("CATEGORY");
                 let tw = t.measure(tag, 18, Weight::Bold) + 28.0;
-                theme::chip(g, LEFT, y0, tw, 32.0, theme::CHIP);
+                if !self.lg_plus() {
+                    theme::chip(g, LEFT, y0, tw, 32.0, theme::CHIP);
+                }
                 t.draw(g, tag, LEFT + 14.0, y0 + 6.0, 18, Weight::Bold, TEXT);
 
                 t.draw(g, &c.title, LEFT, y0 + 50.0, 60, Weight::Bold, TEXT);
@@ -294,7 +310,9 @@ impl App {
             Kind::Video | Kind::Clip => {
                 let tag = if c.kind == Kind::Clip { tr("CLIP") } else { tr("VIDEO") };
                 let tw = t.measure(tag, 18, Weight::Bold) + 28.0;
-                theme::chip(g, LEFT, y0, tw, 32.0, theme::CHIP);
+                if !self.lg_plus() {
+                    theme::chip(g, LEFT, y0, tw, 32.0, theme::CHIP);
+                }
                 t.draw(g, tag, LEFT + 14.0, y0 + 6.0, 18, Weight::Bold, TEXT);
                 for (i, line) in t.wrap(&c.title, 44, Weight::Bold, 1300.0, 2).iter().enumerate() {
                     t.draw(g, line, LEFT, y0 + 50.0 + i as f32 * 56.0, 44, Weight::Bold, TEXT);
@@ -567,8 +585,12 @@ impl App {
     pub(super) fn draw_category(&mut self, g: &mut Gfx, t: &mut Text, img: &mut Images) {
         self.draw_backdrop(g, img);
 
-        theme::panel(g, 56.0, 34.0, 152.0, 52.0, theme::RADIUS);
-        t.draw_centered(g, tr("‹  Back"), 56.0 + 76.0, 46.0, 24, Weight::Bold, TEXT);
+        if self.lg_plus() {
+            draw_back_arrow(&mut self.icons, g, self.accent.cur.acc);
+        } else {
+            theme::panel(g, 56.0, 34.0, 152.0, 52.0, theme::RADIUS);
+            t.draw_centered(g, tr("‹  Back"), 56.0 + 76.0, 46.0, 24, Weight::Bold, TEXT);
+        }
 
         t.draw(g, &self.cat_name, LEFT, 108.0, 52, Weight::Bold, TEXT);
         t.draw(g, tr("Live channels"), LEFT, 172.0, 25, Weight::Bold, MUTED);
@@ -631,7 +653,7 @@ impl App {
         }
     }
 
-    pub(super) fn draw_channel(&self, g: &mut Gfx, t: &mut Text, img: &mut Images, moving: bool) {
+    pub(super) fn draw_channel(&mut self, g: &mut Gfx, t: &mut Text, img: &mut Images, moving: bool) {
         let acc = self.accent.cur;
         self.draw_backdrop(g, img);
         // Focus in the rows: the header gives way to them (bolli channel.ts), the rows move up.
@@ -639,8 +661,12 @@ impl App {
         let raised = self.preview_rect().filter(|_| self.ch_in_rows);
         if up > 0.5 {
             if let Some(c) = &self.channel {
-                theme::panel(g, 56.0, 34.0, 174.0, 52.0, theme::RADIUS);
-                t.draw_centered(g, tr("‹  Go Back"), 56.0 + 87.0, 46.0, 24, Weight::Bold, TEXT);
+                if self.lg_plus() {
+                    draw_back_arrow(&mut self.icons, g, self.accent.cur.acc);
+                } else {
+                    theme::panel(g, 56.0, 34.0, 174.0, 52.0, theme::RADIUS);
+                    t.draw_centered(g, tr("‹  Go Back"), 56.0 + 87.0, 46.0, 24, Weight::Bold, TEXT);
+                }
                 if let Some(tex) = img.get(&c.avatar) {
                     g.image(tex, LEFT, 120.0, 88.0, 88.0, 44.0, 0xffffffff);
                 }
@@ -661,8 +687,12 @@ impl App {
             return;
         }
 
-        theme::panel(g, 56.0, 34.0, 174.0, 52.0, theme::RADIUS);
-        t.draw_centered(g, tr("‹  Go Back"), 56.0 + 87.0, 46.0, 24, Weight::Bold, TEXT);
+        if self.lg_plus() {
+            draw_back_arrow(&mut self.icons, g, self.accent.cur.acc);
+        } else {
+            theme::panel(g, 56.0, 34.0, 174.0, 52.0, theme::RADIUS);
+            t.draw_centered(g, tr("‹  Go Back"), 56.0 + 87.0, 46.0, 24, Weight::Bold, TEXT);
+        }
 
         let Some(c) = &self.channel else {
             if self.failed_shown() {
@@ -686,7 +716,9 @@ impl App {
         let x = ax + d + 48.0;
         let (status, is_live) = if c.live.is_some() { (tr("LIVE NOW"), true) } else { (tr("OFFLINE"), false) };
         let sw = t.measure(status, 20, Weight::Bold) + 28.0;
-        theme::chip(g, x, ay, sw, 34.0, if is_live { LIVE } else { SURFACE_HI });
+        if is_live || !self.lg_plus() {
+            theme::chip(g, x, ay, sw, 34.0, if is_live { LIVE } else { SURFACE_HI });
+        }
         t.draw(g, status, x + 14.0, ay + 6.0, 20, Weight::Bold, if is_live { TEXT } else { MUTED });
 
         t.draw(g, &c.display_name, x, ay + 48.0, 56, Weight::Bold, TEXT);
@@ -736,14 +768,18 @@ impl App {
         }
     }
 
-    pub(super) fn draw_signin(&self, g: &mut Gfx, t: &mut Text) {
+    pub(super) fn draw_signin(&mut self, g: &mut Gfx, t: &mut Text) {
         let acc = self.accent.cur;
         if self.background_animation() {
             self.orbs.draw(g, 1.05, &acc);
         }
 
-        theme::panel(g, 56.0, 34.0, 152.0, 52.0, theme::RADIUS);
-        t.draw_centered(g, tr("‹  Back"), 56.0 + 76.0, 46.0, 24, Weight::Bold, TEXT);
+        if self.lg_plus() {
+            draw_back_arrow(&mut self.icons, g, self.accent.cur.acc);
+        } else {
+            theme::panel(g, 56.0, 34.0, 152.0, 52.0, theme::RADIUS);
+            t.draw_centered(g, tr("‹  Back"), 56.0 + 76.0, 46.0, 24, Weight::Bold, TEXT);
+        }
 
         // The welcome + code card: one flat matte surface.
         theme::panel(g, 96.0, 160.0, 920.0, 760.0, 16.0);
