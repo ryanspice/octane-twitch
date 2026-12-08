@@ -125,8 +125,10 @@ impl App {
 
     /// Twitch's 1440p is HEVC and a commercial break's backup is H.264: the TV's player cannot switch codec in the
     /// same playback (the picture stops). As bolli on a webOS without changeType, the stream starts again at the
-    /// guest's best for the break, and at the 1440p once the guest's playback saw the break end (or after a minute,
-    /// when it does not see it). A break again within a minute of coming back keeps the guest's for the stream.
+    /// guest's best for the break, and at the 1440p once the guest's playback saw the break end (observed, or
+    /// a stable 10s). A break again within a minute of coming back keeps the guest's (1080p) for the stream:
+    /// two restarts per break otherwise ping-pong. The saw_break wait is bounded (90s) so an empty-batch
+    /// in_break latch cannot pin 1080p forever.
     pub(super) fn high_tick(&mut self, player: &mut Player) {
         if self.screen != Screen::Player || self.stalls.high_stay {
             return;
@@ -146,15 +148,16 @@ impl App {
         }
         match self.stalls.high_off {
             None if player.proxy.high() && player.in_break() => {
-                // A break soon after restoring is handled the same way (the
-                // codec restart is unavoidable either way); remember it so
-                // restore below stays truthful.
                 let again_soon = self.stalls.high_back.is_some_and(|t| t.elapsed() < Duration::from_secs(60));
-                crate::log(if again_soon {
-                    "high: a break soon after the 1440p came back: down to 1080p again"
+                if again_soon {
+                    // Repeat break soon after restoring: stay at 1080p for
+                    // this stream instead of ping-ponging two restarts per
+                    // break (Neon #1/#8; re-zapping or re-picking resets).
+                    self.stalls.high_stay = true;
+                    crate::log("high: a break soon after the 1440p came back: stays at 1080p for this stream");
                 } else {
-                    "high: a commercial break under the 1440p: the stream starts again at 1080p"
-                });
+                    crate::log("high: a commercial break under the 1440p: the stream starts again at 1080p");
+                }
                 self.stalls.high_off = Some(Instant::now());
                 self.stalls.saw_break = false;
                 player.proxy.set_max_height(1080);
@@ -168,13 +171,21 @@ impl App {
                 // break missed between polls), wait until the 1080p session
                 // is stable instead of a blind 60 s guess: restore after
                 // 10 s of continuous no-break *with position advancing*.
+                // Stable path additionally requires the picture to be
+                // advancing (seen_time + a fresh position), not merely the
+                // Playing phase label (Neon #8): a stalled 1080p session
+                // must not blind-restart into the same break.
+                let advancing = player.seen_time
+                    && player.last_pos_at.is_some_and(|p| p.elapsed() < Duration::from_secs(3));
                 let over = if self.stalls.saw_break {
-                    !player.in_break()
+                    // Bounded: an empty-batch in_break latch cannot pin
+                    // 1080p forever (90s cap), and restore needs the
+                    // picture actually moving.
+                    (!player.in_break() && advancing) || t.elapsed() >= Duration::from_secs(90)
                 } else {
                     t.elapsed() >= Duration::from_secs(10)
                         && !player.in_break()
-                        && player.phase == Phase::Playing
-                        && !player.paused
+                        && advancing
                 };
                 if over {
                     if self.stalls.saw_break {

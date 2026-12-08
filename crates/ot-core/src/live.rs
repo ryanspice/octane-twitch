@@ -239,7 +239,10 @@ impl Upstream {
         if !stuck {
             self.stuck_text = None;
         }
-        let text = match self.stuck_text.clone().map(Ok).unwrap_or_else(|| tw.get(&url)) {
+        // Backups use the short-budget agent so a slow resolve can never
+        // gate main publication; main keeps the patient agent.
+        let get = if self.high { tw.get(&url) } else { tw.get_fast(&url) };
+        let text = match self.stuck_text.clone().map(Ok).unwrap_or_else(|| get) {
             Ok(t) => t,
             Err(e) => {
                 self.url = None; // re-resolve next time (expired URL, moved edge)
@@ -373,15 +376,33 @@ impl LiveSession {
             }
         }
         self.was_breaking = breaking_peek;
-        let (main_r, backup_r) = {
+        // Warm pool: poll the ACTIVE way plus two runners-up in parallel
+        // (top-3 by config order), so at break start three pre-break
+        // sessions exist. All fetches are media-playlist GETs on warm URLs
+        // (no resolves mid-break except stall/error paths).
+        let top: Vec<usize> = (0..self.backups.len().min(3)).collect();
+        let login2 = login.clone();
+        let (main_r, backup_results) = {
             let main = &mut self.main;
-            let backup = bi.map(|i| &mut self.backups[i]);
+            let backups = &mut self.backups;
             std::thread::scope(|sc| {
-                let h = backup.map(|b| sc.spawn(|| b.fetch_new_breaking(tw, &login, breaking_peek)));
-                let m = main.fetch_new(tw, &login);
-                (m, h.map(|h| h.join().unwrap_or_else(|_| Err(anyhow::anyhow!("backup thread panicked")))))
+                // Split the top slice so each spawn owns a disjoint &mut.
+                let (head, _tail) = backups.split_at_mut(top.len());
+                let mut handles = Vec::with_capacity(head.len());
+                for (idx, b) in head.iter_mut().enumerate() {
+                    let login_ref = &login2;
+                    handles.push((idx, sc.spawn(move || b.fetch_new_breaking(tw, login_ref, breaking_peek))));
+                }
+                let m = main.fetch_new(tw, &login2);
+                let results: Vec<(usize, anyhow::Result<Vec<Segment>>)> = handles.into_iter()
+                    .map(|(idx, h)| (idx, h.join().unwrap_or_else(|_| Err(anyhow::anyhow!("backup thread panicked")))))
+                    .collect();
+                (m, results)
             })
         };
+        let mut backup_results_iter = backup_results.into_iter();
+        let backup_r = backup_results_iter.by_ref().find(|(idx, _)| Some(*idx) == bi).map(|(_, r)| r);
+        let pooled_rest: Vec<(usize, anyhow::Result<Vec<Segment>>)> = backup_results_iter.collect();
         let (mut main_new, main_err) = match main_r {
             Ok(m) => (m, None),
             Err(e) => {
@@ -411,6 +432,22 @@ impl LiveSession {
         // Take the warm batch BEFORE this refresh's fetch overwrites it:
         // the spend below needs last refresh's segments, not this one's.
         let warm_prev = std::mem::take(&mut self.warm_backup);
+        // Warm-pool results (top ways): keep runners-up warm; splice pool
+        // for a break-start spend. Active way result handled below.
+        let mut pool_clean: Vec<Segment> = Vec::new();
+        for (_idx, r) in &pooled_rest {
+            match r {
+                Ok(b) => {
+                    pool_clean.extend(b.iter().filter(|s| !s.is_ad(&live_title)).cloned());
+                }
+                Err(e) => {
+                    self.last_error = Some(format!("backup pooled: {e}"));
+                }
+            }
+        }
+        if !pool_clean.is_empty() {
+            self.warm_backup = pool_clean.clone();
+        }
         let mut backup_new = Vec::new();
         if let (Some(i), Some(r)) = (bi, backup_r) {
             // The backup is polled every refresh so it is warm (its edge known) when a break starts.
@@ -431,9 +468,18 @@ impl LiveSession {
             }
         }
         // Break starting on a refresh whose fresh backup batch brought
-        // nothing clean: spend last refresh's warm clean segments now.
-        if breaking && !backup_new.iter().any(|s| !s.is_ad(&live_title)) && !warm_prev.is_empty() {
-            backup_new = warm_prev;
+        // nothing clean: spend last refresh's warm clean segments now,
+        // falling back to this refresh's pooled warm segments.
+        if breaking && !backup_new.iter().any(|s| !s.is_ad(&live_title)) {
+            if !warm_prev.is_empty() {
+                backup_new = warm_prev;
+            } else if !pool_clean.is_empty() {
+                backup_new = pool_clean;
+            }
+        }
+        // Break ended: next break re-warms from the top of the order.
+        if !breaking {
+            self.backup_at = 0;
         }
         // Starved counting is post-dedup: only segments the timeline
         // actually appended reset the counter (a clean-but-fully-deduped

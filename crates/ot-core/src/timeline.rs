@@ -81,12 +81,19 @@ pub struct Timeline {
     /// A main-live segment was appended earlier in this push (mid-refresh
     /// break): same-batch overlaps then dedupe normally, no splice entry.
     push_main_appended: bool,
+    /// Per-break transition record for /status (D2 skeptic F5): set at
+    /// break start, finalized as segments append; fields are ms epochs
+    /// (program-date-time) or counts, never wall-clock guesses.
+    pub last_clean_pdt: u64,
+    pub first_ad_pdt: u64,
+    pub transition_gap_ms: u64,
+    pub ads_skipped: u64,
     pub stats: Stats,
 }
 
 impl Timeline {
     pub fn new(window: usize) -> Timeline {
-        Timeline { window: window.max(3), segs: Vec::new(), first_seq: 0, disc_seq: 0, target_duration: 3, last: None, in_break: false, last_at: 0, last_main_at: 0, last_backup_at: 0, last_live_at: 0, disc_pending: false, allow_repeats: false, ads_fallback: false, warm_splice_open: false, push_main_appended: false, retained_ads: Vec::new(), stats: Stats::default() }
+        Timeline { window: window.max(3), segs: Vec::new(), first_seq: 0, disc_seq: 0, target_duration: 3, last: None, in_break: false, last_at: 0, last_main_at: 0, last_backup_at: 0, last_live_at: 0, disc_pending: false, allow_repeats: false, ads_fallback: false, warm_splice_open: false, push_main_appended: false, retained_ads: Vec::new(), last_clean_pdt: 0, first_ad_pdt: 0, transition_gap_ms: 0, ads_skipped: 0, stats: Stats::default() }
     }
 
     pub fn in_break(&self) -> bool {
@@ -225,6 +232,13 @@ impl Timeline {
         // (main with nothing new during a break: still the break, and the backup's segments are its picture; the
         // backup's cursor has moved past them, so dropping them here would lose them: issue 1)
         if ends_in_ad || (main_new.is_empty() && self.in_break) {
+            if !self.in_break {
+                // Break start: snapshot the transition record.
+                self.last_clean_pdt = self.last_live_at;
+                self.first_ad_pdt = 0;
+                self.transition_gap_ms = 0;
+                self.ads_skipped = 0;
+            }
             self.in_break = true;
             let clean: Vec<&Segment> = backup_new.iter().filter(|s| !s.is_ad(live_title)).collect();
             // Try clean first (post-dedup outcome decides): a raw-clean but
@@ -244,6 +258,14 @@ impl Timeline {
                 // frozen frame for the rest of the break. Play the retained
                 // pod head first so the break starts at the pod's beginning.
                 let head: Vec<Segment> = std::mem::take(&mut self.retained_ads);
+                if let Some(first) = head.first().or_else(|| main_new.first()) {
+                    let at = first.program_date_time.as_deref().map(|d| crate::favorites::parse_iso_ms(d.trim_start_matches("#EXT-X-PROGRAM-DATE-TIME:"))).unwrap_or(0);
+                    if self.first_ad_pdt == 0 && at > 0 {
+                        self.first_ad_pdt = at;
+                        self.transition_gap_ms = at.saturating_sub(self.last_clean_pdt);
+                    }
+                }
+                self.ads_skipped = self.stats.ads_dropped;
                 for s in &head {
                     let before = self.stats.main;
                     self.append_liveflag(s, Source::Main, false);

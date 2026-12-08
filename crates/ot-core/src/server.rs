@@ -103,6 +103,8 @@ pub struct State {
 #[derive(Clone)]
 pub struct Proxy {
     pub state: Arc<Mutex<State>>,
+    /// Wakes the refresher's inter-refresh wait (paired with `state`).
+    pub wake: Arc<std::sync::Condvar>,
     pub port: u16,
 }
 
@@ -174,10 +176,12 @@ impl Proxy {
         let listener = TcpListener::bind(("127.0.0.1", port))?;
         let port = listener.local_addr()?.port();
         let state = Arc::new(Mutex::new(State::new(max_height)));
+        let wake = Arc::new(std::sync::Condvar::new());
         let agent = crate::http::agent(&tw.cfg.user_agent);
         let st = state.clone();
+        let wk = wake.clone();
         let lg = log.clone();
-        std::thread::Builder::new().name("ot-refresh".into()).spawn(move || refresher(tw, st, lg))?;
+        std::thread::Builder::new().name("ot-refresh".into()).spawn(move || refresher(tw, st, wk, lg))?;
         let st = state.clone();
         let active = Arc::new(AtomicUsize::new(0));
         std::thread::Builder::new().name("ot-http".into()).spawn(move || {
@@ -199,7 +203,7 @@ impl Proxy {
                 });
             }
         })?;
-        Ok(Proxy { state, port })
+        Ok(Proxy { state, wake, port })
     }
 
     /// Play `login` from now on (the refresher builds the new session; `generation` moves on once it has
@@ -207,7 +211,10 @@ impl Proxy {
     pub fn switch(&self, login: &str) -> u64 {
         let mut g = self.state.lock().unwrap();
         g.reset_live(Some(login.to_string()));
-        g.generation
+        let generation = g.generation;
+        drop(g);
+        self.wake.notify_all();
+        generation
     }
 
     /// The account (None: signed out): a subscribers-only stream is asked again with it.
@@ -218,6 +225,7 @@ impl Proxy {
     /// Stop serving the current live channel when leaving the player.
     pub fn stop(&self) {
         self.state.lock().unwrap().reset_live(None);
+        self.wake.notify_all();
     }
 
     /// The tallest quality from the next switch on (the player switches again to apply it).
@@ -304,6 +312,8 @@ fn status_json(g: &State, s: &LiveSession, refreshing: bool) -> serde_json::Valu
         "backup_quality": s.backup_quality(), "backup_way": s.backup_way(),
         "backup_cycles": s.backup_cycles, "ads_fallback": s.timeline.ads_fallback,
         "ads_played": x.ads_played, "starved_refreshes": s.starved_refreshes(),
+        "last_clean_pdt": s.timeline.last_clean_pdt, "first_ad_pdt": s.timeline.first_ad_pdt,
+        "transition_gap_ms": s.timeline.transition_gap_ms, "ads_skipped": s.timeline.ads_skipped,
         "playlist_seq": g.playlist_seq,
         "last_publish_age_s": g.last_publish.map(|t| t.elapsed().as_secs()),
         "refreshing": refreshing,
@@ -316,7 +326,7 @@ fn is_offline(e: &anyhow::Error) -> bool {
     m.contains("Can not find channel") || m.contains("offline or no token")
 }
 
-fn refresher(mut tw: Twitch, st: Arc<Mutex<State>>, log: Log) {
+fn refresher(mut tw: Twitch, st: Arc<Mutex<State>>, wake: Arc<std::sync::Condvar>, log: Log) {
     loop {
         let init = {
             let mut g = st.lock().unwrap();
@@ -375,10 +385,12 @@ fn refresher(mut tw: Twitch, st: Arc<Mutex<State>>, log: Log) {
                 }
             }
         }
-        // ~2 s between refreshes (Twitch's segment length), but a channel switch is picked up at once.
-        let t = Instant::now();
-        while t.elapsed() < Duration::from_millis(1900) && st.lock().unwrap().want.is_none() {
-            std::thread::sleep(Duration::from_millis(50));
+        // Inter-refresh wait: 1.9s steady-state, 1.0s in a break (Neon #10:
+        // halves break detection/splice latency). Wakes instantly on switch.
+        let wait_ms = if st.lock().unwrap().in_break { 1000 } else { 1900 };
+        {
+            let g = st.lock().unwrap();
+            let _ = wake.wait_timeout(g, Duration::from_millis(wait_ms));
         }
         if st.lock().unwrap().want.is_some() {
             continue;
@@ -695,7 +707,7 @@ mod tests {
             old.inf = "previous codecs".into();
             old.high = true;
             old.generation = 7;
-            let proxy = Proxy { state: Arc::new(std::sync::Mutex::new(old)), port: 0 };
+            let proxy = Proxy { state: Arc::new(std::sync::Mutex::new(old)), wake: Arc::new(std::sync::Condvar::new()), port: 0 };
 
             if let Some(login) = next {
                 assert_eq!(proxy.switch(login), 7);
