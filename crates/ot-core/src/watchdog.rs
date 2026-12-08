@@ -157,6 +157,32 @@ impl LiveWatchdog {
         fatal_event: bool,
         can_step_down: bool,
     ) -> WatchAction {
+        self.tick_inner(now_ms, playing, progress, fatal_event, can_step_down, false)
+    }
+
+    /// Like tick, but a non-fatal still trigger returns None without
+    /// counting a phantom reload (ads-fallback degraded state). Fatal
+    /// events still act; GiveUp can never be produced while suppressed.
+    pub fn tick_suppressing_still(
+        &mut self,
+        now_ms: u64,
+        playing: bool,
+        progress: Progress,
+        fatal_event: bool,
+        can_step_down: bool,
+    ) -> WatchAction {
+        self.tick_inner(now_ms, playing, progress, fatal_event, can_step_down, true)
+    }
+
+    fn tick_inner(
+        &mut self,
+        now_ms: u64,
+        playing: bool,
+        progress: Progress,
+        fatal_event: bool,
+        can_step_down: bool,
+        suppress_still: bool,
+    ) -> WatchAction {
         self.reload_times_ms.retain(|&t| now_ms.saturating_sub(t) <= Self::AGAIN_MS);
         if !playing && !fatal_event {
             return WatchAction::None;
@@ -182,6 +208,10 @@ impl LiveWatchdog {
         };
 
         if !trigger {
+            return WatchAction::None;
+        }
+        // Suppressed stills never count and never escalate to GiveUp.
+        if suppress_still && !fatal_event {
             return WatchAction::None;
         }
 

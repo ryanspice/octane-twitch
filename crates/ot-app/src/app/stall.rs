@@ -94,14 +94,15 @@ impl App {
             let playing_live = player.phase == Phase::Playing && !player.paused;
             // Mid-break with the ads fallback engaged the picture advancing
             // on ads is the intended degraded state: a still-reload would
-            // only cut to Loading. Fatal pipeline events still act.
-            let suppressed = fatal.is_none() && player.proxy.ads_fallback();
-            match self.stalls.wd.tick(now_ms, playing_live, player.proxy.progress(), fatal.is_some(), self.qpick.is_none()) {
-                _ if suppressed => {
-                    // Suppress only this frame's action; do NOT reset the
-                    // watchdog clock (a genuine freeze at break end must
-                    // still be detected promptly afterwards).
-                }
+            // only cut to Loading. Suppression lives inside the watchdog
+            // (no phantom reload counts, no GiveUp from suppressed paths).
+            let suppress = player.proxy.ads_fallback();
+            let action = if suppress {
+                self.stalls.wd.tick_suppressing_still(now_ms, playing_live, player.proxy.progress(), fatal.is_some(), self.qpick.is_none())
+            } else {
+                self.stalls.wd.tick(now_ms, playing_live, player.proxy.progress(), fatal.is_some(), self.qpick.is_none())
+            };
+            match action {
                 ot_core::watchdog::WatchAction::None => {}
                 ot_core::watchdog::WatchAction::Reload => {
                     let why = fatal.as_deref().unwrap_or("picture still");

@@ -59,6 +59,10 @@ pub struct Timeline {
     last_at: u64,
     last_main_at: u64,
     last_backup_at: u64,
+    /// Last *live-content* segment start (main lives + clean backup);
+    /// fallback ads never advance it, so post-pod content is not
+    /// same-source-deduped against the ad clock.
+    last_live_at: u64,
     /// A dropped repeat began a discontinuity: the next segment appended carries it.
     disc_pending: bool,
     /// Test hook (issue 1): repeats are appended as 0.1.0 did.
@@ -79,7 +83,7 @@ pub struct Timeline {
 
 impl Timeline {
     pub fn new(window: usize) -> Timeline {
-        Timeline { window: window.max(3), segs: Vec::new(), first_seq: 0, disc_seq: 0, target_duration: 3, last: None, in_break: false, last_at: 0, last_main_at: 0, last_backup_at: 0, disc_pending: false, allow_repeats: false, ads_fallback: false, warm_splice_open: false, push_main_appended: false, stats: Stats::default() }
+        Timeline { window: window.max(3), segs: Vec::new(), first_seq: 0, disc_seq: 0, target_duration: 3, last: None, in_break: false, last_at: 0, last_main_at: 0, last_backup_at: 0, last_live_at: 0, disc_pending: false, allow_repeats: false, ads_fallback: false, warm_splice_open: false, push_main_appended: false, stats: Stats::default() }
     }
 
     pub fn in_break(&self) -> bool {
@@ -96,12 +100,21 @@ impl Timeline {
     }
 
     fn append(&mut self, s: &Segment, src: Source) {
+        self.append_liveflag(s, src, true)
+    }
+
+    fn append_liveflag(&mut self, s: &Segment, src: Source, live_content: bool) {
         let at = s.program_date_time.as_deref().map(|d| crate::favorites::parse_iso_ms(d.trim_start_matches("#EXT-X-PROGRAM-DATE-TIME:"))).unwrap_or(0);
         let same_src_last = match src {
+            // Ads appended as "Main" are not live content: main repeats are
+            // judged against the last *live* main segment, with the same
+            // >10s skew escape as last_at.
+            Source::Main if live_content => self.last_main_at,
             Source::Main => self.last_main_at,
             Source::Backup => self.last_backup_at,
         };
-        let same_src_repeat = at > 0 && same_src_last > 0 && at <= same_src_last;
+        let same_src_repeat = at > 0 && same_src_last > 0 && at <= same_src_last
+            && !(src == Source::Main && self.last_at > 0 && at > 0 && (self.last_at - at) > MAX_CROSS_SKEW_MS);
         let cross_overlap = at > 0 && self.last_at > 0 && at <= self.last_at && (self.last_at - at) <= MAX_CROSS_SKEW_MS;
         // A backup segment dated behind the picture is stale (its way lagged
         // the live edge): appending it rewinds the viewer. Only main may
@@ -120,7 +133,11 @@ impl Timeline {
         let splice_entry = src == Source::Backup && self.in_break && at > 0 && at == self.last_at
             && matches!(self.last, Some((Source::Main, _)))
             && !self.push_main_appended;
-        let backup_behind = src == Source::Backup && at > 0 && self.last_at > 0 && at <= self.last_at && !splice_entry;
+        // Judge lag against the last LIVE picture, not the ad pod's clock:
+        // during fallback last_at tracks ads, and a clean backup behind the
+        // pod but ahead of the live edge must still splice (else the
+        // fallback latches forever).
+        let backup_behind = src == Source::Backup && at > 0 && self.last_live_at > 0 && at <= self.last_live_at && !splice_entry;
         // Once the entry lands, its contiguous warm followers share the
         // dropped ad's PDT slot: exempt until main-live or a behind segment.
         let warm_follow = self.warm_splice_open && src == Source::Backup && at > 0 && at >= self.last_backup_at;
@@ -148,8 +165,12 @@ impl Timeline {
             if at > self.last_at || self.last_at - at > MAX_CROSS_SKEW_MS {
                 self.last_at = at;
             }
+            if live_content && at > self.last_live_at {
+                self.last_live_at = at;
+            }
             match src {
-                Source::Main if at > self.last_main_at => self.last_main_at = at,
+                // Fallback ads (not live content) never write the live clocks.
+                Source::Main if live_content && at > self.last_main_at => self.last_main_at = at,
                 Source::Backup if at > self.last_backup_at => self.last_backup_at = at,
                 _ => {}
             }
@@ -204,7 +225,7 @@ impl Timeline {
                 // frozen frame for the rest of the break.
                 for s in main_new.iter().filter(|s| s.is_ad(live_title)) {
                     let before = self.stats.main;
-                    self.append(s, Source::Main);
+                    self.append_liveflag(s, Source::Main, false);
                     if self.stats.main > before {
                         self.stats.ads_played += 1;
                     }
