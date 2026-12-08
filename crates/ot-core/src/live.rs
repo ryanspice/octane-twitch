@@ -135,6 +135,15 @@ impl Upstream {
         // HEVC->H.264 (or back) mid-playback stops the TV picture. If a
         // re-resolve would flip the family, keep the previous pick instead.
         let new_high = extra > 0 && v.codecs.starts_with("hev");
+        if !new_high && extra > 0 && !self.playing_high && self.url.is_some() {
+            // Up-flip: account list now carries HEVC above the guest pick.
+            // The guest list always contains H.264, so the sticky branch
+            // below would pin 1080p forever; flag for a pipeline restart
+            // onto the HEVC pick instead (only when a HEVC variant exists).
+            if vs.iter().any(|x| x.codecs.starts_with("hev") && x.height <= self.max_height) {
+                self.codec_flipped = true;
+            }
+        }
         if !self.inf.is_empty() && self.playing_high != new_high && self.url.is_some() {
             // Prefer the variant matching the established family.
             let want_hevc = self.playing_high;
@@ -403,7 +412,11 @@ impl LiveSession {
         if breaking && self.starved_refreshes == 0 && self.timeline.segments().is_empty() {
             self.starved_refreshes = 3;
         }
-        self.timeline.ads_fallback = self.starved_refreshes >= 1;
+        // Arm from the PROSPECTIVE count: a breaking refresh whose batch
+        // carries no clean segment arms fallback for THIS push (the counter
+        // only increments after push, so reading it stale costs a refresh).
+        let batch_clean = backup_new.iter().any(|s| !s.is_ad(&live_title));
+        self.timeline.ads_fallback = self.starved_refreshes >= 1 || (breaking && main_ads && !batch_clean);
         let appended_clean = if let Some(e) = main_err {
             if backup_new.iter().any(|s| !s.is_ad(&live_title)) {
                 self.last_error = Some(format!("main: {e:#}"));

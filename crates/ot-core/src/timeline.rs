@@ -118,7 +118,12 @@ impl Timeline {
         };
         let same_src_repeat = at > 0 && same_src_last > 0 && at <= same_src_last
             && !(src == Source::Main && self.last_at > 0 && at > 0 && (self.last_at - at) > MAX_CROSS_SKEW_MS);
-        let cross_overlap = at > 0 && self.last_at > 0 && at <= self.last_at && (self.last_at - at) <= MAX_CROSS_SKEW_MS;
+        // Cross-overlap for backup is judged against the last LIVE edge,
+        // not the ad pod's clock (last_at tracks ads during fallback): a
+        // clean backup 1-10s behind the pod but ahead of the live picture
+        // must splice, or the fallback latches with backup=0 all break.
+        let cross_ref = if src == Source::Backup && self.last_live_at > 0 { self.last_live_at } else { self.last_at };
+        let cross_overlap = at > 0 && cross_ref > 0 && at <= cross_ref && (cross_ref - at) <= MAX_CROSS_SKEW_MS;
         // A backup segment dated behind the picture is stale (its way lagged
         // the live edge): appending it rewinds the viewer. Only main may
         // reset the clock after a >10s skew (the skewed-backup case); backup
