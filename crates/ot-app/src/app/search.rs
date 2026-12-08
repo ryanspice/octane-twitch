@@ -158,15 +158,17 @@ impl App {
             if let Some(c) = self.results.focused().cloned() {
                 self.draw_hero_text(g, t, &c, 206.0);
             }
+            let hy = if self.minimal_view_on() { 118.0 } else { 144.0 };
             let heading = tr("Showing results for:");
             let lw = t.measure(heading, 25, Weight::Regular);
-            t.draw(g, heading, LEFT, 144.0, 25, Weight::Regular, MUTED);
-            t.draw(g, &format!("\u{201C}{}\u{201D}", self.results_for), LEFT + lw + 14.0, 140.0, 29, Weight::Bold, self.accent.cur.acc);
+            t.draw(g, heading, LEFT, hy, 25, Weight::Regular, MUTED);
+            t.draw(g, &format!("\u{201C}{}\u{201D}", self.results_for), LEFT + lw + 14.0, hy - 4.0, 29, Weight::Bold, self.accent.cur.acc);
             if self.results.rows.is_empty() {
                 let msg = if self.searching { tr("Searching…") } else if self.failed_shown() { tr("Something went wrong") } else { tr("No results") };
                 t.draw_centered(g, msg, W / 2.0, 600.0, 32, Weight::Regular, MUTED);
             } else {
-                self.draw_rows(g, t, img, &self.results, !self.in_menu, 558.0, 466.0);
+                let shift = if self.minimal_view_on() { 276.0 } else { 0.0 };
+                self.draw_rows(g, t, img, &self.results, !self.in_menu, 558.0 - shift, 466.0 - shift);
             }
             self.draw_menu(g, t);
             return;

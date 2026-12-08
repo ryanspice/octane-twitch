@@ -41,7 +41,8 @@ ongoing recording refuses to play), plus row preview pictures refreshing when re
   stream loaded (paused) for 15 s, 30 s or 1 min after backing out of the player, so going straight back in
   resumes it without reloading the stream or triggering a fresh ad break.
 - Settings › Minimal View (default on in LG Minimal +) hides the whole hero section at the top of Home,
-  Following, Favorites and History — no backdrop picture and no hero text above the rows. Text Backgrounds'
+  Following, Favorites and History — no backdrop picture and no hero text above the rows, and the rows move
+  up flush under the top bar into the freed space. Text Backgrounds'
   Theme default is now off in LG Minimal +, so the hero text sits bare by default there too.
 - Settings › Backgrounds (under Theme) is Off, On or Enhanced, independent of the theme so it stays as set when
   switching between LG Minimal, LG Minimal + and Original: Off is a flat background, On is the ambient moving

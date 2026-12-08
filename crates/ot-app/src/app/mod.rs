@@ -1274,6 +1274,12 @@ impl App {
         }
     }
 
+    /// Minimal View's row shift: the hero section's height, so rows sit flush under the top bar
+    /// instead of below the hidden hero.
+    pub(super) fn hero_shift(&self) -> f32 {
+        if self.minimal_view_on() { 348.0 } else { 0.0 }
+    }
+
     pub(super) fn refresh_home(&mut self, catalog: &Catalog) {
         if self.loading {
             return;

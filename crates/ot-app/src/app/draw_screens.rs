@@ -446,7 +446,7 @@ impl App {
             let msg = if self.loading { tr("Loading…").to_string() } else { self.error.clone().unwrap_or_else(|| tr("Nothing to show").into()) };
             t.draw_centered(g, &msg, W / 2.0, 600.0, 32, Weight::Regular, MUTED);
         } else {
-            self.draw_rows(g, t, img, &self.home, !self.in_menu, 558.0, 466.0);
+            self.draw_rows(g, t, img, &self.home, !self.in_menu, 558.0 - self.hero_shift(), 466.0 - self.hero_shift());
         }
         self.draw_menu(g, t);
     }
@@ -467,7 +467,7 @@ impl App {
                 t.draw_centered(g, tr("They'll show up here for easy access!"), W / 2.0, 590.0, 28, Weight::Regular, MUTED);
             }
         } else {
-            self.draw_rows(g, t, img, &self.following, !self.in_menu, 558.0, 466.0);
+            self.draw_rows(g, t, img, &self.following, !self.in_menu, 558.0 - self.hero_shift(), 466.0 - self.hero_shift());
         }
         self.draw_menu(g, t);
     }
@@ -487,7 +487,7 @@ impl App {
                 t.draw_centered(g, tr("Hold OK on a channel, or use the star on its page."), W / 2.0, 590.0, 28, Weight::Regular, MUTED);
             }
         } else {
-            self.draw_rows(g, t, img, &self.fav_rows, !self.in_menu, 558.0, 466.0);
+            self.draw_rows(g, t, img, &self.fav_rows, !self.in_menu, 558.0 - self.hero_shift(), 466.0 - self.hero_shift());
         }
         self.draw_menu(g, t);
     }
@@ -502,7 +502,7 @@ impl App {
             t.draw_centered(g, tr("Nothing watched yet"), W / 2.0, 520.0, 44, Weight::Bold, TEXT);
             t.draw_centered(g, tr("Streams and past broadcasts you watch show here, newest first."), W / 2.0, 590.0, 28, Weight::Regular, MUTED);
         } else {
-            self.draw_rows(g, t, img, &self.hist_rows, !self.in_menu, 558.0, 466.0);
+            self.draw_rows(g, t, img, &self.hist_rows, !self.in_menu, 558.0 - self.hero_shift(), 466.0 - self.hero_shift());
         }
         self.draw_menu(g, t);
     }
