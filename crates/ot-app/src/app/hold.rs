@@ -341,7 +341,7 @@ impl App {
             let hint = tr(MOVE_HINT);
             let w = t.measure(hint, 25, Weight::Bold) + 64.0;
             let (x, y) = ((W - w) / 2.0, 118.0);
-            glass::lglass_liquid(g, self.glass_bg.tex_id(), x, y, w, 58.0, 29.0, 1.05, 0.25, 3, self.time_s, &acc);
+            theme::panel_overlay(g, x, y, w, 58.0, theme::RADIUS);
             t.draw_centered(g, hint, W / 2.0, y + 14.0, 25, Weight::Bold, TEXT);
             return;
         }
@@ -350,14 +350,14 @@ impl App {
         let (pw, ih) = (640.0, 72.0);
         let ph = 120.0 + m.choices.len() as f32 * (ih + 12.0) + 28.0;
         let (px, py) = ((W - pw) / 2.0, (H - ph) / 2.0);
-        glass::lglass_shell(g, px, py, pw, ph, 28.0, rgba(22, 20, 34, 235), 1.0, &acc, 0.2);
+        theme::panel_color(g, px, py, pw, ph, 16.0, theme::OVERLAY);
         let name = t.fit(&m.name, 40, Weight::Bold, pw - 80.0);
         t.draw_centered(g, &name, W / 2.0, py + 40.0, 40, Weight::Bold, TEXT);
         for (i, c) in m.choices.iter().enumerate() {
             let (x, y, w) = (px + 40.0, py + 120.0 + i as f32 * (ih + 12.0), pw - 80.0);
             self.hit(x, y, w, ih, Hit::Hold(i));
             if i == m.focus {
-                glass::lglass_accent(g, x, y, w, ih, ih / 2.0, 1.0, &acc);
+                theme::accent_fill(g, x, y, w, ih, theme::RADIUS, &acc);
                 t.draw_centered(g, label(*c), W / 2.0, y + 20.0, 27, Weight::Bold, acc.fg);
             } else {
                 t.draw_centered(g, label(*c), W / 2.0, y + 20.0, 27, Weight::Bold, TEXT);

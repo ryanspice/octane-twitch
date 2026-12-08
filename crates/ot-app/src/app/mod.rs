@@ -1,9 +1,7 @@
-//! The screens. Behaviour from bolli-twitch (Twitch's TV app); visual craft ported from Stremio
-//! Origin (`src/ui/glass.c`, `palette.c`, `orbs.c`, `src/core/app.c`, GPL-3.0):
-//! - Floating refractive Liquid Glass top navigation capsule with elastic sliding accent pill & clock
-//! - Cover-art dominant palette extraction with smooth 0.75 s dynamic accent transitions
-//! - Critically damped spring-physics ambient color orbs reacting to D-pad navigation
-//! - Full-bleed crossfading hero backdrops with smooth oval vignette & crisp OLED card styling
+//! The screens. Behaviour from bolli-twitch (Twitch's TV app); the look is LG webOS minimalism
+//! (`ui/theme.rs`): flat matte surfaces, restrained chrome, thin accent focus rings, and the
+//! cover-art palette (`ui/palette.rs`, with Settings' fixed Accent Color) reserved for focus,
+//! LIVE and playback state. Hero backdrops crossfade, muted under a flat scrim.
 
 use crate::catalog::{self, Ask, Card, Catalog, Kind, Msg, Row};
 use crate::chat::{ChatPanel, Look};
@@ -13,11 +11,10 @@ use crate::watch::Watch;
 use crate::player::{Phase, Player};
 use crate::signin::{self, SignIn};
 use crate::ui::gfx::{alpha, rgba, Color, Gfx, H, W};
-use crate::ui::glass::{self, GlassBackdrop};
 use crate::ui::icons::{Icon, Icons};
 use crate::ui::images::Images;
-use crate::ui::orbs::{OrbPush, Orbs};
-use crate::ui::palette::{col_mix, sin_f32, Accent, AccentTheme};
+use crate::ui::palette::{Accent, AccentTheme};
+use crate::ui::theme::{self, BG, LIVE, MUTED, SURFACE, SURFACE_HI, TEXT};
 use crate::ui::text::{Text, Weight};
 use std::time::{Duration, Instant};
 use ot_core::browse::{ChannelInfo, SuggestKind, Suggestion};
@@ -57,12 +54,7 @@ const SEEK_SOON_MS: u128 = 700;
 /// bolli player.ts: where the viewer is in a past broadcast is kept every 15 s.
 const KEEP_EVERY_S: u64 = 15;
 
-const BG: Color = rgba(12, 11, 17, 255);
-const SURFACE: Color = rgba(26, 24, 36, 215);
-const SURFACE_HI: Color = rgba(46, 42, 64, 235);
-const TEXT: Color = rgba(244, 244, 248, 255);
-const MUTED: Color = rgba(180, 180, 194, 255);
-const LIVE: Color = rgba(235, 38, 48, 255);
+// Theme colours live in ui/theme.rs (BG, SURFACE, SURFACE_HI, TEXT, MUTED, LIVE).
 
 /// The top menu (bolli menu.ts): Favorites after Home, and History before it with Watch History on its own page.
 const MENU_ALL: [&str; 6] = ["Home", "History", "Favorites", "Following", "Browse", "Search"];
@@ -470,15 +462,13 @@ pub struct App {
     /// Focus in the top menu (on Home, Browse, Search and Profile).
     in_menu: bool,
     menu: usize,
-    // Stremio Origin visual state
+    // Theme state: the (dynamic or fixed) accent and the backdrop crossfade.
     time_s: f32,
     accent: AccentTheme,
-    orbs: Orbs,
-    glass_bg: GlassBackdrop,
     bg_cur: String,
     bg_prev: String,
     bg_fade: f32,
-    // Animated top-bar sliding liquid pill
+    // The top bar's sliding focus pill (flat accent fill, gentle stretch)
     nav_px: f32,
     nav_pw: f32,
     nav_pill_a: f32,
@@ -675,8 +665,6 @@ impl App {
             menu: 0,
             time_s: 0.0,
             accent: AccentTheme::new(),
-            orbs: Orbs::new(),
-            glass_bg: GlassBackdrop::new(),
             bg_cur: String::new(),
             bg_prev: String::new(),
             bg_fade: 1.0,
@@ -1203,7 +1191,6 @@ impl App {
         self.in_menu = false;
         self.menu_refresh = false;
         self.home_keep = false;
-        self.orbs.push(if i >= prev { OrbPush::TabRight } else { OrbPush::TabLeft }, 0.85);
         let menu = self.menu_items();
         if i == menu.len() {
             self.screen = Screen::Settings;
@@ -1321,7 +1308,7 @@ impl App {
         if matches!(self.screen, Screen::Category | Screen::Channel | Screen::SignIn) {
             self.hit(56.0, 34.0, 180.0, 60.0, Hit::Back);
         }
-        self.sync_theme_and_glass(g, img);
+        self.sync_theme(img);
         match self.screen {
             Screen::Home => self.draw_home(g, t, img),
             Screen::Browse => self.draw_browse(g, t, img),
@@ -1357,12 +1344,7 @@ impl App {
                 let w = lines.iter().map(|l| t.measure(l, 25, Weight::Bold)).fold(0.0, f32::max) + 64.0;
                 let th = 58.0 + 34.0 * (lines.len() as f32 - 1.0);
                 let (tx, ty) = (right - w - 56.0, 114.0);
-                let acc = self.accent.cur;
-                if matches!(self.screen, Screen::Player | Screen::Qr | Screen::NotInterested | Screen::ChatSettings) {
-                    glass::lglass_shell(g, tx, ty, w, th, 29.0, rgba(22, 20, 34, 210), 1.0, &acc, 0.2);
-                } else {
-                    glass::lglass_liquid(g, self.glass_bg.tex_id(), tx, ty, w, th, 29.0, 1.05, 0.25, 3, self.time_s, &acc);
-                }
+                theme::panel_overlay(g, tx, ty, w, th, theme::RADIUS);
                 for (i, l) in lines.iter().enumerate() {
                     t.draw(g, l, tx + 32.0, ty + 14.0 + 34.0 * i as f32, 25, Weight::Bold, TEXT);
                 }

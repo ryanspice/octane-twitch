@@ -25,7 +25,7 @@ impl App {
             } else {
                 g.rect(vx, vy, vw, vh, BG);
             }
-            glass::lglass_shell(g, vx + vw / 2.0 - 150.0, vy + vh / 2.0 - 40.0, 300.0, 80.0, 40.0, rgba(16, 15, 24, 200), 1.0, &acc, 0.2);
+            theme::panel_color(g, vx + vw / 2.0 - 150.0, vy + vh / 2.0 - 40.0, 300.0, 80.0, theme::RADIUS, theme::OVERLAY);
             t.draw_centered(g, tr("Loading…"), vx + vw / 2.0, vy + vh / 2.0 - 18.0, 32, Weight::Bold, TEXT);
         }
         // The chat over everything of the picture (beside it, or over it as Settings says).
@@ -40,28 +40,29 @@ impl App {
         if Instant::now() < self.overlay_until {
             let Some(c) = self.playing.clone() else { return };
             self.ov_drawn.set(true);
-            g.grad_v(0.0, H - 340.0, vr, 340.0, rgba(0, 0, 0, 0), rgba(8, 8, 14, 225));
-            g.grad_v(0.0, 0.0, vr, 150.0, rgba(8, 8, 14, 175), rgba(0, 0, 0, 0));
+            // One functional scrim behind the bottom controls (the top controls sit on flat
+            // chips of their own, so the old top gradient goes).
+            g.grad_v(0.0, H - 340.0, vr, 340.0, rgba(0, 0, 0, 0), rgba(8, 8, 14, 215));
 
-            // Frosted glass circular "Go Back" icon button & live Clock pill.
+            // Flat "Go Back" icon button and clock chip.
             self.hit(56.0, 38.0, 54.0, 54.0, Hit::Back);
             let back_focused = self.pl_focus == PlFocus::Back;
             if back_focused {
-                glass::lglass_accent(g, 56.0, 38.0, 54.0, 54.0, 27.0, 1.0, &acc);
+                theme::accent_fill(g, 56.0, 38.0, 54.0, 54.0, theme::RADIUS, &acc);
             } else {
-                glass::lglass_shell(g, 56.0, 38.0, 54.0, 54.0, 27.0, rgba(18, 17, 28, 175), 1.0, &acc, 0.15);
+                theme::panel_color(g, 56.0, 38.0, 54.0, 54.0, theme::RADIUS, theme::OVERLAY);
             }
             self.icons.draw(g, Icon::Back, 56.0 + 12.0, 38.0 + 12.0, 30.0, if back_focused { acc.fg } else { TEXT });
             if back_focused {
                 let tip = tr("Go Back");
                 let tw = t.measure(tip, 20, Weight::Bold) + 28.0;
-                glass::lglass_shell(g, 56.0 + 54.0 + 12.0, 47.0, tw, 36.0, 18.0, rgba(18, 17, 28, 220), 1.0, &acc, 0.25);
+                theme::panel_color(g, 56.0 + 54.0 + 12.0, 47.0, tw, 36.0, theme::RADIUS, theme::OVERLAY);
                 t.draw_centered(g, tip, 56.0 + 54.0 + 12.0 + tw / 2.0, 53.0, 20, Weight::Bold, TEXT);
             }
 
             let clock = local_clock();
             let cw = t.measure(&clock, 26, Weight::Bold) + 44.0;
-            glass::lglass_shell(g, vr - 56.0 - cw, 38.0, cw, 54.0, 27.0, rgba(18, 17, 28, 175), 1.0, &acc, 0.3);
+            theme::panel_color(g, vr - 56.0 - cw, 38.0, cw, 54.0, theme::RADIUS, theme::OVERLAY);
             t.draw_centered(g, &clock, vr - 56.0 - cw / 2.0, 50.0, 26, Weight::Bold, TEXT);
 
             if c.kind == Kind::Video || c.kind == Kind::Clip {
@@ -101,11 +102,8 @@ impl App {
             t.draw(g, &line, tx, y + 94.0, 24, Weight::Regular, MUTED);
             let (bx, by, bw) = (LEFT, H - 96.0, vr - 2.0 * LEFT - 150.0);
             g.rrect(bx, by, bw, 8.0, 4.0, rgba(255, 255, 255, 70));
-            g.rrect(bx, by, bw, 8.0, 4.0, acc.acc2);
+            g.rrect(bx, by, bw, 8.0, 4.0, acc.acc);
             let knob = self.pl_focus == PlFocus::Knob;
-            if knob {
-                g.circle(bx + bw, by + 4.0, 21.0, alpha(acc.acc2, 0.55));
-            }
             g.circle(bx + bw, by + 4.0, if knob { 15.0 } else { 11.0 }, 0xffffffff);
             if let Some(u) = up {
                 let el = catalog::clock(u as u64);
@@ -117,9 +115,8 @@ impl App {
                 let label = trf("{0} points", &[&catalog::count(b)]);
                 let pw = t.measure(&label, 22, Weight::Bold) + 48.0;
                 let (px, py) = (LEFT, H - 120.0 - 70.0 - 260.0);
-                g.rrect(px, py, pw, 40.0, 20.0, rgba(20, 18, 28, 200));
-                g.circle(px + 20.0, py + 20.0, 6.0, acc.acc2);
-                t.draw(g, &label, px + 34.0, py + 8.0, 22, Weight::Bold, TEXT);
+                theme::chip(g, px, py, pw, 40.0, theme::CHIP);
+                t.draw(g, &label, px + 18.0, py + 8.0, 22, Weight::Bold, TEXT);
             }
             if self.pl_focus == PlFocus::Avatar {
                 self.draw_pl_bubble(g, t, LEFT, if up_row { btn_y - 110.0 } else { H - 262.0 - 110.0 });
@@ -137,7 +134,7 @@ impl App {
             let hw = t.measure(hint, 20, Weight::Bold) + 24.0;
             let (bw, bh) = (lw + hw + 64.0, 62.0);
             let (bx, by) = (vr - 56.0 - bw, vy + vh - 56.0 - bh);
-            glass::lglass_accent(g, bx, by, bw, bh, bh / 2.0, 0.96, &acc);
+            theme::accent_fill(g, bx, by, bw, bh, theme::RADIUS, &acc);
             t.draw(g, label, bx + 28.0, by + 15.0, 26, Weight::Bold, acc.fg);
             let hx = bx + 28.0 + lw + 16.0;
             g.rrect(hx, by + 16.0, hw, 30.0, 8.0, rgba(0, 0, 0, 70));
@@ -145,7 +142,7 @@ impl App {
             self.hit(bx, by, bw, bh, Hit::SkipMuted);
         }
         if player.in_break() {
-            glass::lglass_accent(g, vr - 250.0, H - 94.0, 194.0, 46.0, 23.0, 0.92, &acc);
+            theme::accent_fill(g, vr - 250.0, H - 94.0, 194.0, 46.0, theme::RADIUS, &acc);
             t.draw_centered(g, tr("Ad-free"), vr - 250.0 + 97.0, H - 83.0, 22, Weight::Bold, acc.fg);
         }
     }
@@ -163,14 +160,14 @@ impl App {
             None => g.circle(x + r, y + r, r, SURFACE_HI),
         }
         if self.pl_focus == PlFocus::Avatar {
-            g.ring_out(x, y, d, d, r, 4.0, col_mix(acc.acc2, 0xffff_ffff, 0.58));
+            theme::focus_ring(g, x, y, d, d, r, &acc);
         } else {
-            g.ring(x, y, d, d, r, 1.5, rgba(255, 255, 255, 60));
+            g.ring(x, y, d, d, r, 1.0, theme::BORDER);
         }
         if live {
             let live_lbl = tr("LIVE");
             let lw = t.measure(live_lbl, 17, Weight::Bold) + 24.0;
-            g.rrect(x + (d - lw) / 2.0, y + d - 16.0, lw, 30.0, 8.0, LIVE);
+            theme::chip(g, x + (d - lw) / 2.0, y + d - 16.0, lw, 30.0, LIVE);
             t.draw_centered(g, live_lbl, x + d / 2.0, y + d - 12.0, 17, Weight::Bold, TEXT);
         }
     }
@@ -180,8 +177,7 @@ impl App {
         let name = self.pl_channel.as_ref().map(|c| c.display_name.clone()).unwrap_or_else(|| self.play_login());
         let text = trf("Go to {0}'s profile...", &[&name]);
         let w = t.measure(&name, 26, Weight::Bold).max(t.measure(&text, 22, Weight::Regular)) + 48.0;
-        g.shadow(x, y + 6.0, w, 92.0, 18.0, 20.0, rgba(0, 0, 0, 120));
-        g.rrect(x, y, w, 92.0, 18.0, 0xffffffff);
+        g.rrect(x, y, w, 92.0, theme::RADIUS, 0xffffffff);
         t.draw(g, &name, x + 24.0, y + 12.0, 26, Weight::Bold, rgba(14, 14, 20, 255));
         t.draw(g, &text, x + 24.0, y + 50.0, 22, Weight::Regular, rgba(60, 60, 72, 255));
     }
@@ -189,13 +185,11 @@ impl App {
     /// The player's options page (bolli options.ts): Go Back alone over full-width rows.
     pub(super) fn draw_options(&mut self, g: &mut Gfx, t: &mut Text) {
         let acc = self.accent.cur;
-        let btex = self.glass_bg.tex_id();
-        self.orbs.draw(g, 0.95, &acc);
         if self.opt_focus.is_none() {
-            glass::lglass_accent(g, 56.0, 38.0, 174.0, 54.0, 27.0, 1.0, &acc);
+            theme::accent_fill(g, 56.0, 38.0, 174.0, 54.0, theme::RADIUS, &acc);
             t.draw_centered(g, tr("‹  Go Back"), 56.0 + 87.0, 51.0, 24, Weight::Bold, acc.fg);
         } else {
-            glass::lglass_shell(g, 56.0, 38.0, 174.0, 54.0, 27.0, rgba(18, 17, 28, 175), 1.0, &acc, 0.15);
+            theme::panel_color(g, 56.0, 38.0, 174.0, 54.0, theme::RADIUS, theme::OVERLAY);
             t.draw_centered(g, tr("‹  Go Back"), 56.0 + 87.0, 51.0, 24, Weight::Bold, TEXT);
         }
         self.hit(56.0, 38.0, 174.0, 54.0, Hit::Back);
@@ -206,9 +200,9 @@ impl App {
             let focused = self.opt_focus == Some(i);
             self.hit(LEFT, y, w, rh - 16.0, Hit::Setting(i));
             if focused {
-                glass::lglass_accent(g, LEFT, y, w, rh - 16.0, 22.0, 0.96, &acc);
+                theme::accent_fill(g, LEFT, y, w, rh - 16.0, theme::RADIUS, &acc);
             } else {
-                glass::lglass_liquid(g, btex, LEFT, y, w, rh - 16.0, 22.0, 0.9, 0.25, (i % 4) as i32, self.time_s, &acc);
+                theme::panel(g, LEFT, y, w, rh - 16.0, theme::RADIUS);
             }
             let fg = if focused { acc.fg } else { TEXT };
             t.draw(g, title, LEFT + 36.0, y + 16.0, 30, Weight::Bold, fg);
@@ -220,20 +214,19 @@ impl App {
     /// Twitch's QR pages (bolli qr.ts): a title, its line and the address, the code at the right.
     pub(super) fn draw_qr_page(&mut self, g: &mut Gfx, t: &mut Text) {
         let acc = self.accent.cur;
-        self.orbs.draw(g, 0.95, &acc);
-        glass::lglass_accent(g, 56.0, 38.0, 174.0, 54.0, 27.0, 1.0, &acc);
+        theme::accent_fill(g, 56.0, 38.0, 174.0, 54.0, theme::RADIUS, &acc);
         t.draw_centered(g, tr("‹  Go Back"), 56.0 + 87.0, 51.0, 24, Weight::Bold, acc.fg);
         let Some((title, text, url, qr)) = &self.qr_page else { return };
         t.draw(g, title, 156.0, 300.0, 56, Weight::Bold, TEXT);
         for (i, line) in t.wrap(text, 28, Weight::Regular, 900.0, 3).iter().enumerate() {
             t.draw(g, line, 156.0, 390.0 + i as f32 * 40.0, 28, Weight::Regular, MUTED);
         }
-        t.draw(g, url, 156.0, 540.0, 28, Weight::Bold, acc.acc2);
+        t.draw(g, url, 156.0, 540.0, 28, Weight::Bold, acc.acc);
         let n = qr.size();
         let m = (440.0 / n as f32).floor();
         let side = m * n as f32;
         let (qx, qy) = (1450.0 - side / 2.0, H / 2.0 - side / 2.0);
-        g.rrect(qx - 34.0, qy - 34.0, side + 68.0, side + 68.0, 28.0, 0xffffffff);
+        g.rrect(qx - 34.0, qy - 34.0, side + 68.0, side + 68.0, 16.0, 0xffffffff);
         for y in 0..n {
             for x in 0..n {
                 if qr.get_module(x, y) {
@@ -246,7 +239,6 @@ impl App {
     /// bolli not-interested.ts: "Are you sure?" with Go Back and Yes, I'm sure.
     pub(super) fn draw_not_interested(&mut self, g: &mut Gfx, t: &mut Text) {
         let acc = self.accent.cur;
-        self.orbs.draw(g, 0.95, &acc);
         let name = self.pl_channel.as_ref().map(|c| c.display_name.clone()).unwrap_or_default();
         t.draw_centered(g, tr("Are you sure?"), W / 2.0, 400.0, 52, Weight::Bold, TEXT);
         t.draw_centered(g, &trf("We will no longer recommend content by {0} to you.", &[&name]), W / 2.0, 480.0, 28, Weight::Regular, MUTED);
@@ -255,10 +247,10 @@ impl App {
             let x = W / 2.0 - w - 12.0 + i as f32 * (w + 24.0);
             let y = 580.0;
             if i == self.ni_focus {
-                glass::lglass_accent(g, x, y, w, 64.0, 32.0, 1.0, &acc);
+                theme::accent_fill(g, x, y, w, 64.0, theme::RADIUS, &acc);
                 t.draw_centered(g, label, x + w / 2.0, y + 18.0, 26, Weight::Bold, acc.fg);
             } else {
-                glass::lglass_shell(g, x, y, w, 64.0, 32.0, rgba(18, 17, 28, 190), 1.0, &acc, 0.2);
+                theme::panel_color(g, x, y, w, 64.0, theme::RADIUS, theme::OVERLAY);
                 t.draw_centered(g, label, x + w / 2.0, y + 18.0, 26, Weight::Bold, TEXT);
             }
         }
@@ -268,9 +260,8 @@ impl App {
     pub(super) fn draw_compose(&self, g: &mut Gfx, t: &mut Text, text: &str, _kb: (usize, usize), vr: f32) {
         // The line being written at the top of the picture (the TV's keyboard comes up at the bottom).
         let (fx, fy, fw) = (KB_X, 120.0, (vr - 2.0 * KB_X).min(1100.0));
-        g.rrect(fx - 20.0, fy - 20.0, fw + 40.0, 150.0, 24.0, rgba(14, 13, 22, 225));
-        g.rrect(fx, fy, fw, 72.0, 18.0, rgba(255, 255, 255, 20));
-        g.ring(fx, fy, fw, 72.0, 18.0, 1.0, rgba(255, 255, 255, 50));
+        theme::panel_overlay(g, fx - 20.0, fy - 20.0, fw + 40.0, 150.0, theme::RADIUS);
+        g.rrect(fx, fy, fw, 72.0, theme::RADIUS, SURFACE_HI);
         let shown = if text.is_empty() { tr("Send a message").to_string() } else { t.fit(&format!("{text}|"), 30, Weight::Regular, fw - 40.0) };
         t.draw(g, &shown, fx + 20.0, fy + 18.0, 30, Weight::Regular, if text.is_empty() { MUTED } else { TEXT });
         t.draw(g, tr("Enter sends  •  Back with nothing written closes"), fx, fy + 88.0, 22, Weight::Regular, MUTED);
@@ -301,7 +292,7 @@ impl App {
         self.hit(bx, by - 30.0, bw, 68.0, Hit::Track);
         let k = if dur > 0.0 { (pos / dur).clamp(0.0, 1.0) as f32 } else { 0.0 };
         g.rrect(bx, by, bw, 8.0, 4.0, rgba(255, 255, 255, 70));
-        g.rrect(bx, by, (bw * k).max(8.0), 8.0, 4.0, acc.acc2);
+        g.rrect(bx, by, (bw * k).max(8.0), 8.0, 4.0, acc.acc);
         // Twitch's muted stretches in red over the bar (as SmartTwitchTV and Twitch's site mark them).
         if dur > 0.0 {
             for (a, b) in &self.muted {
@@ -316,7 +307,7 @@ impl App {
         t.draw(g, &catalog::clock(dur as u64), bx + bw + 28.0, by - 12.0, 24, Weight::Bold, TEXT);
         if player.paused && self.seek.pending.is_none() {
             let cx = vr / 2.0;
-            g.rrect(cx - 60.0, H / 2.0 - 60.0, 120.0, 120.0, 60.0, rgba(14, 13, 22, 170));
+            g.rrect(cx - 60.0, H / 2.0 - 60.0, 120.0, 120.0, 16.0, theme::CHIP);
             g.rect(cx - 22.0, H / 2.0 - 28.0, 14.0, 56.0, TEXT);
             g.rect(cx + 8.0, H / 2.0 - 28.0, 14.0, 56.0, TEXT);
         }
@@ -324,16 +315,14 @@ impl App {
 
     pub(super) fn draw_ended(&self, g: &mut Gfx, t: &mut Text, img: &mut Images) {
         let acc = self.accent.cur;
-        let btex = self.glass_bg.tex_id();
-        self.draw_backdrop(g, img, true, 0.85);
+        self.draw_backdrop(g, img);
 
         if let Some(c) = self.playing.as_ref().filter(|_| !self.prompt.no_art && !self.prompt.buttons.iter().any(|b| b.1 == Act::Cancel)) {
-            g.shadow(140.0, 356.0, 640.0, 360.0, 22.0, 36.0, rgba(0, 0, 0, 150));
             match img.get(&c.image) {
-                Some(tex) => g.image(tex, 140.0, 340.0, 640.0, 360.0, 22.0, 0xff888888),
-                None => g.rrect(140.0, 340.0, 640.0, 360.0, 22.0, SURFACE),
+                Some(tex) => g.image(tex, 140.0, 340.0, 640.0, 360.0, theme::CARD_R, 0xff888888),
+                None => g.rrect(140.0, 340.0, 640.0, 360.0, theme::CARD_R, SURFACE),
             }
-            g.ring(140.0, 340.0, 640.0, 360.0, 22.0, 1.5, rgba(255, 255, 255, 45));
+            g.ring(140.0, 340.0, 640.0, 360.0, theme::CARD_R, 1.0, theme::BORDER);
         }
         t.draw(g, &self.prompt.title, 860.0, 400.0, 52, Weight::Bold, TEXT);
         let mut ly = 480.0;
@@ -353,9 +342,9 @@ impl App {
             self.hit(x, by, w, 66.0, Hit::Prompt(i));
             let focused = self.prompt.focus == i;
             if focused {
-                glass::lglass_accent(g, x, by, w, 66.0, 33.0, 1.0, &acc);
+                theme::accent_fill(g, x, by, w, 66.0, theme::RADIUS, &acc);
             } else {
-                glass::lglass_liquid(g, btex, x, by, w, 66.0, 33.0, 0.9, 0.25, i as i32 + 1, self.time_s, &acc);
+                theme::panel(g, x, by, w, 66.0, theme::RADIUS);
             }
             t.draw_centered(g, label, x + w / 2.0, by + 17.0, 27, Weight::Bold, if focused { acc.fg } else { TEXT });
             x += w + 24.0;

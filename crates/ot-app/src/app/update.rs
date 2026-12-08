@@ -277,9 +277,8 @@ impl App {
     /// What's new: the version's points (Up and Down scroll), the Ko-fi line and its code, Continue.
     pub(super) fn draw_news(&self, g: &mut Gfx, t: &mut Text) {
         let acc = self.accent.cur;
-        self.orbs.draw(g, 0.95, &acc);
         let (px, py, pw, ph) = (150.0, 80.0, W - 300.0, H - 160.0);
-        glass::lglass_shell(g, px, py, pw, ph, 36.0, rgba(18, 17, 28, 215), 1.0, &acc, 0.2);
+        theme::panel_color(g, px, py, pw, ph, 16.0, theme::OVERLAY);
         let tx = px + 80.0;
         t.draw(g, &trf("What's new in {0}", &[VERSION]), tx, py + 60.0, 52, Weight::Bold, TEXT);
         let (text_w, bottom) = (1000.0, py + ph - 150.0);
@@ -292,7 +291,7 @@ impl App {
                 more = true;
                 break;
             }
-            g.circle(tx + 8.0, y + 18.0, 5.0, acc.acc);
+            g.circle(tx + 8.0, y + 18.0, 5.0, MUTED);
             for l in &lines {
                 t.draw(g, l, tx + 36.0, y, 26, Weight::Regular, TEXT);
                 y += 38.0;
@@ -312,7 +311,7 @@ impl App {
         let cont = tr("Continue");
         let (bw, by) = (t.measure(cont, 27, Weight::Bold) + 64.0, py + ph - 110.0);
         self.hit(tx, by, bw, 66.0, Hit::Prompt(0));
-        glass::lglass_accent(g, tx, by, bw, 66.0, 33.0, 1.0, &acc);
+        theme::accent_fill(g, tx, by, bw, 66.0, theme::RADIUS, &acc);
         t.draw_centered(g, cont, tx + bw / 2.0, by + 17.0, 27, Weight::Bold, acc.fg);
         // Ko-fi, on the right
         let cx = px + pw - 290.0;
@@ -327,7 +326,7 @@ impl App {
             let (qx, qy) = (cx - side / 2.0, py + 390.0);
             // (a quiet zone of four modules, as QR readers want)
             let q = 4.0 * m;
-            g.rrect(qx - q, qy - q, side + 2.0 * q, side + 2.0 * q, 20.0, 0xffffffff);
+            g.rrect(qx - q, qy - q, side + 2.0 * q, side + 2.0 * q, 16.0, 0xffffffff);
             for yy in 0..n {
                 for xx in 0..n {
                     if qr.get_module(xx, yy) {
@@ -335,7 +334,7 @@ impl App {
                     }
                 }
             }
-            t.draw_centered(g, "ko-fi.com/andreswhr", cx, qy + side + q + 24.0, 26, Weight::Bold, acc.acc2);
+            t.draw_centered(g, "ko-fi.com/andreswhr", cx, qy + side + q + 24.0, 26, Weight::Bold, acc.acc);
         }
     }
 

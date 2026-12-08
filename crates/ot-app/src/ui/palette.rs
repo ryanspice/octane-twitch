@@ -47,11 +47,6 @@ pub fn sin_f32(mut x: f32) -> f32 {
     x * (1.0 - x2 * (1.0 / 6.0 - x2 * (1.0 / 120.0 - x2 / 5040.0)))
 }
 
-/// Pure-Rust f32 cos.
-pub fn cos_f32(x: f32) -> f32 {
-    sin_f32(x + std::f32::consts::FRAC_PI_2)
-}
-
 /// Active theme accent family (matching Stremio Origin's `ACC / ACC2 / ACC3 / ACC_D / ACC_FG`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Accent {

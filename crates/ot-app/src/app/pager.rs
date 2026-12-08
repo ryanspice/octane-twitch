@@ -119,10 +119,10 @@ impl App {
         let (bx, by) = (W / 2.0 - w / 2.0, y + 84.0);
         self.hit(bx, by, w, 66.0, Hit::Retry);
         if !self.in_menu {
-            glass::lglass_accent(g, bx, by, w, 66.0, 33.0, 1.0, &acc);
+            theme::accent_fill(g, bx, by, w, 66.0, theme::RADIUS, &acc);
             t.draw_centered(g, label, W / 2.0, by + 17.0, 27, Weight::Bold, acc.fg);
         } else {
-            glass::lglass_shell(g, bx, by, w, 66.0, 33.0, rgba(18, 17, 28, 175), 1.0, &acc, 0.15);
+            theme::panel_color(g, bx, by, w, 66.0, theme::RADIUS, theme::OVERLAY);
             t.draw_centered(g, label, W / 2.0, by + 17.0, 27, Weight::Bold, TEXT);
         }
     }

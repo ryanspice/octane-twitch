@@ -369,7 +369,7 @@ impl ChatSettings {
         // The example's scene: black, a picture placed as the video would be, the chat as set.
         g.rect(0.0, 0.0, W, H, rgba(0, 0, 0, 255));
         let v = if p.chat_shown { l.video } else { chatlayout::WHOLE };
-        g.grad_v(v.x, v.y, v.w, v.h, rgba(58, 40, 96, 255), rgba(18, 14, 30, 255));
+        g.rect(v.x, v.y, v.w, v.h, crate::ui::theme::SURFACE);
         t.draw(g, tr("Example messages"), v.x + 40.0, v.y + v.h - 64.0, 24, Weight::Bold, rgba(255, 255, 255, 110));
         if p.chat_shown {
             self.example.draw(g, t, img, &look);
@@ -385,7 +385,7 @@ impl ChatSettings {
             };
             let w = t.measure(&hint, 24, Weight::Bold) + 64.0;
             let y = if b.y + b.h / 2.0 > H / 2.0 { 60.0 } else { H - 120.0 };
-            g.rrect((W - w) / 2.0, y, w, 60.0, 30.0, rgba(14, 14, 16, 220));
+            crate::ui::theme::panel_color(g, (W - w) / 2.0, y, w, 60.0, crate::ui::theme::RADIUS, crate::ui::theme::OVERLAY);
             t.draw_centered(g, &hint, W / 2.0, y + 16.0, 24, Weight::Bold, rgba(239, 239, 241, 255));
             return;
         }
@@ -405,7 +405,7 @@ impl ChatSettings {
         } else {
             ((H - ph) / 2.0).max(30.0)
         };
-        g.rrect(px, py, pw, ph, 24.0, rgba(14, 14, 18, 200));
+        crate::ui::theme::panel_color(g, px, py, pw, ph, 16.0, crate::ui::theme::OVERLAY);
         t.draw(g, tr("Chat Settings"), px + 36.0, py + 30.0, 34, Weight::Bold, rgba(239, 239, 241, 255));
         let mut y = py + 100.0;
         self.rows_at.clear();

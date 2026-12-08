@@ -154,14 +154,14 @@ impl App {
 
     pub(super) fn draw_search(&mut self, g: &mut Gfx, t: &mut Text, img: &mut Images) {
         if self.sfocus == SearchFocus::Results {
-            self.draw_backdrop(g, img, false, 0.55);
+            self.draw_backdrop(g, img);
             if let Some(c) = self.results.focused().cloned() {
                 self.draw_hero_text(g, t, &c, 206.0);
             }
             let heading = tr("Showing results for:");
             let lw = t.measure(heading, 25, Weight::Regular);
             t.draw(g, heading, LEFT, 144.0, 25, Weight::Regular, MUTED);
-            t.draw(g, &format!("\u{201C}{}\u{201D}", self.results_for), LEFT + lw + 14.0, 140.0, 29, Weight::Bold, self.accent.cur.acc2);
+            t.draw(g, &format!("\u{201C}{}\u{201D}", self.results_for), LEFT + lw + 14.0, 140.0, 29, Weight::Bold, self.accent.cur.acc);
             if self.results.rows.is_empty() {
                 let msg = if self.searching { tr("Searching…") } else if self.failed_shown() { tr("Something went wrong") } else { tr("No results") };
                 t.draw_centered(g, msg, W / 2.0, 600.0, 32, Weight::Regular, MUTED);
@@ -173,37 +173,33 @@ impl App {
         }
 
         let acc = self.accent.cur;
-        let btex = self.glass_bg.tex_id();
-        self.orbs.draw(g, 0.95, &acc);
 
-        // Heading with circular Liquid Glass magnifier badge.
-        glass::lglass_accent(g, LEFT, 148.0, 58.0, 58.0, 29.0, 0.95, &acc);
-        glass::draw_search_icon(g, LEFT + 29.0, 177.0, 28.0, acc.fg);
+        // Heading with a flat accent magnifier badge.
+        theme::accent_fill(g, LEFT, 148.0, 58.0, 58.0, theme::RADIUS, &acc);
+        theme::draw_search_icon(g, LEFT + 29.0, 177.0, 28.0, acc.fg);
         t.draw(g, tr("Find your favorite category or channel:"), LEFT + 76.0, 160.0, 32, Weight::Bold, TEXT);
 
-        // Liquid Glass search input bar.
-        glass::lglass_liquid(g, btex, LEFT, 236.0, 1040.0, 82.0, 22.0, 0.95, 0.28, 1, self.time_s, &acc);
-        g.ring(LEFT, 236.0, 1040.0, 82.0, 22.0, 1.5, alpha(acc.acc2, 0.65));
+        // The search input: one flat panel, accent ring while it is the screen's focus.
+        theme::panel(g, LEFT, 236.0, 1040.0, 82.0, theme::RADIUS);
+        g.ring(LEFT, 236.0, 1040.0, 82.0, theme::RADIUS, 1.5, acc.acc);
         let shown = if self.text.is_empty() { tr("Search channels or categories…").to_string() } else { self.text.clone() };
         let tw = t.draw(g, &shown, LEFT + 30.0, 257.0, 34, Weight::Regular, if self.text.is_empty() { MUTED } else { TEXT });
         let blink = (self.time_s * 2.0) as u64 % 2 == 0;
         if !self.text.is_empty() && blink {
-            g.rrect(LEFT + 34.0 + tw, 253.0, 3.5, 48.0, 1.5, acc.acc2);
+            g.rrect(LEFT + 34.0 + tw, 253.0, 3.5, 48.0, 1.5, acc.acc);
         }
 
-        // Frosted glass keyboard (focused key glows with Liquid Accent Glass!).
+        // Flat keyboard: one fill per key, the focused key in accent.
         for (r, line) in KB_LINES.iter().enumerate() {
             for (c, label) in line.iter().enumerate() {
                 let (x, y, w, h) = key_rect(r, c);
                 self.hit(x, y, w, h, Hit::Key(r, c));
                 let focused = !self.in_menu && self.sfocus == SearchFocus::Keyboard && self.kb == (r, c);
                 if focused {
-                    glass::lglass_accent(g, x, y, w, h, 16.0, 1.0, &acc);
+                    theme::accent_fill(g, x, y, w, h, theme::RADIUS, &acc);
                 } else {
-                    let fill = if label.len() > 1 { rgba(255, 255, 255, 26) } else { rgba(255, 255, 255, 16) };
-                    g.rrect(x, y, w, h, 16.0, fill);
-                    g.rrect_v(x, y, w, h * 0.45, 16.0, rgba(255, 255, 255, 14), rgba(255, 255, 255, 0));
-                    g.ring(x, y, w, h, 16.0, 1.0, rgba(255, 255, 255, 34));
+                    let fill = if label.len() > 1 { SURFACE_HI } else { theme::KEY_FILL };
+                    g.rrect(x, y, w, h, theme::RADIUS, fill);
                 }
                 let px = if label.len() > 1 { 25 } else { 32 };
                 let shown_key = if label.len() > 1 { tr(label) } else { *label };
@@ -211,7 +207,7 @@ impl App {
             }
         }
 
-        // Frosted panel for Recent Searches / Suggestions.
+        // Recent Searches / Suggestions list.
         let items = self.list_items();
         let heading = if self.text.is_empty() { tr("Recent Searches") } else { tr("Suggestions") };
         t.draw(g, heading, LIST_X, LIST_Y - 54.0, 28, Weight::Bold, TEXT);
@@ -223,10 +219,9 @@ impl App {
             self.hit(LIST_X - 18.0, y - 4.0, 540.0, 66.0, Hit::List(i));
             let focused = !self.in_menu && self.sfocus == SearchFocus::List && self.list_focus == i;
             if focused {
-                glass::lglass_accent(g, LIST_X - 18.0, y - 4.0, 540.0, 66.0, 18.0, 0.95, &acc);
+                theme::accent_fill(g, LIST_X - 18.0, y - 4.0, 540.0, 66.0, theme::RADIUS, &acc);
             } else {
-                g.rrect(LIST_X - 18.0, y - 4.0, 540.0, 66.0, 18.0, rgba(255, 255, 255, 12));
-                g.ring(LIST_X - 18.0, y - 4.0, 540.0, 66.0, 18.0, 1.0, rgba(255, 255, 255, 22));
+                g.rrect(LIST_X - 18.0, y - 4.0, 540.0, 66.0, theme::RADIUS, rgba(255, 255, 255, 12));
             }
             let (label, tag, is_live_tag) = match it {
                 ListItem::Recent(s) => (s.clone(), String::new(), false),

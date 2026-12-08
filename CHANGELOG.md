@@ -9,6 +9,13 @@ Each release's ipk is attached to its GitHub Release. Versions follow [Semantic 
 Local build on 0.4.0 retaining draft PR #12 (player navigation and playback isolation, live playback offered when an
 ongoing recording refuses to play), plus row preview pictures refreshing when returning to a screen or list.
 
+- Interface: LG webOS minimalism — flat matte dark surfaces, restrained chrome and hairline borders instead of the
+  layered glass pills, ambient orbs, vignettes and glow shadows; the Accent Color is now reserved for focus, LIVE
+  and playback state, and secondary text is muted throughout (Home, Following, Browse, Search, Category, channel
+  pages, Favorites, History, the player overlay, prompts and Settings).
+- 4K: the app renders at the display's native resolution up to 3840×2160 (1080p fallback), with text rasterised at
+  the surface resolution so it stays crisp, in the same 1920×1080 layout as before.
+
 ## [0.4.0]
 
 - Player overlay: compact icon buttons for Options (gear), Show/Hide Chat (rounded speech bubble) and Go Back (`<`),

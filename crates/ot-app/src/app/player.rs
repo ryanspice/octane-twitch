@@ -165,7 +165,6 @@ impl App {
     }
 
     pub(super) fn open(&mut self, card: Card, player: &mut Player, catalog: &Catalog) {
-        self.orbs.push(OrbPush::Ok, 1.0);
         match card.kind {
             Kind::Stream => {
                 self.back_to = self.screen;
@@ -516,6 +515,5 @@ impl App {
         }
         self.screen = self.back_to;
         self.playing = None;
-        self.orbs.push(OrbPush::Back, 1.0);
     }
 }

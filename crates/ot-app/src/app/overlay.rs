@@ -244,9 +244,9 @@ impl App {
             self.hit(bx, y, bw, 58.0, Hit::Ov(b));
             let focused = lit && b == self.ov_btn && self.qmenu.is_none() && self.unf_box.is_none();
             if focused {
-                glass::lglass_accent(g, bx, y, bw, 58.0, 29.0, 1.0, &acc);
+                theme::accent_fill(g, bx, y, bw, 58.0, theme::RADIUS, &acc);
             } else {
-                glass::lglass_shell(g, bx, y, bw, 58.0, 29.0, rgba(18, 17, 28, 190), 1.0, &acc, 0.2);
+                theme::panel_color(g, bx, y, bw, 58.0, theme::RADIUS, theme::OVERLAY);
             }
             let fg = if focused { acc.fg } else { TEXT };
             match self.ov_kind(b, &playing_q) {
@@ -257,7 +257,7 @@ impl App {
                             let tw = t.measure(tip, 20, Weight::Bold) + 28.0;
                             let tx = (bx + bw / 2.0 - tw / 2.0).clamp(LEFT, vr - 56.0 - tw);
                             let ty = y - 44.0;
-                            glass::lglass_shell(g, tx, ty, tw, 36.0, 18.0, rgba(18, 17, 28, 220), 1.0, &acc, 0.25);
+                            theme::panel_color(g, tx, ty, tw, 36.0, theme::RADIUS, theme::OVERLAY);
                             t.draw_centered(g, tip, tx + tw / 2.0, ty + 6.0, 20, Weight::Bold, TEXT);
                         }
                     }
@@ -287,8 +287,7 @@ impl App {
             let (mw, rh) = (340.0, 58.0);
             let mh = items.len() as f32 * rh + 16.0;
             let (mx, my) = (self.q_x.get().min(vr - 56.0 - mw), bottom - mh);
-            g.rrect(mx, my, mw, mh, 18.0, rgba(24, 24, 27, 240));
-            g.ring(mx, my, mw, mh, 18.0, 1.0, rgba(255, 255, 255, 40));
+            theme::panel_color(g, mx, my, mw, mh, theme::RADIUS, theme::OVERLAY);
             for (i, it) in items.iter().enumerate() {
                 let y = my + 8.0 + i as f32 * rh;
                 self.hit(mx, y, mw, rh, Hit::Quality(i));
@@ -297,7 +296,7 @@ impl App {
                 }
                 let picked = if i == 0 { self.qpick.is_none() } else { self.qpick == qs.get(i - 1).map(|q| q.1) };
                 if picked {
-                    g.circle(mx + 34.0, y + rh / 2.0, 6.0, if i == f { acc.fg } else { acc.acc2 });
+                    g.circle(mx + 34.0, y + rh / 2.0, 6.0, if i == f { acc.fg } else { acc.acc });
                 }
                 t.draw(g, it, mx + 60.0, y + 14.0, 24, Weight::Bold, if i == f { acc.fg } else { TEXT });
             }
@@ -306,8 +305,7 @@ impl App {
             let name = self.play_login();
             let (bw, bh) = (900.0, 330.0);
             let (bx, by) = ((vr - bw) / 2.0, (H - bh) / 2.0);
-            g.rrect(bx, by, bw, bh, 24.0, rgba(24, 24, 27, 245));
-            g.ring(bx, by, bw, bh, 24.0, 1.0, rgba(255, 255, 255, 40));
+            theme::panel_color(g, bx, by, bw, bh, 16.0, theme::OVERLAY);
             t.draw_centered(g, &trf("Unfollow {0}?", &[&name]), bx + bw / 2.0, by + 36.0, 36, Weight::Bold, TEXT);
             for (i, line) in t.wrap(tr(UNFOLLOW_TEXT), 24, Weight::Regular, bw - 100.0, 3).iter().enumerate() {
                 t.draw_centered(g, line, bx + bw / 2.0, by + 100.0 + i as f32 * 34.0, 24, Weight::Regular, MUTED);
@@ -318,10 +316,10 @@ impl App {
                 let y = by + bh - 90.0;
                 self.hit(x, y, w, 60.0, Hit::Unfollow(i));
                 if i == f {
-                    glass::lglass_accent(g, x, y, w, 60.0, 30.0, 1.0, &acc);
+                    theme::accent_fill(g, x, y, w, 60.0, theme::RADIUS, &acc);
                     t.draw_centered(g, label, x + w / 2.0, y + 16.0, 24, Weight::Bold, acc.fg);
                 } else {
-                    glass::lglass_shell(g, x, y, w, 60.0, 30.0, rgba(18, 17, 28, 190), 1.0, &acc, 0.2);
+                    theme::panel_color(g, x, y, w, 60.0, theme::RADIUS, theme::OVERLAY);
                     t.draw_centered(g, label, x + w / 2.0, y + 16.0, 24, Weight::Bold, TEXT);
                 }
             }

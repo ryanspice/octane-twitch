@@ -253,8 +253,6 @@ impl App {
 
     pub(super) fn draw_settings(&mut self, g: &mut Gfx, t: &mut Text) {
         let acc = self.accent.cur;
-        let btex = self.glass_bg.tex_id();
-        self.orbs.draw(g, 0.95, &acc);
         t.draw(g, tr("Settings"), LEFT, 150.0, 52, Weight::Bold, TEXT);
         let (rh, top) = (104.0, 240.0);
         let scroll = (self.set_focus as f32 - 5.0).max(0.0) * rh;
@@ -268,9 +266,9 @@ impl App {
             let w = 1300.0;
             self.hit(LEFT, y, w, rh - 14.0, Hit::Setting(i));
             if focused {
-                glass::lglass_accent(g, LEFT, y, w, rh - 14.0, 22.0, 0.96, &acc);
+                theme::accent_fill(g, LEFT, y, w, rh - 14.0, theme::RADIUS, &acc);
             } else {
-                glass::lglass_liquid(g, btex, LEFT, y, w, rh - 14.0, 22.0, 0.9, 0.25, (i % 4) as i32, self.time_s, &acc);
+                theme::panel(g, LEFT, y, w, rh - 14.0, theme::RADIUS);
             }
             let fg = if focused { acc.fg } else { TEXT };
             t.draw(g, title, LEFT + 32.0, y + 12.0, 28, Weight::Bold, fg);

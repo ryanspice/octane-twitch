@@ -29,20 +29,11 @@ impl App {
         self.screen == Screen::Player && self.compose.is_none() && self.qmenu.is_none() && self.unf_box.is_none()
     }
 
-    /// Accent, orbs, the chat settings' example and the backdrop's fade.
+    /// The accent fade, the chat settings' example and the backdrop's fade.
     fn tick_motion(&mut self, dt: f32) {
         self.time_s += dt;
         self.lift = (self.lift + dt * 7.5).min(1.0);
         self.accent.tick(dt);
-        let orb_layout = match self.screen {
-            Screen::Browse | Screen::Search => 1,
-            _ => 0,
-        };
-        let orb_spread = match self.screen {
-            Screen::SignIn | Screen::Profile => 1.35,
-            _ => 1.0,
-        };
-        self.orbs.step(dt, orb_layout, orb_spread);
         if let Some(cs) = self.chatset.as_mut() {
             cs.tick();
         }
