@@ -108,6 +108,13 @@ impl App {
         if self.prefs.backgrounds == Backgrounds::Off {
             return;
         }
+        if self.minimal_view_on() {
+            // Minimal View hides the whole top section: flat background (orbs only), no picture.
+            if self.background_animation() {
+                self.orbs.draw(g, 0.85, &self.accent.cur);
+            }
+            return;
+        }
         let enhanced = self.enhanced_backgrounds();
         if self.lg_plus() && !enhanced {
             // LG Minimal + removes the backdrop picture: the flat background carries the rows.
@@ -251,6 +258,9 @@ impl App {
     }
 
     pub(super) fn draw_hero_text(&self, g: &mut Gfx, t: &mut Text, c: &Card, y0: f32) {
+        if self.minimal_view_on() {
+            return;
+        }
         if self.text_backgrounds_on() {
             g.rrect(LEFT - 14.0, y0 - 16.0, 1040.0, 300.0, 14.0, rgba(8, 8, 14, 150));
         }

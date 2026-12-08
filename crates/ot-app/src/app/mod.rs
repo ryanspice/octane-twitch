@@ -6,7 +6,7 @@
 use crate::catalog::{self, Ask, Card, Catalog, Kind, Msg, Row};
 use crate::chat::{ChatPanel, Look};
 use crate::chatlayout::Rect;
-use crate::prefs::{Backgrounds, Language, PointsPos, Prefs, QualityPref, StartPage, TextBackgrounds, UiTheme};
+use crate::prefs::{Backgrounds, Language, MinimalView, PointsPos, Prefs, QualityPref, StartPage, TextBackgrounds, UiTheme};
 use crate::watch::Watch;
 use crate::player::{Phase, Player};
 use crate::signin::{self, SignIn};
@@ -153,6 +153,7 @@ enum Set {
     BackgroundAnimation,
     PointsPos,
     TextBackgrounds,
+    MinimalView,
     StartOverlay,
     PreserveStream,
     Language,
@@ -172,7 +173,7 @@ enum Set {
     Updates,
     Version,
 }
-const SETTINGS: [Set; 25] = [
+const SETTINGS: [Set; 26] = [
     Set::Profile,
     Set::StartPage,
     Set::Accent,
@@ -180,6 +181,7 @@ const SETTINGS: [Set; 25] = [
     Set::BackgroundAnimation,
     Set::PointsPos,
     Set::TextBackgrounds,
+    Set::MinimalView,
     Set::StartOverlay,
     Set::PreserveStream,
     Set::Language,
@@ -1256,13 +1258,19 @@ impl App {
         }
     }
 
-    /// Settings › Text Backgrounds, resolved: an explicit choice sticks; Theme default is on in
-    /// LG Minimal + and off elsewhere.
+    /// Settings › Text Backgrounds, resolved: an explicit choice sticks; Theme default has no
+    /// tint in any theme (in LG Minimal + the hero and player text sit bare by default).
     pub(super) fn text_backgrounds_on(&self) -> bool {
-        match self.prefs.text_backgrounds {
-            TextBackgrounds::On => true,
-            TextBackgrounds::Off => false,
-            TextBackgrounds::ThemeDefault => self.lg_plus(),
+        matches!(self.prefs.text_backgrounds, TextBackgrounds::On)
+    }
+
+    /// Settings › Minimal View, resolved: an explicit choice sticks; Theme default hides the hero
+    /// section in LG Minimal + only.
+    pub(super) fn minimal_view_on(&self) -> bool {
+        match self.prefs.minimal_view {
+            MinimalView::On => true,
+            MinimalView::Off => false,
+            MinimalView::ThemeDefault => self.lg_plus(),
         }
     }
 

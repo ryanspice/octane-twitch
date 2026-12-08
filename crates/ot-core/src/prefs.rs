@@ -120,6 +120,25 @@ impl TextBackgrounds {
     }
 }
 
+/// Hiding the hero section at the top of the list screens (Settings › Minimal View): on, off, or
+/// following the theme (on in LG Minimal +) until changed explicitly.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum MinimalView {
+    #[default]
+    ThemeDefault,
+    On,
+    Off,
+}
+
+impl MinimalView {
+    pub const ALL: &'static [Self] = &[Self::ThemeDefault, Self::On, Self::Off];
+
+    pub fn step(self, delta: isize) -> Self {
+        cycle(Self::ALL, self, delta)
+    }
+}
+
 /// Screen opened on app startup (`views/start-page.ts`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -524,6 +543,8 @@ pub struct Prefs {
     pub points_pos: PointsPos,
     /// A soft dark tint behind title text (default: following the theme).
     pub text_backgrounds: TextBackgrounds,
+    /// Hide the hero section at the top of the list screens (default: following the theme).
+    pub minimal_view: MinimalView,
     /// How long the overlay stays when a video starts, in ms (default 5000 = 5 s, as before).
     pub overlay_start_ms: u32,
     /// How long a left stream stays loaded after backing out, in seconds (0 = stop at once).
@@ -574,6 +595,7 @@ impl Default for Prefs {
             claim_points_bonus: false,
             points_pos: PointsPos::ThemeDefault,
             text_backgrounds: TextBackgrounds::ThemeDefault,
+            minimal_view: MinimalView::ThemeDefault,
             overlay_start_ms: 5000,
             preserve_secs: 30,
 
@@ -650,6 +672,7 @@ impl Prefs {
             field!(claim_points_bonus);
             field!(points_pos);
             field!(text_backgrounds);
+            field!(minimal_view);
             field!(overlay_start_ms);
             field!(preserve_secs);
             field!(favorites_live_row);
@@ -891,6 +914,8 @@ mod tests {
         assert_eq!(TextBackgrounds::ThemeDefault.step(1), TextBackgrounds::On);
         assert_eq!(loaded.overlay_start_ms, 5000);
         assert_eq!(loaded.preserve_secs, 30);
+        assert_eq!(loaded.minimal_view, MinimalView::ThemeDefault);
+        assert_eq!(MinimalView::ThemeDefault.step(1), MinimalView::On);
         assert_eq!(loaded.remembered_quality, Some(QualityPref::auto_max()));
         assert!(loaded.remembered_quality.is_some_and(|q| q.is_auto_max()));
 

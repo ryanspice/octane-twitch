@@ -81,6 +81,9 @@ impl App {
             Set::TextBackgrounds if flip => {
                 self.prefs.text_backgrounds = self.prefs.text_backgrounds.step(if k == Key::Left { -1 } else { 1 });
             }
+            Set::MinimalView if flip => {
+                self.prefs.minimal_view = self.prefs.minimal_view.step(if k == Key::Left { -1 } else { 1 });
+            }
             Set::StartOverlay if flip => {
                 let all = crate::prefs::OVERLAY_START_MS;
                 let i = all.iter().position(|v| *v == self.prefs.overlay_start_ms).unwrap_or(all.len() - 1) as isize;
@@ -230,8 +233,17 @@ impl App {
                 };
                 (tr("Preserve Stream"), value, tr("Keep the stream loaded after leaving the player for this long, so going back in resumes without reloading it (no fresh ad break).").into())
             }
+            Set::MinimalView => {
+                let desc = tr("Hide the hero section at the top of Home, Following, Favorites and History. Theme default follows the theme (on in LG Minimal +).");
+                let value = match self.prefs.minimal_view {
+                    MinimalView::ThemeDefault => tr("Theme default"),
+                    MinimalView::On => tr("On"),
+                    MinimalView::Off => tr("Off"),
+                };
+                (tr("Minimal View"), value.into(), desc.into())
+            }
             Set::TextBackgrounds => {
-                let desc = tr("A soft dark tint behind the title text so it reads over artwork. Theme default follows the theme (on in LG Minimal +).");
+                let desc = tr("A soft dark tint behind the title text so it reads over artwork. Theme default is off in LG Minimal +.");
                 let value = match self.prefs.text_backgrounds {
                     TextBackgrounds::ThemeDefault => tr("Theme default"),
                     TextBackgrounds::On => tr("On"),
