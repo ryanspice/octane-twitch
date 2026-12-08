@@ -96,6 +96,9 @@ impl App {
                 let d = if k == Key::Left { -1 } else { 1 };
                 self.prefs.preserve_secs = all[(i + d).rem_euclid(all.len() as isize) as usize];
             }
+            Set::ReducedMotion if flip => {
+                self.prefs.reduced_motion = !self.prefs.reduced_motion;
+            }
             Set::Language if flip => {
                 self.prefs.language = self.prefs.language.step(if k == Key::Left { -1 } else { 1 });
                 self.apply_lang();
@@ -222,6 +225,7 @@ impl App {
                 };
                 (tr("Start Overlay"), value, tr("How long the controls and title stay when a video starts, in milliseconds. The overlay still shows for 5 seconds when you press a key.").into())
             }
+            Set::ReducedMotion => (tr("Reduced Motion"), on(self.prefs.reduced_motion), tr("Show the loading wordmark complete and still, without tracing.").into()),
             Set::PreserveStream => {
                 let secs = self.prefs.preserve_secs;
                 let value = if secs == 0 {

@@ -18,17 +18,43 @@ impl App {
             g.rect(0.0, vy, vx, vh, rgba(0, 0, 0, 255));
             g.rect(vx + vw, vy, W - vx - vw, vh, rgba(0, 0, 0, 255));
         }
+        // Buffering: the last decoded frame stays on the plane; after a short delay the traced
+        // LOADING wordmark (ui/trace.rs) fades in over it, and fades straight out on resume.
         if player.phase == Phase::Loading {
-            if !self.lg_plus() {
-                let cover = self.playing.as_ref().map(|c| c.image.as_str()).unwrap_or("");
-                if let Some(tex) = img.get(cover) {
-                    g.image(tex, vx, vy, vw, vh, 0.0, 0xff707070);
-                } else {
-                    g.rect(vx, vy, vw, vh, BG);
-                }
-                theme::panel_color(g, vx + vw / 2.0 - 150.0, vy + vh / 2.0 - 40.0, 300.0, 80.0, theme::RADIUS, theme::OVERLAY);
+            if self.loading_since.is_none() {
+                self.loading_since = Some(Instant::now());
+                self.loading_fade = None;
             }
-            t.draw_centered(g, tr("Loading…"), vx + vw / 2.0, vy + vh / 2.0 - 18.0, 32, Weight::Bold, TEXT);
+        } else if let Some(t0) = self.loading_since.take() {
+            self.loading_fade = Some((Instant::now(), t0.elapsed().saturating_sub(Duration::from_millis(250))));
+        }
+        if player.phase == Phase::Loading {
+            if let Some(t0) = self.loading_since {
+                let el = t0.elapsed();
+                if el.as_millis() >= 250 {
+                    let a = (((el.as_millis() - 250) as f32) / 120.0).min(1.0);
+                    let cyc = el - Duration::from_millis(250);
+                    let (cx, cy) = (vx + vw / 2.0, vy + vh / 2.0);
+                    if self.prefs.reduced_motion {
+                        crate::ui::trace::draw_static_word(g, "LOADING", cx, cy, vw * 0.18, crate::ui::trace::SOFT_WHITE, a);
+                    } else {
+                        crate::ui::trace::draw_buffering_word(g, cx, cy, vw * 0.18, cyc, a);
+                    }
+                }
+            }
+        } else if let Some((f0, cyc)) = self.loading_fade {
+            let left = 180u128.saturating_sub(f0.elapsed().as_millis());
+            if left > 0 {
+                let a = left as f32 / 180.0;
+                let (cx, cy) = (vx + vw / 2.0, vy + vh / 2.0);
+                if self.prefs.reduced_motion {
+                    crate::ui::trace::draw_static_word(g, "LOADING", cx, cy, vw * 0.18, crate::ui::trace::SOFT_WHITE, a);
+                } else {
+                    crate::ui::trace::draw_buffering_word(g, cx, cy, vw * 0.18, cyc, a);
+                }
+            } else {
+                self.loading_fade = None;
+            }
         }
         // The chat over everything of the picture (beside it, or over it as Settings says).
         let mut look = self.chat_look();

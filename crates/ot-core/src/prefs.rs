@@ -549,6 +549,8 @@ pub struct Prefs {
     pub overlay_start_ms: u32,
     /// How long a left stream stays loaded after backing out, in seconds (0 = stop at once).
     pub preserve_secs: u32,
+    /// Reduced motion: the loading wordmark is drawn complete and still, without tracing.
+    pub reduced_motion: bool,
 
     // ---- Favorites ----
     pub favorites_live_row: bool,
@@ -598,6 +600,7 @@ impl Default for Prefs {
             minimal_view: MinimalView::ThemeDefault,
             overlay_start_ms: 5000,
             preserve_secs: 30,
+            reduced_motion: false,
 
             favorites_live_row: true,
             favorites_all_row: true,
@@ -675,6 +678,7 @@ impl Prefs {
             field!(minimal_view);
             field!(overlay_start_ms);
             field!(preserve_secs);
+            field!(reduced_motion);
             field!(favorites_live_row);
             field!(favorites_all_row);
             p

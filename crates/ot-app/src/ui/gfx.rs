@@ -723,6 +723,22 @@ impl Gfx {
         self.rrect(cx - r, cy - r, 2.0 * r, 2.0 * r, r, c);
     }
 
+    /// A thick line segment with round caps and joins (overlapping discs along the segment, so
+    /// traced letter strokes stay smooth at any angle).
+    pub fn stroke(&mut self, x1: f32, y1: f32, x2: f32, y2: f32, half_w: f32, c: Color) {
+        let (dx, dy) = (x2 - x1, y2 - y1);
+        let len = (dx * dx + dy * dy).sqrt();
+        if len < 0.01 || half_w <= 0.0 {
+            self.circle(x1, y1, half_w, c);
+            return;
+        }
+        let n = ((len / (half_w * 0.8)) as u32).max(1);
+        for i in 0..=n {
+            let t = i as f32 / n as f32;
+            self.circle(x1 + dx * t, y1 + dy * t, half_w, c);
+        }
+    }
+
     /// An image in a rounded rectangle, cover-cropped to the box's aspect.
     pub fn image(&mut self, tex: &Texture, x: f32, y: f32, w: f32, h: f32, r: f32, tint: Color) {
         let (tw, th) = (tex.w as f32, tex.h as f32);

@@ -156,6 +156,7 @@ enum Set {
     MinimalView,
     StartOverlay,
     PreserveStream,
+    ReducedMotion,
     Language,
     Mature,
     Quality,
@@ -173,7 +174,7 @@ enum Set {
     Updates,
     Version,
 }
-const SETTINGS: [Set; 26] = [
+const SETTINGS: [Set; 27] = [
     Set::Profile,
     Set::StartPage,
     Set::Accent,
@@ -184,6 +185,7 @@ const SETTINGS: [Set; 26] = [
     Set::MinimalView,
     Set::StartOverlay,
     Set::PreserveStream,
+    Set::ReducedMotion,
     Set::Language,
     Set::WatchHistory,
     Set::ClearHistory,
@@ -519,6 +521,10 @@ pub struct App {
     pp_focus: usize,
     /// A stream kept loaded (paused) after leaving the player, within its preservation window.
     preserved: Option<Preserved>,
+    /// Buffering wordmark state: when the current loading stretch began, and the fade-out
+    /// (start instant, cycle time frozen at resume) once playback resumes.
+    loading_since: Option<Instant>,
+    loading_fade: Option<(Instant, Duration)>,
     // Search
     text: String,
     kb: (usize, usize),
@@ -724,6 +730,8 @@ impl App {
             cat_back_focus: false,
             pp_focus: 0,
             preserved: None,
+            loading_since: None,
+            loading_fade: None,
             text: String::new(),
             kb: (0, 0),
             sfocus: SearchFocus::Keyboard,
@@ -1388,6 +1396,26 @@ impl App {
 
     /// The left stream is still loaded (paused) for this card: take it back without a reload.
     /// Any other card clears the preservation (its play path replaces the player anyway).
+    /// The startup ident (ui/trace.rs) is ready to fade: the first frame is up and the first list
+    /// has been answered (or the start page needed no ask).
+    pub fn ready_for_splash_fade(&self) -> bool {
+        self.started && !self.loading
+    }
+
+    pub fn reduced_motion(&self) -> bool {
+        self.prefs.reduced_motion
+    }
+
+    /// The startup ident frame: the traced TWITCH wordmark on black (complete and still when
+    /// reduced motion is on), at the caller's fade alpha.
+    pub fn draw_splash(&mut self, g: &mut Gfx, elapsed: Duration, alpha: f32) {
+        if self.prefs.reduced_motion {
+            crate::ui::trace::draw_static_word(g, "TWITCH", W / 2.0, H / 2.0, W * 0.30, crate::ui::trace::SOFT_WHITE, alpha);
+        } else {
+            crate::ui::trace::draw_startup_word(g, W / 2.0, H / 2.0, W * 0.30, elapsed, alpha);
+        }
+    }
+
     fn take_preserved(&mut self, card: &Card) -> bool {
         let Some(p) = self.preserved.take() else { return false };
         p.live == (card.kind == Kind::Stream) && p.id == card.id && Instant::now() < p.until

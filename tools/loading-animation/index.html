@@ -1,0 +1,80 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Octane — traced wordmark prototype</title>
+<style>
+  html, body { margin: 0; height: 100%; background: #000; color: #f1eaff; font-family: Arial, sans-serif; }
+  main { min-height: 100%; display: grid; place-items: center; gap: 8vmin; padding: 6vmin 0; box-sizing: border-box; }
+  figure { margin: 0; text-align: center; }
+  figcaption { margin-top: 2vmin; font-size: 14px; letter-spacing: .18em; text-transform: uppercase; color: #8f8fa3; }
+  svg { width: min(72vw, 900px); height: auto; display: block; margin: 0 auto; }
+  .word text {
+    fill: none;
+    stroke-width: 3.2;
+    stroke-linecap: round;
+    stroke-linejoin: round;
+    font-family: "Arial Black", Arial, sans-serif;
+    font-style: italic;
+  }
+  /* Startup ident: letters trace in sequence (100 ms stagger), violet settling to soft white,
+     hold, fade, loop. Per-letter duration 900 ms inside a 3,850 ms cycle. */
+  .startup text {
+    stroke-dasharray: 1200;
+    stroke-dashoffset: 1200;
+    animation: trace-in 3.85s cubic-bezier(.4,0,.2,1) infinite;
+  }
+  @keyframes trace-in {
+    0%        { stroke-dashoffset: 1200; opacity: 0; stroke: #9146ff; }
+    3%        { opacity: 1; }
+    36%       { stroke-dashoffset: 0;    stroke: #f1eaff; }
+    86%, 100% { stroke-dashoffset: 0;    opacity: 0; }
+  }
+  /* Buffering word: 2,600 ms seamless cycle — trace in (65 ms stagger), hold, erase in reverse. */
+  .buffering text {
+    stroke-dasharray: 1200;
+    stroke-dashoffset: 1200;
+    animation: trace-cycle 2.6s cubic-bezier(.4,0,.2,1) infinite;
+  }
+  @keyframes trace-cycle {
+    0%        { stroke-dashoffset: 1200; opacity: 0; stroke: #9146ff; }
+    6%        { opacity: 1; }
+    42%       { stroke-dashoffset: 0;    stroke: #f1eaff; opacity: 1; }
+    69%       { stroke-dashoffset: 0;    stroke: #f1eaff; opacity: 1; }
+    96%       { stroke-dashoffset: 1200; opacity: 1; }
+    100%      { stroke-dashoffset: 1200; opacity: 0; }
+  }
+  @media (prefers-reduced-motion: reduce) {
+    .word text { animation: none; stroke-dashoffset: 0; stroke: #f1eaff; opacity: 1; }
+  }
+</style>
+</head>
+<body>
+<main>
+  <figure>
+    <svg class="word startup" viewBox="0 0 960 200" role="img" aria-label="TWITCH tracing itself in a violet stroke">
+      <text x="30"  y="140" font-size="140" style="animation-delay:0ms">T</text>
+      <text x="180" y="140" font-size="140" style="animation-delay:100ms">W</text>
+      <text x="380" y="140" font-size="140" style="animation-delay:200ms">I</text>
+      <text x="450" y="140" font-size="140" style="animation-delay:300ms">T</text>
+      <text x="600" y="140" font-size="140" style="animation-delay:400ms">C</text>
+      <text x="760" y="140" font-size="140" style="animation-delay:500ms">H</text>
+    </svg>
+    <figcaption>Startup ident — TWITCH, traced</figcaption>
+  </figure>
+
+  <figure>
+    <svg class="word buffering" viewBox="0 0 960 200" role="img" aria-label="LOADING tracing itself in a violet stroke">
+      <text x="20"  y="140" font-size="140" style="animation-delay:0ms">L</text>
+      <text x="150" y="140" font-size="140" style="animation-delay:65ms">O</text>
+      <text x="300" y="140" font-size="140" style="animation-delay:130ms">A</text>
+      <text x="450" y="140" font-size="140" style="animation-delay:195ms">D</text>
+      <text x="590" y="140" font-size="140" style="animation-delay:260ms">I</text>
+      <text x="660" y="140" font-size="140" style="animation-delay:325ms">N</text>
+      <text x="810" y="140" font-size="140" style="animation-delay:390ms">G</text>
+    </svg>
+    <figcaption>Buffering — LOADING, draw / hold / erase</figcaption>
+  </figure>
+</main>
+</body>
+</html>

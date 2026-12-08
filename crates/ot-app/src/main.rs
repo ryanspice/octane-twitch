@@ -373,6 +373,8 @@ fn run() -> anyhow::Result<()> {
     let t0 = Instant::now();
     let mut last = Instant::now();
     let mut last_status = Instant::now();
+    // Startup ident (ui/trace.rs): traced once at launch, held until the app is ready, then faded.
+    let mut splash_fade: Option<Instant> = None;
     let (mut fps_n, mut fps_t, mut fps) = (0u32, Instant::now(), 0.0f32);
     // The Magic Remote's cursor hides on the player after a while without pointer input (or on a D-pad key), as
     // Stremio Origin hides it (issue #2). While hidden, webOS sends the app no motion, so it comes back on a click,
@@ -507,8 +509,25 @@ fn run() -> anyhow::Result<()> {
         }
         images.pump(3);
 
-        gfx.begin(app.clear());
-        app.draw(&mut gfx, &mut text, &mut images, &player);
+        let splash_el = t0.elapsed();
+        let splash_done = splash_fade.is_some_and(|t| t.elapsed() >= Duration::from_millis(450));
+        if splash_done {
+            gfx.begin(app.clear());
+            app.draw(&mut gfx, &mut text, &mut images, &player);
+        } else {
+            if splash_fade.is_none()
+                && ((splash_el >= Duration::from_millis(1400) || app.reduced_motion()) && app.ready_for_splash_fade()
+                    || splash_el >= Duration::from_secs(8))
+            {
+                splash_fade = Some(Instant::now());
+            }
+            let sa = match splash_fade {
+                None => 1.0,
+                Some(t) => (1.0 - t.elapsed().as_millis() as f32 / 450.0).max(0.0),
+            };
+            gfx.begin(0xff00_0000);
+            app.draw_splash(&mut gfx, splash_el, sa);
+        }
         gfx.end();
         text.end_frame();
         unsafe { SDL_GL_SwapWindow(win) };

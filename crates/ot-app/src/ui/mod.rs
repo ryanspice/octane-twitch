@@ -12,3 +12,4 @@ pub mod images;
 pub mod palette;
 pub mod text;
 pub mod theme;
+pub mod trace;

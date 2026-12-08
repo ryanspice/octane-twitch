@@ -44,6 +44,10 @@ ongoing recording refuses to play), plus row preview pictures refreshing when re
   Following, Favorites and History — no backdrop picture and no hero text above the rows, and the rows move
   up flush under the top bar into the freed space. Text Backgrounds'
   Theme default is now off in LG Minimal +, so the hero text sits bare by default there too.
+- Loading and startup use a traced-wordmark animation (custom geometric single-stroke letters, violet settling
+  to soft white): TWITCH traces in at launch and fades into Home once ready, and LOADING traces over the video
+  while buffering (after a 250 ms delay, last frame preserved, gone the moment playback resumes). Settings ›
+  Reduced Motion shows the wordmark complete and still instead.
 - Settings › Backgrounds (under Theme) is Off, On or Enhanced, independent of the theme so it stays as set when
   switching between LG Minimal, LG Minimal + and Original: Off is a flat background, On is the ambient moving
   light alone, and Enhanced adds the full backdrop picture and vignette as authored by the selected theme. (The
