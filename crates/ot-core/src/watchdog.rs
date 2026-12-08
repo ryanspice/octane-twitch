@@ -110,6 +110,10 @@ impl LiveWatchdog {
     pub const MAX_RELOADS_WINDOW: usize = 3;
     /// Minimum gap (ms) between fatal-event reloads.
     pub const RELOAD_COOLDOWN_MS: u64 = 5_000;
+    /// Max time (ms) a still is tolerated while suppressed (ads fallback):
+    /// past this the trigger acts normally — suppression is a grace, not
+    /// an indefinite mute (a genuinely dead pipeline must still reload).
+    pub const SUPPRESS_MAX_MS: u64 = 30_000;
     /// Grace period (ms) after proxy resumes advancing so the TV can recover naturally.
     pub const PROXY_RESUME_GRACE_MS: u64 = 4_000;
 
@@ -210,8 +214,11 @@ impl LiveWatchdog {
         if !trigger {
             return WatchAction::None;
         }
-        // Suppressed stills never count and never escalate to GiveUp.
-        if suppress_still && !fatal_event {
+        // Suppressed stills never count and never escalate to GiveUp —
+        // but only within the grace window: stillness past SUPPRESS_MAX_MS
+        // is a genuinely dead pipeline and must reload normally.
+        if suppress_still && !fatal_event
+            && now_ms.saturating_sub(self.last_pos_ms) < Self::SUPPRESS_MAX_MS {
             return WatchAction::None;
         }
 

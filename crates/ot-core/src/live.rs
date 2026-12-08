@@ -79,6 +79,8 @@ pub struct Upstream {
     /// A re-resolve flipped the codec family with no same-family variant
     /// available: the app must restart the pipeline, not splice.
     pub codec_flipped: bool,
+    /// This session was resolved before the current break (kept whole-break).
+    pub(crate) resolved_before_break: bool,
     /// Test hook (issue 1): between these instants the media playlist stays as it was when they began, as a Twitch
     /// edge that stops moving; at this instant one fetch fails, as the network does.
     pub fake_stuck: Option<(Instant, Instant)>,
@@ -101,6 +103,7 @@ impl Upstream {
             inf: String::new(),
             playing_high: false,
             codec_flipped: false,
+            resolved_before_break: false,
             fake_stuck: None,
             stuck_text: None,
             fake_error: None,
@@ -192,10 +195,12 @@ impl Upstream {
         Ok(hls::parse_master(&master, &master_url))
     }
 
-    /// Backup stall re-resolve: only OUTSIDE a break (a stitched preroll
-    /// session can flip clean on a fresh token). Inside a break a fresh
-    /// token is provably stitched, so the pre-break session is kept.
+    /// Backup stall re-resolve: 6s outside a break (a stitched preroll
+    /// session can flip clean). Inside a break, PRE-BREAK sessions are
+    /// kept (fresh mid-break tokens are stitched), but break-born sessions
+    /// re-resolve at this longer stall so they don't lock in forever.
     const BACKUP_STALL: Duration = Duration::from_secs(6);
+    const BACKUP_BREAK_STALL: Duration = Duration::from_secs(45);
 
     /// The segments not handed out before (oldest first). The URL is only asked again on an error or
     /// a stall: a periodic re-resolve would draw a fresh preroll each time.
@@ -204,7 +209,18 @@ impl Upstream {
     }
 
     pub fn fetch_new_breaking(&mut self, tw: &Twitch, login: &str, breaking: bool) -> anyhow::Result<Vec<Segment>> {
-        let stall = if self.high { STALL } else if breaking { Duration::from_secs(3600) } else { Self::BACKUP_STALL };
+        // Pre-break sessions (resolved before this break) are kept for the
+        // whole break; break-born sessions get the long stall so a stitched
+        // draw cannot lock in forever.
+        let stall = if self.high {
+            STALL
+        } else if breaking && self.resolved_before_break {
+            Duration::from_secs(3600)
+        } else if breaking {
+            Self::BACKUP_BREAK_STALL
+        } else {
+            Self::BACKUP_STALL
+        };
         if self.last_new.is_some_and(|t| t.elapsed() > stall) {
             self.url = None; // no new segment for several target durations
             self.last_new = None;
@@ -342,6 +358,17 @@ impl LiveSession {
         // not stall-re-resolve inside a break: peek at main first (cheap
         // when its URL is warm), then fetch both with the right policy.
         let breaking_peek = self.timeline.in_break();
+        // Sessions resolved before this refresh are pre-break by definition
+        // once a break is observed; mark them before fetching so the stall
+        // policy keeps them whole-break. Fresh resolves this refresh stay
+        // break-born (45s stall) unless the break already ended.
+        if breaking_peek {
+            for b in &mut self.backups {
+                if b.url.is_some() {
+                    b.resolved_before_break = true;
+                }
+            }
+        }
         let (main_r, backup_r) = {
             let main = &mut self.main;
             let backup = bi.map(|i| &mut self.backups[i]);
@@ -372,6 +399,11 @@ impl LiveSession {
             }
         }
         let breaking = breaking_peek || self.main_breaking(&main_new, &live_title);
+        if !breaking {
+            for b in &mut self.backups {
+                b.resolved_before_break = false;
+            }
+        }
         // Take the warm batch BEFORE this refresh's fetch overwrites it:
         // the spend below needs last refresh's segments, not this one's.
         let warm_prev = std::mem::take(&mut self.warm_backup);
