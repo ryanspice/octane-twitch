@@ -60,6 +60,10 @@ pub struct State {
     pub error: Option<String>,
     /// Whether the published timeline is in a break (kept here: the session is lent to the refresher).
     pub in_break: bool,
+    /// Published ads-fallback flag (same lifetime rationale as in_break).
+    pub ads_fallback: bool,
+    /// The session's codec family flipped on re-resolve (app must restart).
+    pub codec_flipped: bool,
     /// The channel is not live (usher: "Can not find channel", or no token): the app moves on.
     pub offline: bool,
     pub breaks: u64,
@@ -114,6 +118,8 @@ impl State {
             allow_repeats: false,
             error: None,
             in_break: false,
+            ads_fallback: false,
+            codec_flipped: false,
             offline: false,
             breaks: 0,
             epoch: 0,
@@ -144,6 +150,8 @@ impl State {
         self.offline = false;
         self.error = None;
         self.in_break = false;
+        self.ads_fallback = false;
+        self.codec_flipped = false;
         self.breaks = 0;
         self.qualities.clear();
         self.quality.clear();
@@ -249,11 +257,26 @@ impl Proxy {
         self.state.lock().unwrap().playlist_seq
     }
 
+    /// (generation, playlist_seq) progress token for the watchdog: seq
+    /// resets per session, generation does not.
+    pub fn progress(&self) -> (u64, u64) {
+        let g = self.state.lock().unwrap();
+        (g.generation, g.playlist_seq)
+    }
+
+    /// A re-resolve flipped the codec family: the app must restart the
+    /// pipeline (same path as a break) instead of splicing codecs.
+    pub fn codec_flipped(&self) -> bool {
+        self.state.lock().unwrap().codec_flipped
+    }
+
     /// The session is playing main's ads through a starved break (known
-    /// degraded state: the watchdog must not reload-cut it).
+    /// degraded state: the watchdog must not reload-cut it). Reads the
+    /// published flag on State, which survives the refresher's session
+    /// take (during a refresh `session` is None and this still answers).
     pub fn ads_fallback(&self) -> bool {
         let g = self.state.lock().unwrap();
-        g.in_break && g.session.as_ref().is_some_and(|s| s.timeline.ads_fallback)
+        g.in_break && g.ads_fallback
     }
 
     pub fn set_debug(&self, log: DebugFn, status: DebugFn) {
@@ -314,6 +337,8 @@ fn refresher(mut tw: Twitch, st: Arc<Mutex<State>>, log: Log) {
                             g.generation += 1;
                         }
                         g.in_break = s.timeline.in_break();
+                        g.ads_fallback = s.timeline.ads_fallback;
+                        g.codec_flipped = s.main.codec_flipped;
                         g.breaks = s.timeline.stats.breaks;
                         g.qualities = s.main.variants.clone();
                         g.quality = s.main.quality.clone();
@@ -388,6 +413,8 @@ fn refresher(mut tw: Twitch, st: Arc<Mutex<State>>, log: Log) {
                     }
                 }
                 g.in_break = s.timeline.in_break();
+                g.ads_fallback = s.timeline.ads_fallback;
+                g.codec_flipped = s.main.codec_flipped;
                 g.breaks = s.timeline.stats.breaks;
                 // Republish the envelope every refresh: an in-session
                 // re-resolve can change the pick (1440p HEVC <-> 1080p H.264)

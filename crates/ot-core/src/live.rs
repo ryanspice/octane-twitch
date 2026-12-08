@@ -76,6 +76,9 @@ pub struct Upstream {
     pub inf: String,
     /// The picked variant is one only the account's list has (Twitch's 1440p, HEVC).
     pub playing_high: bool,
+    /// A re-resolve flipped the codec family with no same-family variant
+    /// available: the app must restart the pipeline, not splice.
+    pub codec_flipped: bool,
     /// Test hook (issue 1): between these instants the media playlist stays as it was when they began, as a Twitch
     /// edge that stops moving; at this instant one fetch fails, as the network does.
     pub fake_stuck: Option<(Instant, Instant)>,
@@ -97,6 +100,7 @@ impl Upstream {
             extra: 0,
             inf: String::new(),
             playing_high: false,
+            codec_flipped: false,
             fake_stuck: None,
             stuck_text: None,
             fake_error: None,
@@ -127,7 +131,29 @@ impl Upstream {
             })
         })?;
         let v = hls::pick(&vs, self.max_height).ok_or_else(|| anyhow::anyhow!("master without variants"))?;
-        self.playing_high = extra > 0 && v.codecs.starts_with("hev");
+        // Codec family must be sticky within a session's playback: splicing
+        // HEVC->H.264 (or back) mid-playback stops the TV picture. If a
+        // re-resolve would flip the family, keep the previous pick instead.
+        let new_high = extra > 0 && v.codecs.starts_with("hev");
+        if !self.inf.is_empty() && self.playing_high != new_high && self.url.is_some() {
+            // Prefer the variant matching the established family.
+            let want_hevc = self.playing_high;
+            if let Some(prev) = vs.iter().find(|x| x.codecs.starts_with("hev") == want_hevc && x.height <= self.max_height) {
+                let v = prev;
+                self.playing_high = want_hevc;
+                self.extra = extra;
+                self.inf = format!("BANDWIDTH={},RESOLUTION={}x{},CODECS=\"{}\",FRAME-RATE={:.3}", v.bandwidth.max(1), v.width, v.height, v.codecs, v.fps);
+                self.quality = v.name.clone();
+                self.variants = vs.iter().filter(|v| v.height > 0).map(|v| (v.name.clone(), v.height)).collect();
+                self.url = Some(v.uri.clone());
+                self.cursor.drop_cursor();
+                return Ok(());
+            }
+            // No same-family variant: accept the flip but flag it (the app
+            // restarts the pipeline instead of splicing codecs).
+            self.codec_flipped = true;
+        }
+        self.playing_high = new_high;
         self.extra = extra;
         self.inf = format!("BANDWIDTH={},RESOLUTION={}x{},CODECS=\"{}\",FRAME-RATE={:.3}", v.bandwidth.max(1), v.width, v.height, v.codecs, v.fps);
         self.quality = v.name.clone();
@@ -247,10 +273,11 @@ impl LiveSession {
             return;
         }
         self.backup_at = (self.backup_at + 1) % self.backups.len();
-        // Reset idle stall timer and cursor so switching to a dormant backup joins cleanly at its edge.
-        // Drop the URL too: every attempt resolves a fresh usher token instead of
-        // reusing a session that may have been stitched when the break began.
-        self.backups[self.backup_at].url = None;
+        // Keep the target way's session: a session resolved BEFORE the
+        // break may still be clean, while a fresh token resolved DURING a
+        // break is provably stitched (2026-12-08 sweep: all 19 ways).
+        // URL/cursor are only dropped by that way's own stall/error path.
+        // Reset the stall timer so a dormant way polls from its edge.
         self.backups[self.backup_at].last_new = None;
         self.backups[self.backup_at].cursor.drop_cursor();
     }
@@ -325,6 +352,9 @@ impl LiveSession {
             }
         }
         let breaking = self.main_breaking(&main_new, &live_title);
+        // Take the warm batch BEFORE this refresh's fetch overwrites it:
+        // the spend below needs last refresh's segments, not this one's.
+        let warm_prev = std::mem::take(&mut self.warm_backup);
         let mut backup_new = Vec::new();
         if let (Some(i), Some(r)) = (bi, backup_r) {
             // The backup is polled every refresh so it is warm (its edge known) when a break starts.
@@ -346,13 +376,19 @@ impl LiveSession {
         }
         // Break starting on a refresh whose fresh backup batch brought
         // nothing clean: spend last refresh's warm clean segments now.
-        if breaking && !backup_new.iter().any(|s| !s.is_ad(&live_title)) && !self.warm_backup.is_empty() {
-            backup_new = std::mem::take(&mut self.warm_backup);
+        if breaking && !backup_new.iter().any(|s| !s.is_ad(&live_title)) && !warm_prev.is_empty() {
+            backup_new = warm_prev;
         }
         // Starved counting is post-dedup: only segments the timeline
         // actually appended reset the counter (a clean-but-fully-deduped
         // batch appends nothing and must not clear the fallback).
+        // Arm the fallback from the CURRENT counter before pushing so a
+        // session born into a break (starved seeded >= 3 by the caller)
+        // publishes ads on its first refresh, not its fourth.
         let main_ads = main_new.iter().any(|s| s.is_ad(&live_title));
+        if breaking && self.starved_refreshes == 0 && self.timeline.segments().is_empty() {
+            self.starved_refreshes = 3;
+        }
         self.timeline.ads_fallback = self.starved_refreshes >= 3;
         let appended_clean = if let Some(e) = main_err {
             if backup_new.iter().any(|s| !s.is_ad(&live_title)) {
@@ -371,6 +407,9 @@ impl LiveSession {
             appended_clean > 0,
         );
         // ~6 s without any appended clean segment: play main's ads rather than freeze.
+        // (The pre-push assignment above arms it for THIS push when the
+        // counter already crossed; this one takes effect next push — the
+        // pair is intentional, do not collapse.)
         self.timeline.ads_fallback = self.starved_refreshes >= 3;
         Ok(())
     }
@@ -472,7 +511,9 @@ mod tests {
             }
             assert_eq!(s.backup_at, expected);
         }
-        assert_eq!(s.backups[1].url, None);
+        // Session kept: pre-break tokens survive rotation (fresh mid-break
+        // tokens are provably stitched); only stall timer/cursor reset.
+        assert_eq!(s.backups[1].url.as_deref(), Some("warm"));
         // All ways carried ads: cycle again from the first way instead of
         // parking on the last session for the rest of the break.
         for _ in 0..super::LiveSession::BACKUP_AD_GRACE {

@@ -79,12 +79,17 @@ pub enum WatchAction {
     GiveUp,
 }
 
-/// Watches live playback progress (`currentTime` vs proxy `playlist_seq`) and fatal events.
+/// Progress token (generation, seq): seq resets per session epoch, so
+/// comparisons must be lexicographic on the pair — a bare seq compares a
+/// new session's small numbers against the old session's latch.
+type Progress = (u64, u64);
+
+/// Watches live playback progress (`currentTime` vs proxy progress) and fatal events.
 pub struct LiveWatchdog {
     seen_time: bool,
     last_pos: f64,
     last_pos_ms: u64,
-    stalled_at_seq: Option<u64>,
+    stalled_at: Option<Progress>,
     seq_moved_at_ms: Option<u64>,
     reload_times_ms: Vec<u64>,
     pub total_reloads: u32,
@@ -113,7 +118,7 @@ impl LiveWatchdog {
             seen_time: false,
             last_pos: -1.0,
             last_pos_ms: 0,
-            stalled_at_seq: None,
+            stalled_at: None,
             seq_moved_at_ms: None,
             reload_times_ms: Vec::new(),
             total_reloads: 0,
@@ -124,7 +129,7 @@ impl LiveWatchdog {
         self.seen_time = false;
         self.last_pos = -1.0;
         self.last_pos_ms = now_ms;
-        self.stalled_at_seq = None;
+        self.stalled_at = None;
         self.seq_moved_at_ms = None;
     }
 
@@ -139,7 +144,7 @@ impl LiveWatchdog {
         if self.last_pos < 0.0 || (pos_s - self.last_pos).abs() > 0.01 {
             self.last_pos = pos_s;
             self.last_pos_ms = now_ms;
-            self.stalled_at_seq = None;
+            self.stalled_at = None;
             self.seq_moved_at_ms = None;
         }
     }
@@ -148,7 +153,7 @@ impl LiveWatchdog {
         &mut self,
         now_ms: u64,
         playing: bool,
-        proxy_seq: u64,
+        progress: Progress,
         fatal_event: bool,
         can_step_down: bool,
     ) -> WatchAction {
@@ -164,8 +169,8 @@ impl LiveWatchdog {
             }
             true
         } else if playing && self.seen_time && now_ms.saturating_sub(self.last_pos_ms) >= Self::STILL_MS {
-            let stalled_seq = *self.stalled_at_seq.get_or_insert(proxy_seq);
-            if proxy_seq <= stalled_seq {
+            let stalled = *self.stalled_at.get_or_insert(progress);
+            if progress <= stalled {
                 // Proxy itself has not published new segments (e.g. starved ad break): wait.
                 false
             } else {
@@ -203,7 +208,7 @@ mod tests {
     fn no_reload_without_seen_time() {
         let mut wd = LiveWatchdog::new();
         for t in (0..30_000).step_by(1_000) {
-            assert_eq!(wd.tick(t, true, 10 + t / 2_000, false, true), WatchAction::None);
+            assert_eq!(wd.tick(t, true, (0, (10 + t / 2_000) as u64), false, true), WatchAction::None);
         }
     }
 
@@ -211,14 +216,27 @@ mod tests {
     fn no_reload_while_proxy_is_frozen_then_reloads_after_grace() {
         let mut wd = LiveWatchdog::new();
         wd.on_time(12.0, 1_000);
-        // Picture freezes at t=1_000, proxy also frozen at seq=5: must not reload.
-        assert_eq!(wd.tick(11_000, true, 5, false, true), WatchAction::None);
-        assert_eq!(wd.tick(25_000, true, 5, false, true), WatchAction::None);
+        // Picture freezes at t=1_000, proxy also frozen at (0,5): must not reload.
+        assert_eq!(wd.tick(11_000, true, (0, 5), false, true), WatchAction::None);
+        assert_eq!(wd.tick(25_000, true, (0, 5), false, true), WatchAction::None);
 
         // Proxy resumes advancing at t=26_000: wait 4_000 ms grace before reloading.
-        assert_eq!(wd.tick(26_000, true, 6, false, true), WatchAction::None);
-        assert_eq!(wd.tick(29_999, true, 7, false, true), WatchAction::None);
-        assert_eq!(wd.tick(30_000, true, 7, false, true), WatchAction::Reload);
+        assert_eq!(wd.tick(26_000, true, (0, 6), false, true), WatchAction::None);
+        assert_eq!(wd.tick(29_999, true, (0, 7), false, true), WatchAction::None);
+        assert_eq!(wd.tick(30_000, true, (0, 7), false, true), WatchAction::Reload);
+    }
+
+    #[test]
+    fn epoch_change_counts_as_progress_not_freeze() {
+        // F2 regression: latch at old epoch seq=300; new session restarts
+        // seq small under a newer generation. Bare-seq comparison would
+        // compare 3 <= 300 forever and never reload. The pair must advance.
+        let mut wd = LiveWatchdog::new();
+        wd.on_time(12.0, 1_000);
+        assert_eq!(wd.tick(11_000, true, (7, 300), false, true), WatchAction::None);
+        // Epoch change mid-still: progress (8,1) > (7,300) lexicographically.
+        assert_eq!(wd.tick(20_000, true, (8, 1), false, true), WatchAction::None);
+        assert_eq!(wd.tick(24_000, true, (8, 2), false, true), WatchAction::Reload);
     }
 
     #[test]
@@ -243,11 +261,11 @@ mod tests {
     #[test]
     fn second_freeze_steps_down_and_fourth_gives_up() {
         let mut wd = LiveWatchdog::new();
-        assert_eq!(wd.tick(1_000, true, 1, true, true), WatchAction::Reload);
+        assert_eq!(wd.tick(1_000, true, (0, 1), true, true), WatchAction::Reload);
         // Cooldown prevents immediate double reload.
-        assert_eq!(wd.tick(3_000, true, 2, true, true), WatchAction::None);
-        assert_eq!(wd.tick(6_000, true, 3, true, true), WatchAction::StepDownAndReload);
-        assert_eq!(wd.tick(12_000, true, 4, true, true), WatchAction::StepDownAndReload);
-        assert_eq!(wd.tick(18_000, true, 5, true, true), WatchAction::GiveUp);
+        assert_eq!(wd.tick(3_000, true, (0, 2), true, true), WatchAction::None);
+        assert_eq!(wd.tick(6_000, true, (0, 3), true, true), WatchAction::StepDownAndReload);
+        assert_eq!(wd.tick(12_000, true, (0, 4), true, true), WatchAction::StepDownAndReload);
+        assert_eq!(wd.tick(18_000, true, (0, 5), true, true), WatchAction::GiveUp);
     }
 }

@@ -96,9 +96,11 @@ impl App {
             // on ads is the intended degraded state: a still-reload would
             // only cut to Loading. Fatal pipeline events still act.
             let suppressed = fatal.is_none() && player.proxy.ads_fallback();
-            match self.stalls.wd.tick(now_ms, playing_live, player.proxy.playlist_seq(), fatal.is_some(), self.qpick.is_none()) {
+            match self.stalls.wd.tick(now_ms, playing_live, player.proxy.progress(), fatal.is_some(), self.qpick.is_none()) {
                 _ if suppressed => {
-                    self.stalls.wd.reset_for_load(now_ms);
+                    // Suppress only this frame's action; do NOT reset the
+                    // watchdog clock (a genuine freeze at break end must
+                    // still be detected promptly afterwards).
                 }
                 ot_core::watchdog::WatchAction::None => {}
                 ot_core::watchdog::WatchAction::Reload => {
@@ -134,6 +136,13 @@ impl App {
             return;
         }
         let login = player.login.clone();
+        // A re-resolve flipped the codec family mid-session: restart the
+        // pipeline (same unload/load as a break) instead of splicing codecs.
+        if player.proxy.codec_flipped() {
+            crate::log("high: codec family flipped on re-resolve: restarting pipeline");
+            player.play(&login);
+            return;
+        }
         match self.stalls.high_off {
             None if player.proxy.high() && player.in_break() => {
                 // A break soon after restoring is handled the same way (the

@@ -67,12 +67,19 @@ pub struct Timeline {
     /// freezing the picture. Set by the session after repeated starved
     /// refreshes; counted separately from dropped ads.
     pub ads_fallback: bool,
+    /// The warm splice just landed: the contiguous warm run that follows
+    /// (same batch, PDTs at/ahead of the dropped ad's slot) is exempt from
+    /// overlap drops until the first main-live append or a behind segment.
+    warm_splice_open: bool,
+    /// A main-live segment was appended earlier in this push (mid-refresh
+    /// break): same-batch overlaps then dedupe normally, no splice entry.
+    push_main_appended: bool,
     pub stats: Stats,
 }
 
 impl Timeline {
     pub fn new(window: usize) -> Timeline {
-        Timeline { window: window.max(3), segs: Vec::new(), first_seq: 0, disc_seq: 0, target_duration: 3, last: None, in_break: false, last_at: 0, last_main_at: 0, last_backup_at: 0, disc_pending: false, allow_repeats: false, ads_fallback: false, stats: Stats::default() }
+        Timeline { window: window.max(3), segs: Vec::new(), first_seq: 0, disc_seq: 0, target_duration: 3, last: None, in_break: false, last_at: 0, last_main_at: 0, last_backup_at: 0, disc_pending: false, allow_repeats: false, ads_fallback: false, warm_splice_open: false, push_main_appended: false, stats: Stats::default() }
     }
 
     pub fn in_break(&self) -> bool {
@@ -99,15 +106,43 @@ impl Timeline {
         // A backup segment dated behind the picture is stale (its way lagged
         // the live edge): appending it rewinds the viewer. Only main may
         // reset the clock after a >10s skew (the skewed-backup case); backup
-        // segments at/behind last_at are dropped regardless of skew.
-        let backup_behind = src == Source::Backup && at > 0 && self.last_at > 0 && at <= self.last_at;
-        if same_src_repeat || cross_overlap || backup_behind {
+        // segments at/behind last_at are dropped regardless of skew — EXCEPT
+        // the warm splice: the first backup segment of a fresh break may
+        // sit at/behind last_at by design (it is last refresh's edge,
+        // contiguous with the picture). Allow exactly that one (marked
+        // discontinuity by the source change), then normal rules resume.
+        // The warm splice is exactly the boundary: a backup segment whose
+        // start equals the picture's last segment start (contiguous edge),
+        // arriving while the last appended source is still main AND no
+        // main-live segment was appended in this push yet (lives go first,
+        // so last==Main here means a prior push's segment — the mid-refresh
+        // case has at == last_main_at from *this* batch and dedupes).
+        let splice_entry = src == Source::Backup && self.in_break && at > 0 && at == self.last_at
+            && matches!(self.last, Some((Source::Main, _)))
+            && !self.push_main_appended;
+        let backup_behind = src == Source::Backup && at > 0 && self.last_at > 0 && at <= self.last_at && !splice_entry;
+        // Once the entry lands, its contiguous warm followers share the
+        // dropped ad's PDT slot: exempt until main-live or a behind segment.
+        let warm_follow = self.warm_splice_open && src == Source::Backup && at > 0 && at >= self.last_backup_at;
+        let splice_exempt = splice_entry || (warm_follow && !backup_behind);
+        let drop = (same_src_repeat || cross_overlap || backup_behind) && !splice_exempt;
+        if drop {
             self.stats.repeats += 1;
+            if src == Source::Backup && at > 0 && at < self.last_backup_at {
+                self.warm_splice_open = false;
+            }
             // (the test hook keeps it, as 0.1.0 did: counted only)
             if !self.allow_repeats {
                 self.disc_pending |= s.discontinuity;
                 return;
             }
+        }
+        if splice_entry {
+            self.warm_splice_open = true;
+        }
+        if src == Source::Main {
+            self.warm_splice_open = false;
+            self.push_main_appended = true;
         }
         if at > 0 {
             if at > self.last_at || self.last_at - at > MAX_CROSS_SKEW_MS {
@@ -145,6 +180,11 @@ impl Timeline {
     /// One refresh: the new segments of each upstream (oldest first). `live_title`: see hls::Segment::is_ad.
     /// Returns how many clean backup segments were actually appended.
     pub fn push(&mut self, main_new: &[Segment], backup_new: &[Segment], live_title: &str) -> usize {
+        // The warm-splice exemption is per-batch: a same-batch main-live
+        // append (mid-refresh break) must dedupe normally, and a lagging
+        // segment in a later push must not ride the previous exemption.
+        self.warm_splice_open = false;
+        self.push_main_appended = false;
         let ads = main_new.iter().filter(|s| s.is_ad(live_title)).count();
         let lives: Vec<&Segment> = main_new.iter().filter(|s| !s.is_ad(live_title)).collect();
         let ends_in_ad = main_new.last().is_some_and(|s| s.is_ad(live_title));
@@ -357,6 +397,25 @@ mod tests {
         t.push(&[dated(12, 24, "Amazon|1", "ad")], &[dated(52, 24, "live", "b")], "live");
         assert_eq!(t.stats.breaks, 1);
         assert_eq!(t.sketch(), "M|bb");
+    }
+
+    #[test]
+    fn warm_splice_entry_lands_once_at_break_start() {
+        let dated_min = |seq: u64, min: u64, sec: u64, title: &str, map: &str| Segment {
+            program_date_time: Some(format!("#EXT-X-PROGRAM-DATE-TIME:2026-11-30T12:{min:02}:{sec:02}.000Z")),
+            ..seg(seq, title, map)
+        };
+        let mut t = Timeline::new(8);
+        // Live main at 12:01:00; warm backup batch's newest segment is at
+        // 12:01:00 (last refresh's edge) — at last_at, would be dropped.
+        t.push(&[dated_min(1, 1, 0, "live", "m")], &[], "live");
+        t.push(&[dated_min(2, 1, 2, "Amazon|1", "ad")], &[dated_min(50, 1, 0, "live", "b"), dated_min(51, 1, 2, "live", "b")], "live");
+        // Entry splice lands (discontinuity), next segment follows normally.
+        assert_eq!(t.sketch(), "M|bb");
+        // A further behind segment is dropped (no rewind past the entry);
+        // the at-edge follower appends same-source (no new discontinuity).
+        t.push(&[dated_min(3, 1, 4, "Amazon|1", "ad")], &[dated_min(52, 0, 58, "live", "b"), dated_min(53, 1, 4, "live", "b")], "live");
+        assert_eq!(t.sketch(), "M|bbb");
     }
 
     #[test]
