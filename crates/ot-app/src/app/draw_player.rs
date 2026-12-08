@@ -19,13 +19,15 @@ impl App {
             g.rect(vx + vw, vy, W - vx - vw, vh, rgba(0, 0, 0, 255));
         }
         if player.phase == Phase::Loading {
-            let cover = self.playing.as_ref().map(|c| c.image.as_str()).unwrap_or("");
-            if let Some(tex) = img.get(cover) {
-                g.image(tex, vx, vy, vw, vh, 0.0, 0xff707070);
-            } else {
-                g.rect(vx, vy, vw, vh, BG);
+            if !self.lg_plus() {
+                let cover = self.playing.as_ref().map(|c| c.image.as_str()).unwrap_or("");
+                if let Some(tex) = img.get(cover) {
+                    g.image(tex, vx, vy, vw, vh, 0.0, 0xff707070);
+                } else {
+                    g.rect(vx, vy, vw, vh, BG);
+                }
+                theme::panel_color(g, vx + vw / 2.0 - 150.0, vy + vh / 2.0 - 40.0, 300.0, 80.0, theme::RADIUS, theme::OVERLAY);
             }
-            theme::panel_color(g, vx + vw / 2.0 - 150.0, vy + vh / 2.0 - 40.0, 300.0, 80.0, theme::RADIUS, theme::OVERLAY);
             t.draw_centered(g, tr("Loading…"), vx + vw / 2.0, vy + vh / 2.0 - 18.0, 32, Weight::Bold, TEXT);
         }
         // The chat over everything of the picture (beside it, or over it as Settings says).
@@ -49,11 +51,11 @@ impl App {
             let back_focused = self.pl_focus == PlFocus::Back;
             if back_focused {
                 theme::accent_fill(g, 56.0, 38.0, 54.0, 54.0, theme::RADIUS, &acc);
-            } else {
+            } else if !self.lg_plus() {
                 theme::panel_color(g, 56.0, 38.0, 54.0, 54.0, theme::RADIUS, theme::OVERLAY);
             }
-            self.icons.draw(g, Icon::Back, 56.0 + 12.0, 38.0 + 12.0, 30.0, if back_focused { acc.fg } else { TEXT });
-            if back_focused {
+            self.icons.draw(g, Icon::Back, 56.0 + 12.0, 38.0 + 12.0, 30.0, if back_focused { acc.fg } else if self.lg_plus() { acc.acc } else { TEXT });
+            if back_focused && !self.lg_plus() {
                 let tip = tr("Go Back");
                 let tw = t.measure(tip, 20, Weight::Bold) + 28.0;
                 theme::panel_color(g, 56.0 + 54.0 + 12.0, 47.0, tw, 36.0, theme::RADIUS, theme::OVERLAY);
@@ -62,7 +64,11 @@ impl App {
 
             let clock = local_clock();
             let cw = t.measure(&clock, 26, Weight::Bold) + 44.0;
-            theme::panel_color(g, vr - 56.0 - cw, 38.0, cw, 54.0, theme::RADIUS, theme::OVERLAY);
+            if self.lg_plus() {
+                g.ring(vr - 56.0 - cw, 38.0, cw, 54.0, theme::RADIUS, 1.0, theme::BORDER);
+            } else {
+                theme::panel_color(g, vr - 56.0 - cw, 38.0, cw, 54.0, theme::RADIUS, theme::OVERLAY);
+            }
             t.draw_centered(g, &clock, vr - 56.0 - cw / 2.0, 50.0, 26, Weight::Bold, TEXT);
 
             if c.kind == Kind::Video || c.kind == Kind::Clip {
@@ -115,7 +121,11 @@ impl App {
                 let label = trf("{0} points", &[&catalog::count(b)]);
                 let pw = t.measure(&label, 22, Weight::Bold) + 48.0;
                 let (px, py) = (LEFT, H - 120.0 - 70.0 - 260.0);
-                theme::chip(g, px, py, pw, 40.0, theme::CHIP);
+                if self.lg_plus() {
+                    g.ring(px, py, pw, 40.0, 6.0, 1.0, theme::BORDER);
+                } else {
+                    theme::chip(g, px, py, pw, 40.0, theme::CHIP);
+                }
                 t.draw(g, &label, px + 18.0, py + 8.0, 22, Weight::Bold, TEXT);
             }
             if self.pl_focus == PlFocus::Avatar {
@@ -142,8 +152,12 @@ impl App {
             self.hit(bx, by, bw, bh, Hit::SkipMuted);
         }
         if player.in_break() {
-            theme::accent_fill(g, vr - 250.0, H - 94.0, 194.0, 46.0, theme::RADIUS, &acc);
-            t.draw_centered(g, tr("Ad-free"), vr - 250.0 + 97.0, H - 83.0, 22, Weight::Bold, acc.fg);
+            if self.lg_plus() {
+                t.draw_centered(g, tr("Ad-free"), vr - 250.0 + 97.0, H - 83.0, 22, Weight::Bold, acc.acc);
+            } else {
+                theme::accent_fill(g, vr - 250.0, H - 94.0, 194.0, 46.0, theme::RADIUS, &acc);
+                t.draw_centered(g, tr("Ad-free"), vr - 250.0 + 97.0, H - 83.0, 22, Weight::Bold, acc.fg);
+            }
         }
     }
 

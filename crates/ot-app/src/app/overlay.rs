@@ -13,7 +13,8 @@ impl App {
     pub(super) fn ov_buttons(&self) -> Vec<OvBtn> {
         let Some(c) = self.playing.as_ref() else { return Vec::new() };
         let mut v = Vec::new();
-        let follow = self.account.is_some() && self.pl_follow.as_ref().is_some_and(|(l, _)| l.eq_ignore_ascii_case(&self.play_login()));
+        // Follow only while not following: unfollowing lives on the channel page's popup, not the player.
+        let follow = self.account.is_some() && self.pl_follow.as_ref().is_some_and(|(l, f)| !*f && l.eq_ignore_ascii_case(&self.play_login()));
         if c.kind == Kind::Clip {
             // bolli LINKS.clip: Watch Full Video (when the clip has its broadcast), the options, Follow.
             if self.clip_video.is_some() {
@@ -28,7 +29,6 @@ impl App {
         if follow {
             v.push(OvBtn::Follow);
         }
-        v.push(OvBtn::Options);
         match c.kind {
             Kind::Stream => {
                 v.push(OvBtn::Quality);
@@ -36,12 +36,14 @@ impl App {
                 if self.chat.is_some() {
                     v.push(OvBtn::Say);
                 }
+                v.push(OvBtn::Options);
             }
             Kind::Video => {
                 if !self.vod_q.is_empty() {
                     v.push(OvBtn::Quality);
                 }
                 v.push(OvBtn::Chat);
+                v.push(OvBtn::Options);
             }
             _ => {}
         }
@@ -265,6 +267,8 @@ impl App {
             let focused = lit && b == self.ov_btn && self.qmenu.is_none() && self.unf_box.is_none();
             if focused {
                 theme::accent_fill(g, bx, y, bw, 58.0, theme::RADIUS, &acc);
+            } else if self.lg_plus() {
+                g.ring(bx, y, bw, 58.0, theme::RADIUS, 1.0, theme::BORDER);
             } else {
                 theme::panel_color(g, bx, y, bw, 58.0, theme::RADIUS, theme::OVERLAY);
             }
