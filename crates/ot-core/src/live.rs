@@ -287,6 +287,8 @@ pub struct LiveSession {
     /// Ways whose pre-break sessions carry over a same-login restart
     /// (1440p break down-switch): (way, resolved URL, cursor) snapshots.
     pub pooled_backups: Vec<(Way, Option<String>, Cursor)>,
+    /// Previous refresh's breaking state (pre-break marking edge detect).
+    pub(crate) was_breaking: bool,
     pub last_error: Option<String>,
     /// Test hook: main segments between these instants count as a stitched break.
     pub fake_break: Option<(Instant, Instant)>,
@@ -297,7 +299,7 @@ impl LiveSession {
         let mut main = Upstream::new(Way { player_type: tw.cfg.main_player_type.clone(), platform: tw.cfg.platform.clone() }, max_height);
         main.high = true;
         let backups = tw.cfg.backup.iter().map(|w| Upstream::new(w.clone(), max_height)).collect();
-        LiveSession { login: login.to_lowercase(), main, backups, timeline: Timeline::new(8), backup_at: 0, backup_ad_rotations: 0, backup_cycles: 0, backup_ad_streak: 0, starved_refreshes: 0, warm_backup: Vec::new(), pooled_backups: Vec::new(), last_error: None, fake_break: None }
+        LiveSession { login: login.to_lowercase(), main, backups, timeline: Timeline::new(8), backup_at: 0, backup_ad_rotations: 0, backup_cycles: 0, backup_ad_streak: 0, starved_refreshes: 0, warm_backup: Vec::new(), pooled_backups: Vec::new(), was_breaking: false, last_error: None, fake_break: None }
     }
 
     fn rotate_backup(&mut self) {
@@ -358,17 +360,19 @@ impl LiveSession {
         // not stall-re-resolve inside a break: peek at main first (cheap
         // when its URL is warm), then fetch both with the right policy.
         let breaking_peek = self.timeline.in_break();
-        // Sessions resolved before this refresh are pre-break by definition
-        // once a break is observed; mark them before fetching so the stall
-        // policy keeps them whole-break. Fresh resolves this refresh stay
-        // break-born (45s stall) unless the break already ended.
-        if breaking_peek {
+        // Mark pre-break sessions ONLY at the moment a break first becomes
+        // observable (transition false->true): sessions resolved before
+        // that instant keep the whole-break policy; sessions born during
+        // the break stay break-born (45s stall) and are never promoted by
+        // later refreshes (K2 F4: promotion inferred the wrong origin).
+        if breaking_peek && !self.was_breaking {
             for b in &mut self.backups {
                 if b.url.is_some() {
                     b.resolved_before_break = true;
                 }
             }
         }
+        self.was_breaking = breaking_peek;
         let (main_r, backup_r) = {
             let main = &mut self.main;
             let backup = bi.map(|i| &mut self.backups[i]);
@@ -447,6 +451,9 @@ impl LiveSession {
         // Arm from the PROSPECTIVE count: a breaking refresh whose batch
         // carries no clean segment arms fallback for THIS push (the counter
         // only increments after push, so reading it stale costs a refresh).
+        // Post-dedup outcome decides inside push() (clean-but-deduped falls
+        // through to ads in the same push), so arming here is prospective
+        // only — push() gates on appended == 0.
         let batch_clean = backup_new.iter().any(|s| !s.is_ad(&live_title));
         self.timeline.ads_fallback = self.starved_refreshes >= 1 || (breaking && main_ads && !batch_clean);
         let appended_clean = if let Some(e) = main_err {

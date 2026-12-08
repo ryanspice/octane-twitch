@@ -227,7 +227,19 @@ impl Timeline {
         if ends_in_ad || (main_new.is_empty() && self.in_break) {
             self.in_break = true;
             let clean: Vec<&Segment> = backup_new.iter().filter(|s| !s.is_ad(live_title)).collect();
-            if clean.is_empty() && ads > 0 && self.ads_fallback {
+            // Try clean first (post-dedup outcome decides): a raw-clean but
+            // fully-deduped batch must fall through to the ads below in the
+            // SAME push, never publish nothing for a whole break.
+            let before_clean = self.stats.backup;
+            for s in &clean {
+                self.append(s, Source::Backup);
+            }
+            let appended_clean = (self.stats.backup - before_clean) as usize;
+            if appended_clean == 0 && ads > 0 && self.ads_fallback {
+                self.stats.ads_dropped += 0; // ads below are played, not dropped
+                if clean.is_empty() {
+                    // (starved counting lives in the else branch below)
+                }
                 // No clean backup anywhere: a moving picture with ads beats a
                 // frozen frame for the rest of the break. Play the retained
                 // pod head first so the break starts at the pod's beginning.
@@ -248,21 +260,18 @@ impl Timeline {
                 }
                 return 0;
             } else {
+                // Clean appended (or fallback not armed): ads are dropped,
+                // and an empty clean supply retains the pod head.
                 self.stats.ads_dropped += ads as u64;
                 if clean.is_empty() && ads > 0 {
                     self.stats.starved += 1;
-                    // Retain the pod head (bounded) for the fallback.
                     for s in main_new.iter().filter(|s| s.is_ad(live_title)) {
                         if self.retained_ads.len() < 16 {
                             self.retained_ads.push(s.clone());
                         }
                     }
                 }
-                let before = self.stats.backup;
-                for s in clean {
-                    self.append(s, Source::Backup);
-                }
-                return (self.stats.backup - before) as usize;
+                return appended_clean;
             }
         } else {
             self.retained_ads.clear();
