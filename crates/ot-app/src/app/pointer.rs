@@ -165,6 +165,7 @@ impl App {
                 self.in_menu = false;
                 self.menu_refresh = false;
             }
+            Hit::ProfileFollow => self.pp_focus = 1,
             Hit::Ov(_) | Hit::Quality(_) | Hit::Unfollow(_) | Hit::Back | Hit::PlAvatar | Hit::Track | Hit::SkipMuted | Hit::Hold(_) => {}
         }
         self.check_tile_press();

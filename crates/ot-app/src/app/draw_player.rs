@@ -92,6 +92,9 @@ impl App {
             self.draw_pl_avatar(g, t, img, LEFT, H - 262.0, 104.0, true);
             let tx = LEFT + 128.0;
             let text_w = (left - LEFT - 32.0 - 128.0).min(1500.0);
+            if self.text_backgrounds_on() {
+                g.rrect(tx - 14.0, y - 28.0, text_w + 28.0, 172.0, 12.0, rgba(8, 8, 14, 150));
+            }
             let name = self.pl_channel.as_ref().map(|p| p.display_name.clone()).unwrap_or_else(|| c.id.clone());
             t.draw(g, &name, tx, y - 6.0, 42, Weight::Bold, TEXT);
             let title = t.fit(&c.title, 28, Weight::Regular, text_w);
@@ -272,6 +275,73 @@ impl App {
                 if qr.get_module(x, y) {
                     g.rect((qx + x as f32 * m).round(), (qy + y as f32 * m).round(), m, m, BG);
                 }
+            }
+        }
+    }
+
+    /// The channel's profile over the playing video (the avatar opens it, like Options): the video
+    /// keeps playing underneath, and Back closes it straight back to the video, with no reload.
+    pub(super) fn draw_player_profile(&mut self, g: &mut Gfx, t: &mut Text, img: &mut Images) {
+        let acc = self.accent.cur;
+        if self.background_animation() {
+            self.orbs.draw(g, 0.95, &acc);
+        }
+        g.rect(0.0, 0.0, W, H, rgba(8, 8, 14, 170));
+        // Back arrow (focus 0): accent fill while focused, bare arrow in LG Minimal + otherwise.
+        self.hit(56.0, 38.0, 174.0, 54.0, Hit::Back);
+        if self.pp_focus == 0 {
+            if self.lg_plus() {
+                theme::accent_fill(g, 56.0, 38.0, 54.0, 54.0, theme::RADIUS, &acc);
+                self.icons.draw(g, Icon::Back, 68.0, 50.0, 30.0, acc.fg);
+            } else {
+                theme::accent_fill(g, 56.0, 38.0, 174.0, 54.0, theme::RADIUS, &acc);
+                t.draw_centered(g, tr("‹  Go Back"), 56.0 + 87.0, 51.0, 24, Weight::Bold, acc.fg);
+            }
+        } else if self.lg_plus() {
+            self.icons.draw(g, Icon::Back, 68.0, 50.0, 30.0, acc.acc);
+        } else {
+            theme::panel_color(g, 56.0, 38.0, 174.0, 54.0, theme::RADIUS, theme::OVERLAY);
+            t.draw_centered(g, tr("‹  Go Back"), 56.0 + 87.0, 51.0, 24, Weight::Bold, TEXT);
+        }
+        let Some(c) = &self.channel else {
+            t.draw_centered(g, tr("Loading…"), W / 2.0, 500.0, 32, Weight::Regular, MUTED);
+            return;
+        };
+        let (ax, ay, d) = (128.0, 180.0, 180.0);
+        match img.get(&c.avatar) {
+            Some(tex) => g.image(tex, ax, ay, d, d, d / 2.0, 0xffffffff),
+            None => g.circle(ax + d / 2.0, ay + d / 2.0, d / 2.0, SURFACE_HI),
+        }
+        g.ring(ax, ay, d, d, d / 2.0, 1.0, theme::BORDER);
+        let x = ax + d + 48.0;
+        if c.live.is_some() {
+            let lw = t.measure(tr("LIVE"), 20, Weight::Bold) + 28.0;
+            theme::chip(g, x, ay, lw, 34.0, LIVE);
+            t.draw(g, tr("LIVE"), x + 14.0, ay + 6.0, 20, Weight::Bold, TEXT);
+        }
+        t.draw(g, &c.display_name, x, ay + 48.0, 56, Weight::Bold, TEXT);
+        t.draw(g, &trf("{0} followers", &[&catalog::count(c.followers)]), x, ay + 122.0, 26, Weight::Regular, MUTED);
+        if !c.description.is_empty() {
+            t.draw(g, &trf("About {0}:", &[&c.display_name]), ax, ay + 228.0, 26, Weight::Bold, TEXT);
+            for (i, line) in t.wrap(&c.description, 24, Weight::Regular, 1100.0, 4).iter().enumerate() {
+                t.draw(g, line, ax, ay + 268.0 + i as f32 * 34.0, 24, Weight::Regular, MUTED);
+            }
+        }
+        if self.pp_follow_shown() {
+            let following = self.pl_follow.as_ref().is_some_and(|(_, f)| *f);
+            let label = if following { tr("Unfollow") } else { tr("Follow") };
+            let bw = t.measure(label, 27, Weight::Bold) + 72.0;
+            let (bx, by) = (x, ay + 196.0);
+            self.hit(bx, by, bw, 64.0, Hit::ProfileFollow);
+            if self.pp_focus == 1 {
+                theme::accent_fill(g, bx, by, bw, 64.0, theme::RADIUS, &acc);
+                t.draw_centered(g, label, bx + bw / 2.0, by + 17.0, 27, Weight::Bold, acc.fg);
+            } else if self.lg_plus() {
+                g.ring(bx, by, bw, 64.0, theme::RADIUS, 1.0, theme::BORDER);
+                t.draw_centered(g, label, bx + bw / 2.0, by + 17.0, 27, Weight::Bold, TEXT);
+            } else {
+                theme::panel(g, bx, by, bw, 64.0, theme::RADIUS);
+                t.draw_centered(g, label, bx + bw / 2.0, by + 17.0, 27, Weight::Bold, TEXT);
             }
         }
     }

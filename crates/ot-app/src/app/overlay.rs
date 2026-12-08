@@ -113,7 +113,9 @@ impl App {
         }
         let at = btns.iter().position(|b| *b == self.ov_btn).unwrap_or(0);
         match (self.pl_focus, k) {
-            (PlFocus::Back, Key::Down) => self.pl_focus = PlFocus::Knob,
+            // Down the left edge (Back, then the avatar, then the track), Right across to the buttons.
+            (PlFocus::Back, Key::Down) => self.pl_focus = PlFocus::Avatar,
+            (PlFocus::Back, Key::Right) if !btns.is_empty() => self.pl_focus = PlFocus::Btn,
             (PlFocus::Back, Key::Ok) => self.leave_player(player),
             // From the track: Up to the gear, Down to Go Back at the top.
             (PlFocus::Knob, Key::Up) => {
@@ -122,16 +124,17 @@ impl App {
                 self.ov_btn_set = true;
             }
             (PlFocus::Knob, Key::Down) => self.pl_focus = PlFocus::Back,
-            (PlFocus::Avatar, Key::Up) => self.pl_focus = PlFocus::Knob,
+            (PlFocus::Avatar, Key::Up) => self.pl_focus = PlFocus::Back,
+            (PlFocus::Avatar, Key::Down) => self.pl_focus = PlFocus::Knob,
             (PlFocus::Avatar, Key::Right) if !btns.is_empty() => self.pl_focus = PlFocus::Btn,
             (PlFocus::Avatar, Key::Ok) => {
-                // bolli: the avatar opens the channel's page.
+                // The profile details open over the video (like Options): playback carries on
+                // underneath, and closing them (Back) returns straight to the video, no reload.
                 let login = self.play_login();
-                self.keep_position(player);
-                self.rw.behind = None;
-                player.stop();
-                self.playing = None;
-                self.open_profile(&login, catalog);
+                self.ch_login = login.clone();
+                self.pp_focus = if self.pp_follow_shown() { 1 } else { 0 };
+                catalog.ask(Ask::Channel(login));
+                self.screen = Screen::PlayerProfile;
             }
             (PlFocus::Btn, Key::Up) => self.pl_focus = PlFocus::Knob,
             (PlFocus::Btn, Key::Left) if at == 0 => self.pl_focus = PlFocus::Avatar,
@@ -222,7 +225,17 @@ impl App {
             OvBtn::Full => OvLook::Text(tr("Watch Full Video").to_string()),
             OvBtn::Options => OvLook::Icon(Icon::Gear),
             OvBtn::Follow => OvLook::Text(if self.pl_follow.as_ref().is_some_and(|f| f.1) { tr("Unfollow") } else { tr("Follow") }.to_string()),
-            OvBtn::Quality => OvLook::Text(if self.qpick.is_none() && !self.qauto_max { tr("Auto").to_string() } else { playing_q.to_string() }),
+            OvBtn::Quality => OvLook::Text(
+                if self.qauto_max {
+                    tr("Auto (max)").to_string()
+                } else if self.qpick.is_none() {
+                    tr("Auto").to_string()
+                } else if playing_q == "chunked" {
+                    format!("{}p", self.qpick.unwrap())
+                } else {
+                    playing_q.to_string()
+                },
+            ),
             OvBtn::Chat => OvLook::Icon(if self.chat.is_some() { Icon::ChatOff } else { Icon::Chat }),
             OvBtn::Say => OvLook::Text(tr("Chat").to_string()),
         }
@@ -309,7 +322,7 @@ impl App {
         if let Some(f) = self.qmenu {
             let (qs, playing_q) = self.quality_list(player);
             let mut items = vec![if playing_q == "Auto" { tr("Auto").to_string() } else { trf("Auto ({0})", &[&playing_q]) }];
-            if self.qpick.is_some() || self.qauto_max || self.playing.as_ref().is_some_and(|c| c.kind != Kind::Stream) {
+            if self.qpick.is_some() || self.qauto_max || playing_q == "chunked" || self.playing.as_ref().is_some_and(|c| c.kind != Kind::Stream) {
                 items[0] = tr("Auto").into();
             }
             items.push(tr("Auto (max)").into());

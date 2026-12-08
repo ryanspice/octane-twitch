@@ -101,6 +101,25 @@ impl PointsPos {
     }
 }
 
+/// A soft dark tint behind title text (Settings › Text Backgrounds): on, off, or following the
+/// theme (on in LG Minimal +, off elsewhere) until changed explicitly.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum TextBackgrounds {
+    #[default]
+    ThemeDefault,
+    On,
+    Off,
+}
+
+impl TextBackgrounds {
+    pub const ALL: &'static [Self] = &[Self::ThemeDefault, Self::On, Self::Off];
+
+    pub fn step(self, delta: isize) -> Self {
+        cycle(Self::ALL, self, delta)
+    }
+}
+
 /// Screen opened on app startup (`views/start-page.ts`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -495,6 +514,8 @@ pub struct Prefs {
     pub claim_points_bonus: bool,
     /// Where the channel-points balance shows (default: following the theme).
     pub points_pos: PointsPos,
+    /// A soft dark tint behind title text (default: following the theme).
+    pub text_backgrounds: TextBackgrounds,
 
     // ---- Favorites ----
     pub favorites_live_row: bool,
@@ -540,6 +561,7 @@ impl Default for Prefs {
             // bolli's default is on; here it waits for the viewer to switch it on (it acts on their account).
             claim_points_bonus: false,
             points_pos: PointsPos::ThemeDefault,
+            text_backgrounds: TextBackgrounds::ThemeDefault,
 
             favorites_live_row: true,
             favorites_all_row: true,
@@ -613,6 +635,7 @@ impl Prefs {
             field!(extra_notices);
             field!(claim_points_bonus);
             field!(points_pos);
+            field!(text_backgrounds);
             field!(favorites_live_row);
             field!(favorites_all_row);
             p
@@ -842,6 +865,8 @@ mod tests {
         assert_eq!(loaded.ui_theme, UiTheme::LgPlus);
         assert_eq!(loaded.backgrounds, Backgrounds::Enhanced);
         assert_eq!(loaded.points_pos, PointsPos::BesideViewers);
+        assert_eq!(loaded.text_backgrounds, TextBackgrounds::ThemeDefault);
+        assert_eq!(TextBackgrounds::ThemeDefault.step(1), TextBackgrounds::On);
         assert_eq!(loaded.remembered_quality, Some(QualityPref::auto_max()));
         assert!(loaded.remembered_quality.is_some_and(|q| q.is_auto_max()));
 

@@ -18,17 +18,25 @@ impl App {
         if !plus {
             theme::panel(g, bx, by, brand_w, brand_h, theme::RADIUS);
         }
+        if plus && self.screen == Screen::Home {
+            // LG Minimal + merges Home's refresh into the logo itself.
+            self.hit(bx, by, brand_w, brand_h, Hit::Refresh);
+            if self.in_menu && self.menu_refresh {
+                theme::accent_fill(g, bx + 1.0, bar_cy - 27.0, 54.0, 54.0, theme::RADIUS, &acc);
+            }
+        }
         let logo = self.logo.get_or_insert_with(|| {
             let im = image::load_from_memory(include_bytes!("../ui/logo-menu.png")).expect("logo").to_rgba8();
             crate::ui::gfx::Texture::upload(im.as_raw(), im.width() as i32, im.height() as i32, false, 1.0)
         });
-        g.image(logo, bx + 12.0, bar_cy - 22.0, 44.0, 44.0, 0.0, rgba(255, 255, 255, 255));
+        let logo_tint = if plus && self.loading { alpha(0xffff_ffff, 0.5) } else { 0xffff_ffff };
+        g.image(logo, bx + 12.0, bar_cy - 22.0, 44.0, 44.0, 0.0, logo_tint);
         if !plus {
             t.draw(g, "Octane", bx + 68.0, bar_cy - 18.0, 30, Weight::Bold, TEXT);
         }
 
-        // 1b. Home's refresh button right of the brand panel.
-        if self.screen == Screen::Home {
+        // 1b. Home's refresh button right of the brand panel (in LG Minimal + the logo itself refreshes).
+        if self.screen == Screen::Home && !plus {
             let (rx, ry) = (bx + brand_w + 16.0, bar_cy - 32.0);
             let ref_focused = self.in_menu && self.menu_refresh;
             self.hit(rx, ry, 64.0, 64.0, Hit::Refresh);
@@ -59,7 +67,7 @@ impl App {
         };
 
         // Measure translated tab labels; shrink horizontal padding only if the capsule would crowd the left buttons.
-        let left_bound = if self.screen == Screen::Home {
+        let left_bound = if self.screen == Screen::Home && !plus {
             bx + brand_w + 16.0 + 64.0 + 16.0
         } else {
             bx + brand_w + 16.0

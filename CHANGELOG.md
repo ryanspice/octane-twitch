@@ -28,6 +28,12 @@ ongoing recording refuses to play), plus row preview pictures refreshing when re
   scrub bar, Up goes to the gear and Down to Go Back. Settings › Channel Points chooses where the points balance
   shows (chip or beside the viewer count); Theme default follows the theme (beside the viewers in LG Minimal +)
   until changed explicitly.
+- Player focus is spatial: from the scrub bar, Up goes to the gear and Down to Go Back; Go Back continues down
+  to the avatar and right across the buttons. On a category page, Up from the top row highlights the back arrow.
+  The avatar opens the channel's profile over the playing video (it keeps playing; Back returns straight to it).
+  The quality button says Auto or Auto (max) instead of the source rendition's name. Settings › Text Backgrounds
+  adds a soft tint behind title text (on by default in LG Minimal +), and in LG Minimal + the logo itself is
+  Home's refresh button.
 - Settings › Backgrounds (under Theme) is Off, On or Enhanced, independent of the theme so it stays as set when
   switching between LG Minimal, LG Minimal + and Original: Off is a flat background, On is the ambient moving
   light alone, and Enhanced adds the full backdrop picture and vignette as authored by the selected theme. (The

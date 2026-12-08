@@ -6,7 +6,7 @@
 use crate::catalog::{self, Ask, Card, Catalog, Kind, Msg, Row};
 use crate::chat::{ChatPanel, Look};
 use crate::chatlayout::Rect;
-use crate::prefs::{Backgrounds, Language, PointsPos, Prefs, QualityPref, StartPage, UiTheme};
+use crate::prefs::{Backgrounds, Language, PointsPos, Prefs, QualityPref, StartPage, TextBackgrounds, UiTheme};
 use crate::watch::Watch;
 use crate::player::{Phase, Player};
 use crate::signin::{self, SignIn};
@@ -135,6 +135,8 @@ enum Screen {
     ChatSettings,
     /// The player's options page (bolli options.ts), a QR page over it, and Not interested's question.
     Options,
+    /// The channel's profile details over the playing video (the avatar opens it; the video plays on).
+    PlayerProfile,
     Qr,
     NotInterested,
     /// What's new in this version (app/update.rs), once after an update.
@@ -150,6 +152,7 @@ enum Set {
     Theme,
     BackgroundAnimation,
     PointsPos,
+    TextBackgrounds,
     Language,
     Mature,
     Quality,
@@ -167,13 +170,14 @@ enum Set {
     Updates,
     Version,
 }
-const SETTINGS: [Set; 22] = [
+const SETTINGS: [Set; 23] = [
     Set::Profile,
     Set::StartPage,
     Set::Accent,
     Set::Theme,
     Set::BackgroundAnimation,
     Set::PointsPos,
+    Set::TextBackgrounds,
     Set::Language,
     Set::WatchHistory,
     Set::ClearHistory,
@@ -287,6 +291,8 @@ enum Hit {
     Setting(usize),
     /// The player's avatar.
     PlAvatar,
+    /// The Follow/Unfollow button of the profile drawn over the player.
+    ProfileFollow,
     /// The player's seek bar.
     Track,
     /// Try Again under a list that could not be had.
@@ -493,6 +499,10 @@ pub struct App {
     cat_focus: usize,
     cat_scroll: f32,
     cat_back: Screen,
+    /// The category page's back arrow has focus (Up from the top row): OK goes back.
+    cat_back_focus: bool,
+    /// The player-profile overlay's focus: 0 the back arrow, 1 the Follow button.
+    pp_focus: usize,
     // Search
     text: String,
     kb: (usize, usize),
@@ -695,6 +705,8 @@ impl App {
             cat_focus: 0,
             cat_scroll: 0.0,
             cat_back: Screen::Home,
+            cat_back_focus: false,
+            pp_focus: 0,
             text: String::new(),
             kb: (0, 0),
             sfocus: SearchFocus::Keyboard,
@@ -844,6 +856,7 @@ impl App {
             Screen::Settings => "settings",
             Screen::ChatSettings => "chatsettings",
             Screen::Options => "options",
+            Screen::PlayerProfile => "playerprofile",
             Screen::Qr => "qr",
             Screen::NotInterested => "notinterested",
             Screen::News => "news",
@@ -1215,11 +1228,26 @@ impl App {
 
     /// Settings › Channel Points, resolved: an explicit choice sticks across themes; Theme default
     /// follows the theme (beside the viewers in LG Minimal +, a chip elsewhere).
+    /// The player-profile overlay's Follow button shows while the followed state is known.
+    pub(super) fn pp_follow_shown(&self) -> bool {
+        self.account.is_some() && self.pl_follow.as_ref().is_some_and(|(l, _)| l.eq_ignore_ascii_case(&self.play_login()))
+    }
+
     pub(super) fn points_beside_viewers(&self) -> bool {
         match self.prefs.points_pos {
             PointsPos::Chip => false,
             PointsPos::BesideViewers => true,
             PointsPos::ThemeDefault => self.lg_plus(),
+        }
+    }
+
+    /// Settings › Text Backgrounds, resolved: an explicit choice sticks; Theme default is on in
+    /// LG Minimal + and off elsewhere.
+    pub(super) fn text_backgrounds_on(&self) -> bool {
+        match self.prefs.text_backgrounds {
+            TextBackgrounds::On => true,
+            TextBackgrounds::Off => false,
+            TextBackgrounds::ThemeDefault => self.lg_plus(),
         }
     }
 
@@ -1377,6 +1405,7 @@ impl App {
             Screen::Following => self.draw_following(g, t, img),
             Screen::Favorites => self.draw_favorites(g, t, img),
             Screen::Options => self.draw_options(g, t),
+            Screen::PlayerProfile => self.draw_player_profile(g, t, img),
             Screen::Qr => self.draw_qr_page(g, t),
             Screen::NotInterested => self.draw_not_interested(g, t),
             Screen::News => self.draw_news(g, t),

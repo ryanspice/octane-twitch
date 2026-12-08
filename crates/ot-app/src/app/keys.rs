@@ -70,20 +70,54 @@ impl App {
             },
             Screen::Search => self.search_key(k, player, catalog),
             Screen::Category => match k {
+                Key::Ok if self.cat_back_focus => {
+                    self.cat_back_focus = false;
+                    self.screen = self.cat_back;
+                    self.loading = false;
+                }
                 Key::Ok => {
                     if let Some(c) = self.cat_cards.get(self.cat_focus).cloned() {
                         self.open(c, player, catalog);
                     }
                 }
                 Key::Back => {
-                    self.screen = self.cat_back;
-                    self.loading = false;
+                    if self.cat_back_focus {
+                        self.cat_back_focus = false;
+                    } else {
+                        self.screen = self.cat_back;
+                        self.loading = false;
+                    }
+                }
+                // Up from the top row highlights the back arrow; Down/Right return to the grid.
+                Key::Up if !self.cat_back_focus && !self.cat_cards.is_empty() && self.cat_focus < CAT_PER => {
+                    self.cat_back_focus = true;
+                }
+                Key::Down | Key::Right if self.cat_back_focus => {
+                    self.cat_back_focus = false;
                 }
                 _ => {
                     if let Some(f) = grid_step(self.cat_focus, self.cat_cards.len(), CAT_PER, k) {
                         self.cat_focus = f;
+                        self.cat_back_focus = false;
                     }
                 }
+            },
+            Screen::PlayerProfile => match k {
+                Key::Back => self.screen = Screen::Player,
+                Key::Left | Key::Right | Key::Up | Key::Down => {
+                    if self.pp_follow_shown() {
+                        self.pp_focus = 1 - self.pp_focus;
+                    }
+                }
+                Key::Ok => {
+                    if self.pp_focus == 0 {
+                        self.screen = Screen::Player;
+                    } else if let Some((login, following)) = self.pl_follow.clone() {
+                        self.follow_ask = Some((login, !following));
+                        self.send_follow(catalog);
+                    }
+                }
+                _ => {}
             },
             Screen::Player if player.is_vod() || player.phase == Phase::Loading && self.playing.as_ref().is_some_and(|c| c.kind != Kind::Stream) => {
                 self.vod_key(k, player, catalog)

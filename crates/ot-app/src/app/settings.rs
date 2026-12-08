@@ -78,6 +78,9 @@ impl App {
             Set::PointsPos if flip => {
                 self.prefs.points_pos = self.prefs.points_pos.step(if k == Key::Left { -1 } else { 1 });
             }
+            Set::TextBackgrounds if flip => {
+                self.prefs.text_backgrounds = self.prefs.text_backgrounds.step(if k == Key::Left { -1 } else { 1 });
+            }
             Set::Language if flip => {
                 self.prefs.language = self.prefs.language.step(if k == Key::Left { -1 } else { 1 });
                 self.apply_lang();
@@ -193,6 +196,15 @@ impl App {
                 UiTheme::LgPlus => (tr("Theme"), tr("LG Minimal +").into(), tr("LG Minimal without the chrome: no bar, tile or row backgrounds.").into()),
                 UiTheme::Original => (tr("Theme"), tr("Original").into(), tr("The liquid-glass look: frosted panels, ambient orbs and glow.").into()),
             },
+            Set::TextBackgrounds => {
+                let desc = tr("A soft dark tint behind the title text so it reads over artwork. Theme default follows the theme (on in LG Minimal +).");
+                let value = match self.prefs.text_backgrounds {
+                    TextBackgrounds::ThemeDefault => tr("Theme default"),
+                    TextBackgrounds::On => tr("On"),
+                    TextBackgrounds::Off => tr("Off"),
+                };
+                (tr("Text Backgrounds"), value.into(), desc.into())
+            }
             Set::PointsPos => {
                 let desc = tr("Where the channel-points balance shows. Theme default follows the theme (beside the viewers in LG Minimal +).");
                 let value = match self.prefs.points_pos {

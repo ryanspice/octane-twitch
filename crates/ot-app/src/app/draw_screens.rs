@@ -251,6 +251,9 @@ impl App {
     }
 
     pub(super) fn draw_hero_text(&self, g: &mut Gfx, t: &mut Text, c: &Card, y0: f32) {
+        if self.text_backgrounds_on() {
+            g.rrect(LEFT - 14.0, y0 - 16.0, 1040.0, 300.0, 14.0, rgba(8, 8, 14, 150));
+        }
         match c.kind {
             Kind::Stream => {
                 // Flat LIVE badge and a flat category chip on the top row.
@@ -585,7 +588,16 @@ impl App {
     pub(super) fn draw_category(&mut self, g: &mut Gfx, t: &mut Text, img: &mut Images) {
         self.draw_backdrop(g, img);
 
-        if self.lg_plus() {
+        if self.cat_back_focus {
+            let acc = self.accent.cur;
+            if self.lg_plus() {
+                theme::accent_fill(g, 56.0, 34.0, 54.0, 54.0, theme::RADIUS, &acc);
+                self.icons.draw(g, Icon::Back, 68.0, 45.0, 30.0, acc.fg);
+            } else {
+                theme::accent_fill(g, 56.0, 34.0, 152.0, 52.0, theme::RADIUS, &acc);
+                t.draw_centered(g, tr("‹  Back"), 56.0 + 76.0, 46.0, 24, Weight::Bold, acc.fg);
+            }
+        } else if self.lg_plus() {
             draw_back_arrow(&mut self.icons, g, self.accent.cur.acc);
         } else {
             theme::panel(g, 56.0, 34.0, 152.0, 52.0, theme::RADIUS);
@@ -622,7 +634,7 @@ impl App {
         }
         if let Some(c) = self.cat_cards.get(self.cat_focus) {
             let (x, y) = pos(self.cat_focus);
-            self.draw_card(g, t, img, c, x, y - self.cat_scroll, STREAM_W, STREAM_H, true);
+            self.draw_card(g, t, img, c, x, y - self.cat_scroll, STREAM_W, STREAM_H, !self.cat_back_focus);
         }
         g.clip_pop();
     }

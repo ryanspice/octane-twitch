@@ -181,6 +181,7 @@ impl App {
                 self.cat_name = card.id.clone();
                 self.cat_cards.clear();
                 self.cat_focus = 0;
+                self.cat_back_focus = false;
                 self.cat_scroll = 0.0;
                 self.loading = true;
                 catalog.ask(Ask::Category(card.id));
