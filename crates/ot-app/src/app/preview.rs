@@ -99,6 +99,7 @@ impl App {
             _ => false,
         };
         if !same {
+            self.preserved = None;
             if self.preview.take().is_some_and(|p| p.started) {
                 player.stop();
             }

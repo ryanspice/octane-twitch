@@ -454,6 +454,14 @@ pub const ACCENTS: &[(&str, &str)] = &[
     ("graphite", "Graphite"),
 ];
 
+/// How long the overlay stays when a video starts (`Start Dim`'s moment), in milliseconds:
+/// 0 shows nothing on entry. Interactive shows (any key) keep the usual 5 seconds.
+pub const OVERLAY_START_MS: &[u32] = &[0, 100, 200, 300, 500, 1000, 2000, 3000, 5000];
+
+/// How long a left stream stays loaded after backing out of the player, in seconds:
+/// going straight back in then resumes it without reloading (no fresh ad break).
+pub const PRESERVE_SECS: &[u32] = &[0, 15, 30, 60];
+
 /// All persisted user preferences for `octane-twitch` (`data/prefs.json`), with bolli-twitch's
 /// exact default values.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -516,6 +524,10 @@ pub struct Prefs {
     pub points_pos: PointsPos,
     /// A soft dark tint behind title text (default: following the theme).
     pub text_backgrounds: TextBackgrounds,
+    /// How long the overlay stays when a video starts, in ms (default 5000 = 5 s, as before).
+    pub overlay_start_ms: u32,
+    /// How long a left stream stays loaded after backing out, in seconds (0 = stop at once).
+    pub preserve_secs: u32,
 
     // ---- Favorites ----
     pub favorites_live_row: bool,
@@ -562,6 +574,8 @@ impl Default for Prefs {
             claim_points_bonus: false,
             points_pos: PointsPos::ThemeDefault,
             text_backgrounds: TextBackgrounds::ThemeDefault,
+            overlay_start_ms: 5000,
+            preserve_secs: 30,
 
             favorites_live_row: true,
             favorites_all_row: true,
@@ -636,6 +650,8 @@ impl Prefs {
             field!(claim_points_bonus);
             field!(points_pos);
             field!(text_backgrounds);
+            field!(overlay_start_ms);
+            field!(preserve_secs);
             field!(favorites_live_row);
             field!(favorites_all_row);
             p
@@ -683,6 +699,12 @@ impl Prefs {
             if q.height == 0 {
                 self.remembered_quality = None;
             }
+        }
+        if !OVERLAY_START_MS.contains(&self.overlay_start_ms) {
+            self.overlay_start_ms = 5000;
+        }
+        if !PRESERVE_SECS.contains(&self.preserve_secs) {
+            self.preserve_secs = 30;
         }
         if let Some(b) = self.chat_box {
             if b.width < 200 || b.height < 100 {
@@ -867,6 +889,8 @@ mod tests {
         assert_eq!(loaded.points_pos, PointsPos::BesideViewers);
         assert_eq!(loaded.text_backgrounds, TextBackgrounds::ThemeDefault);
         assert_eq!(TextBackgrounds::ThemeDefault.step(1), TextBackgrounds::On);
+        assert_eq!(loaded.overlay_start_ms, 5000);
+        assert_eq!(loaded.preserve_secs, 30);
         assert_eq!(loaded.remembered_quality, Some(QualityPref::auto_max()));
         assert!(loaded.remembered_quality.is_some_and(|q| q.is_auto_max()));
 
@@ -889,6 +913,24 @@ mod tests {
         assert_eq!(Prefs::load(&dir).backgrounds, Backgrounds::On);
         fs::write(Prefs::path(&dir), r#"{"background_animation":false}"#).unwrap();
         assert_eq!(Prefs::load(&dir).backgrounds, Backgrounds::Off);
+
+        // Unknown timing values snap to the defaults; listed ones round-trip.
+        fs::write(
+            Prefs::path(&dir),
+            r#"{"overlay_start_ms":300,"preserve_secs":60}"#,
+        )
+        .unwrap();
+        let loaded = Prefs::load(&dir);
+        assert_eq!(loaded.overlay_start_ms, 300);
+        assert_eq!(loaded.preserve_secs, 60);
+        fs::write(
+            Prefs::path(&dir),
+            r#"{"overlay_start_ms":777,"preserve_secs":45}"#,
+        )
+        .unwrap();
+        let loaded = Prefs::load(&dir);
+        assert_eq!(loaded.overlay_start_ms, 5000);
+        assert_eq!(loaded.preserve_secs, 30);
         let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -167,6 +167,22 @@ impl App {
         if self.background_animation() {
             self.orbs.push(OrbPush::Ok, 1.0);
         }
+        if self.take_preserved(&card) {
+            // Still loaded from backing out moments ago: resume it as it is, no reload (no fresh ad).
+            let id = card.id.clone();
+            let live = card.kind == Kind::Stream;
+            self.back_to = self.screen;
+            self.playing = Some(card);
+            self.screen = Screen::Player;
+            self.playing_kind_live = live;
+            self.start_overlay();
+            player.resume();
+            if live {
+                self.rewind_open(&id, catalog);
+            }
+            self.lift = 0.0;
+            return;
+        }
         match card.kind {
             Kind::Stream => {
                 self.back_to = self.screen;
@@ -532,7 +548,7 @@ impl App {
         self.stalls.wd.reset_for_channel();
         self.rw.behind = None;
         if !self.give_back_preview(player) {
-            player.stop();
+            self.stop_or_preserve(player);
         }
         self.screen = self.back_to;
         self.playing = None;

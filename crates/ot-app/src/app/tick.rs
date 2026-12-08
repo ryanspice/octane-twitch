@@ -217,9 +217,13 @@ impl App {
                 }
             }
         }
+        if self.preserved.as_ref().is_some_and(|p| Instant::now() >= p.until) {
+            self.preserved = None;
+            player.stop();
+        }
         if self.dim_pending && player.phase == Phase::Playing {
             self.dim_pending = false;
-            self.show_overlay();
+            self.show_start_overlay();
         }
         let range = self.muted.iter().find(|(a, b)| player.position >= *a && player.position < *b).copied();
         let inside = range.is_some();

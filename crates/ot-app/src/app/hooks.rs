@@ -118,6 +118,7 @@ impl App {
         }
         self.ch_login = login.to_string();
         self.channel = None;
+        self.preserved = None;
         self.ch_rows = Rows::default();
         self.ch_latest = None;
         self.ch_in_rows = false;

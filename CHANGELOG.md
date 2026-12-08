@@ -35,6 +35,11 @@ ongoing recording refuses to play), plus row preview pictures refreshing when re
   The quality button says Auto or Auto (max) instead of the source rendition's name. Settings › Text Backgrounds
   adds a soft tint behind title text (on by default in LG Minimal +), and in LG Minimal + the logo itself is
   Home's refresh button.
+- Settings › Start Overlay picks how long the controls and title stay when a video starts (0, 100, 200, 300,
+  500 ms, 1, 2, 3 or 5 s; any key still shows them for 5 s). Highlighted text and chevrons now use the accent's
+  contrasting foreground (white on saturated accents like blue or purple). Settings › Preserve Stream keeps a
+  stream loaded (paused) for 15 s, 30 s or 1 min after backing out of the player, so going straight back in
+  resumes it without reloading the stream or triggering a fresh ad break.
 - Settings › Backgrounds (under Theme) is Off, On or Enhanced, independent of the theme so it stays as set when
   switching between LG Minimal, LG Minimal + and Original: Off is a flat background, On is the ambient moving
   light alone, and Enhanced adds the full backdrop picture and vignette as authored by the selected theme. (The

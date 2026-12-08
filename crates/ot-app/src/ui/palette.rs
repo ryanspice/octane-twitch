@@ -74,7 +74,7 @@ impl Accent {
     pub fn fixed(i: usize) -> Self {
         let c = FIXED[i.min(FIXED.len() - 1)];
         let o = |v: u32| 0xff00_0000 | v;
-        Self { acc: o(c[0]), acc2: o(c[1]), acc3: o(c[2]), acc_d: o(c[3]), fg: fg_on(c[0], c[1]) }
+        Self { acc: o(c[0]), acc2: o(c[1]), acc3: o(c[2]), acc_d: o(c[3]), fg: fg_on(o(c[0])) }
     }
 
     /// Derives a rich, readable UI accent family from an artwork [`Palette`] (`app.c` `accent_of`).
@@ -97,7 +97,7 @@ impl Accent {
         };
         let acc3 = hsl2rgb(h, s.min(0.9), 0.86);
         let acc_d = hsl2rgb(h, s, 0.38);
-        Some(Self { acc, acc2, acc3, acc_d, fg: fg_on(acc, acc2) })
+        Some(Self { acc, acc2, acc3, acc_d, fg: fg_on(acc) })
     }
 }
 
@@ -171,9 +171,11 @@ fn lum_of(c: Color) -> f32 {
     0.2126 * ch(16) + 0.7152 * ch(8) + 0.0722 * ch(0)
 }
 
-fn fg_on(a: Color, b: Color) -> Color {
-    let l = (lum_of(a) + lum_of(b)) * 0.5;
-    if (1.05 / (l + 0.05)) >= ((l + 0.05) / 0.05) {
+/// The text/icon colour on a solid accent fill: white on saturated mid-dark accents (purple, blue,
+/// red…), near-black only on clearly light ones (gold, yellow, lime…). Keyed on the accent itself —
+/// the fill text sits on — not its lighter secondary.
+fn fg_on(a: Color) -> Color {
+    if lum_of(a) < 0.35 {
         0xffff_ffff
     } else {
         0xff14_111c

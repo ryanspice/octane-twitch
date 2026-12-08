@@ -81,6 +81,18 @@ impl App {
             Set::TextBackgrounds if flip => {
                 self.prefs.text_backgrounds = self.prefs.text_backgrounds.step(if k == Key::Left { -1 } else { 1 });
             }
+            Set::StartOverlay if flip => {
+                let all = crate::prefs::OVERLAY_START_MS;
+                let i = all.iter().position(|v| *v == self.prefs.overlay_start_ms).unwrap_or(all.len() - 1) as isize;
+                let d = if k == Key::Left { -1 } else { 1 };
+                self.prefs.overlay_start_ms = all[(i + d).rem_euclid(all.len() as isize) as usize];
+            }
+            Set::PreserveStream if flip => {
+                let all = crate::prefs::PRESERVE_SECS;
+                let i = all.iter().position(|v| *v == self.prefs.preserve_secs).unwrap_or(2) as isize;
+                let d = if k == Key::Left { -1 } else { 1 };
+                self.prefs.preserve_secs = all[(i + d).rem_euclid(all.len() as isize) as usize];
+            }
             Set::Language if flip => {
                 self.prefs.language = self.prefs.language.step(if k == Key::Left { -1 } else { 1 });
                 self.apply_lang();
@@ -196,6 +208,28 @@ impl App {
                 UiTheme::LgPlus => (tr("Theme"), tr("LG Minimal +").into(), tr("LG Minimal without the chrome: no bar, tile or row backgrounds.").into()),
                 UiTheme::Original => (tr("Theme"), tr("Original").into(), tr("The liquid-glass look: frosted panels, ambient orbs and glow.").into()),
             },
+            Set::StartOverlay => {
+                let ms = self.prefs.overlay_start_ms;
+                let value = if ms == 0 {
+                    tr("Off").to_string()
+                } else if ms < 1000 {
+                    format!("{ms} ms")
+                } else {
+                    format!("{} s", ms / 1000)
+                };
+                (tr("Start Overlay"), value, tr("How long the controls and title stay when a video starts, in milliseconds. The overlay still shows for 5 seconds when you press a key.").into())
+            }
+            Set::PreserveStream => {
+                let secs = self.prefs.preserve_secs;
+                let value = if secs == 0 {
+                    tr("Off").to_string()
+                } else if secs == 60 {
+                    tr("1 min").to_string()
+                } else {
+                    format!("{secs} s")
+                };
+                (tr("Preserve Stream"), value, tr("Keep the stream loaded after leaving the player for this long, so going back in resumes without reloading it (no fresh ad break).").into())
+            }
             Set::TextBackgrounds => {
                 let desc = tr("A soft dark tint behind the title text so it reads over artwork. Theme default follows the theme (on in LG Minimal +).");
                 let value = match self.prefs.text_backgrounds {

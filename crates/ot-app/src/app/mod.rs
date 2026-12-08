@@ -153,6 +153,8 @@ enum Set {
     BackgroundAnimation,
     PointsPos,
     TextBackgrounds,
+    StartOverlay,
+    PreserveStream,
     Language,
     Mature,
     Quality,
@@ -170,7 +172,7 @@ enum Set {
     Updates,
     Version,
 }
-const SETTINGS: [Set; 23] = [
+const SETTINGS: [Set; 25] = [
     Set::Profile,
     Set::StartPage,
     Set::Accent,
@@ -178,6 +180,8 @@ const SETTINGS: [Set; 23] = [
     Set::BackgroundAnimation,
     Set::PointsPos,
     Set::TextBackgrounds,
+    Set::StartOverlay,
+    Set::PreserveStream,
     Set::Language,
     Set::WatchHistory,
     Set::ClearHistory,
@@ -353,6 +357,14 @@ struct Toast {
     until: Instant,
 }
 
+/// A stream left paused by `stop_or_preserve`: still loaded until `until`, so going straight back
+/// in resumes it without reloading the stream (no fresh ad break).
+struct Preserved {
+    id: String,
+    live: bool,
+    until: Instant,
+}
+
 /// Favorites' Latest Broadcasts as a grid (bolli favorites.ts: four past broadcasts a row): its first row's title, and
 /// the mark that starts the title of each row under it (not drawn).
 const LATEST_TITLE: &str = "Latest Broadcasts";
@@ -503,6 +515,8 @@ pub struct App {
     cat_back_focus: bool,
     /// The player-profile overlay's focus: 0 the back arrow, 1 the Follow button.
     pp_focus: usize,
+    /// A stream kept loaded (paused) after leaving the player, within its preservation window.
+    preserved: Option<Preserved>,
     // Search
     text: String,
     kb: (usize, usize),
@@ -707,6 +721,7 @@ impl App {
             cat_back: Screen::Home,
             cat_back_focus: false,
             pp_focus: 0,
+            preserved: None,
             text: String::new(),
             kb: (0, 0),
             sfocus: SearchFocus::Keyboard,
@@ -1103,7 +1118,7 @@ impl App {
                 self.open_profile(&login, catalog);
             }
             Act::Home => {
-                player.stop();
+                self.stop_or_preserve(player);
                 self.screen = Screen::Home;
                 self.menu = 0;
                 self.playing = None;
@@ -1137,7 +1152,7 @@ impl App {
                 }
             }
             Act::Back => {
-                player.stop();
+                self.stop_or_preserve(player);
                 self.screen = self.back_to;
                 self.playing = None;
             }
@@ -1164,7 +1179,7 @@ impl App {
                 self.start_overlay();
             }
             Act::SignIn => {
-                player.stop();
+                self.stop_or_preserve(player);
                 self.playing = None;
                 self.gating = Gating::Open;
                 self.screen = Screen::SignIn;
@@ -1326,15 +1341,42 @@ impl App {
         self.overlay_until = Instant::now() + Duration::from_secs(5);
     }
 
-    /// A player's start (bolli start-dim.ts): its overlay for a moment, or a clear picture with Start Dim off.
+    /// The start overlay for its configured linger (Settings › Start Overlay).
+    fn show_start_overlay(&mut self) {
+        self.overlay_until = Instant::now() + Duration::from_millis(self.prefs.overlay_start_ms as u64);
+    }
+
+    /// A player's start (bolli start-dim.ts): its overlay for the configured moment, or a clear
+    /// picture with Start Dim off (or a linger of 0).
     pub(super) fn start_overlay(&mut self) {
-        if self.prefs.start_dim {
-            self.show_overlay();
+        if self.prefs.start_dim && self.prefs.overlay_start_ms > 0 {
+            self.show_start_overlay();
             // (and again from the first frame: loading must not use up the moment)
             self.dim_pending = true;
         } else {
             self.overlay_until = Instant::now();
         }
+    }
+
+    /// Leaving the player: keep the feed loaded (paused) for the preservation window so going
+    /// straight back in resumes without reloading the stream; otherwise stop it for real.
+    pub(super) fn stop_or_preserve(&mut self, player: &mut Player) {
+        let secs = self.prefs.preserve_secs;
+        let keep = secs > 0 && self.playing.as_ref().is_some_and(|c| matches!(c.kind, Kind::Stream | Kind::Video | Kind::Clip));
+        if keep {
+            let c = self.playing.as_ref().unwrap();
+            player.pause();
+            self.preserved = Some(Preserved { id: c.id.clone(), live: c.kind == Kind::Stream, until: Instant::now() + Duration::from_secs(secs as u64) });
+        } else {
+            player.stop();
+        }
+    }
+
+    /// The left stream is still loaded (paused) for this card: take it back without a reload.
+    /// Any other card clears the preservation (its play path replaces the player anyway).
+    fn take_preserved(&mut self, card: &Card) -> bool {
+        let Some(p) = self.preserved.take() else { return false };
+        p.live == (card.kind == Kind::Stream) && p.id == card.id && Instant::now() < p.until
     }
 
     pub(crate) fn toast(&mut self, s: &str) {
