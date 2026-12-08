@@ -61,12 +61,16 @@ pub struct Timeline {
     disc_pending: bool,
     /// Test hook (issue 1): repeats are appended as 0.1.0 did.
     pub allow_repeats: bool,
+    /// Starved break (no clean backup): play main's ad segments instead of
+    /// freezing the picture. Set by the session after repeated starved
+    /// refreshes; counted separately from dropped ads.
+    pub ads_fallback: bool,
     pub stats: Stats,
 }
 
 impl Timeline {
     pub fn new(window: usize) -> Timeline {
-        Timeline { window: window.max(3), segs: Vec::new(), first_seq: 0, disc_seq: 0, target_duration: 3, last: None, in_break: false, last_at: 0, last_main_at: 0, last_backup_at: 0, disc_pending: false, allow_repeats: false, stats: Stats::default() }
+        Timeline { window: window.max(3), segs: Vec::new(), first_seq: 0, disc_seq: 0, target_duration: 3, last: None, in_break: false, last_at: 0, last_main_at: 0, last_backup_at: 0, disc_pending: false, allow_repeats: false, ads_fallback: false, stats: Stats::default() }
     }
 
     pub fn in_break(&self) -> bool {
@@ -139,7 +143,6 @@ impl Timeline {
         if ads > 0 && !self.in_break {
             self.stats.breaks += 1;
         }
-        self.stats.ads_dropped += ads as u64;
         for s in &lives {
             self.append(s, Source::Main);
         }
@@ -148,14 +151,26 @@ impl Timeline {
         if ends_in_ad || (main_new.is_empty() && self.in_break) {
             self.in_break = true;
             let clean: Vec<&Segment> = backup_new.iter().filter(|s| !s.is_ad(live_title)).collect();
-            if clean.is_empty() && ads > 0 {
-                self.stats.starved += 1;
+            if clean.is_empty() && ads > 0 && self.ads_fallback {
+                // No clean backup anywhere: a moving picture with ads beats a
+                // frozen frame for the rest of the break.
+                for s in main_new.iter().filter(|s| s.is_ad(live_title)) {
+                    self.append(s, Source::Main);
+                }
+            } else {
+                self.stats.ads_dropped += ads as u64;
+                if clean.is_empty() && ads > 0 {
+                    self.stats.starved += 1;
+                }
+                for s in clean {
+                    self.append(s, Source::Backup);
+                }
             }
-            for s in clean {
-                self.append(s, Source::Backup);
+        } else {
+            self.stats.ads_dropped += ads as u64;
+            if !lives.is_empty() {
+                self.in_break = false;
             }
-        } else if !lives.is_empty() {
-            self.in_break = false;
         }
     }
 
@@ -242,6 +257,30 @@ mod tests {
         t.push(&[seg(1, "Amazon|1", "ad")], &[seg(9, "Amazon|1", "ad")], "live");
         assert_eq!(t.stats.starved, 1);
         assert_eq!(t.sketch(), "M");
+    }
+
+    #[test]
+    fn starved_break_plays_ads_only_as_fallback() {
+        let mut t = Timeline::new(6);
+        t.push(&[seg(0, "live", "m")], &[], "live");
+        // No fallback yet: the ad is dropped and the refresh starves.
+        t.push(&[seg(1, "Amazon|1", "ad")], &[seg(9, "Amazon|1", "ad")], "live");
+        assert_eq!(t.stats.starved, 1);
+        assert_eq!(t.sketch(), "M");
+        // Fallback on: main's ads play (moving picture) instead of freezing.
+        t.ads_fallback = true;
+        t.push(&[seg(2, "Amazon|1", "ad")], &[seg(10, "Amazon|1", "ad")], "live");
+        assert_eq!(t.sketch(), "M|M");
+        assert_eq!(t.stats.starved, 1);
+        assert_eq!(t.stats.ads_dropped, 1);
+        // A clean backup segment takes over again without dropping the ads count.
+        t.push(&[seg(3, "Amazon|1", "ad")], &[seg(11, "live", "b")], "live");
+        assert_eq!(t.sketch(), "M|M|b");
+        assert_eq!(t.stats.ads_dropped, 2);
+        // Break over: back to main live segments.
+        t.push(&[seg(4, "live", "m")], &[], "live");
+        assert!(!t.in_break());
+        assert_eq!(t.sketch(), "M|M|b|M");
     }
 
     #[test]

@@ -211,6 +211,11 @@ pub struct LiveSession {
     backup_at: usize,
     /// Number of backup ways already tried in the current break due to ads.
     backup_ad_rotations: usize,
+    /// Full cycles through every backup way during ad breaks (each new way
+    /// resolves a fresh token; see rotate_backup).
+    pub backup_cycles: usize,
+    /// Consecutive breaking refreshes with main ads and no clean backup.
+    starved_refreshes: usize,
     pub last_error: Option<String>,
     /// Test hook: main segments between these instants count as a stitched break.
     pub fake_break: Option<(Instant, Instant)>,
@@ -221,7 +226,7 @@ impl LiveSession {
         let mut main = Upstream::new(Way { player_type: tw.cfg.main_player_type.clone(), platform: tw.cfg.platform.clone() }, max_height);
         main.high = true;
         let backups = tw.cfg.backup.iter().map(|w| Upstream::new(w.clone(), max_height)).collect();
-        LiveSession { login: login.to_lowercase(), main, backups, timeline: Timeline::new(8), backup_at: 0, backup_ad_rotations: 0, last_error: None, fake_break: None }
+        LiveSession { login: login.to_lowercase(), main, backups, timeline: Timeline::new(8), backup_at: 0, backup_ad_rotations: 0, backup_cycles: 0, starved_refreshes: 0, last_error: None, fake_break: None }
     }
 
     fn rotate_backup(&mut self) {
@@ -230,6 +235,9 @@ impl LiveSession {
         }
         self.backup_at = (self.backup_at + 1) % self.backups.len();
         // Reset idle stall timer and cursor so switching to a dormant backup joins cleanly at its edge.
+        // Drop the URL too: every attempt resolves a fresh usher token instead of
+        // reusing a session that may have been stitched when the break began.
+        self.backups[self.backup_at].url = None;
         self.backups[self.backup_at].last_new = None;
         self.backups[self.backup_at].cursor.drop_cursor();
     }
@@ -240,11 +248,16 @@ impl LiveSession {
             return;
         }
         if had_ad {
-            // Try each backup way at most once per break so we do not loop into STALL + fresh prerolls.
             if self.backup_ad_rotations < self.backups.len().saturating_sub(1) {
                 self.backup_ad_rotations += 1;
-                self.rotate_backup();
+            } else {
+                // Every way carried ads in this break. Parking on the last
+                // session froze the picture until the break ended; cycle
+                // again instead — each rotated way re-resolves fresh.
+                self.backup_ad_rotations = 0;
+                self.backup_cycles += 1;
             }
+            self.rotate_backup();
         } else if had_clean {
             self.backup_ad_rotations = 0;
         }
@@ -301,6 +314,14 @@ impl LiveSession {
                 }
             }
         }
+        self.starved_refreshes = Self::starved_update(
+            self.starved_refreshes,
+            breaking,
+            main_new.iter().any(|s| s.is_ad(&live_title)),
+            backup_new.iter().any(|s| !s.is_ad(&live_title)),
+        );
+        // ~6 s without any clean segment: play main's ads rather than freeze.
+        self.timeline.ads_fallback = self.starved_refreshes >= 3;
         if let Some(e) = main_err {
             if backup_new.iter().any(|s| !s.is_ad(&live_title)) {
                 self.last_error = Some(format!("main: {e:#}"));
@@ -311,6 +332,19 @@ impl LiveSession {
         }
         self.timeline.push(&main_new, &backup_new, &live_title);
         Ok(())
+    }
+
+    /// Consecutive starved refreshes: climbs only while breaking with main
+    /// ads and no clean backup, holds across empty main refreshes, resets on
+    /// a clean segment or when the break ends.
+    fn starved_update(count: usize, breaking: bool, main_has_ads: bool, backup_clean: bool) -> usize {
+        if breaking && main_has_ads && !backup_clean {
+            count + 1
+        } else if !breaking || backup_clean {
+            0
+        } else {
+            count
+        }
     }
 
     fn main_breaking(&self, main_new: &[Segment], live_title: &str) -> bool {
@@ -376,25 +410,44 @@ mod tests {
     }
 
     #[test]
-    fn backup_rotation_stops_after_trying_all_ways_with_ads() {
+    fn backup_rotation_cycles_with_fresh_ways_after_ads_on_all() {
         let tw = crate::twitch::Twitch::new(Default::default(), None);
         let mut s = super::LiveSession::new(&tw, "ch", 1080);
         let n = s.backups.len();
         assert_eq!(n, 7);
         assert_eq!(s.backup_at, 0);
+        // Every rotated-to way must resolve fresh (no warm stitched session reuse).
+        s.backups[1].url = Some("warm".into());
 
         for expected in 1..n {
             s.on_backup_result(true, true, false);
             assert_eq!(s.backup_at, expected);
         }
-        // After trying all backup ways, stay on the last instead of wrapping back to 0.
+        assert_eq!(s.backups[1].url, None);
+        // All ways carried ads: cycle again from the first way instead of
+        // parking on the last session for the rest of the break.
         s.on_backup_result(true, true, false);
-        assert_eq!(s.backup_at, n - 1);
+        assert_eq!(s.backup_at, 0);
+        assert_eq!(s.backup_cycles, 1);
+        assert_eq!(s.backup_ad_rotations, 0);
         s.on_backup_result(true, true, false);
-        assert_eq!(s.backup_at, n - 1);
+        assert_eq!(s.backup_at, 1);
+        assert_eq!(s.backup_ad_rotations, 1);
 
         // Once the break ends, rotation budget resets.
         s.on_backup_result(false, false, true);
         assert_eq!(s.backup_ad_rotations, 0);
+    }
+
+    #[test]
+    fn starved_refreshes_climb_hold_and_reset() {
+        let starved_update = super::LiveSession::starved_update;
+        assert_eq!(starved_update(0, true, true, false), 1);
+        assert_eq!(starved_update(2, true, true, false), 3);
+        // Empty main refresh mid-break: count holds.
+        assert_eq!(starved_update(3, true, false, false), 3);
+        // Clean backup or break end resets.
+        assert_eq!(starved_update(3, true, true, true), 0);
+        assert_eq!(starved_update(3, false, false, false), 0);
     }
 }

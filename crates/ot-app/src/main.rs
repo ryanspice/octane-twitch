@@ -191,7 +191,8 @@ fn run() -> anyhow::Result<()> {
     log(&format!("luna registered as {}", lunah.name));
     let cfg = ot_core::config::Config::default();
     let mut proxy = None;
-    for port in 8089..8099 {
+    // 8089 belongs to LG's nn-proxy on this firmware; start clear of it.
+    for port in 8090..8100 {
         match ot_core::server::Proxy::start(ot_core::twitch::Twitch::new(cfg.clone(), None), port, 1080, std::sync::Arc::new(|m: &str| log(m))) {
             Ok(p) => {
                 proxy = Some(p);

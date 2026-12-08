@@ -242,6 +242,7 @@ fn status_json(g: &State, s: &LiveSession, refreshing: bool) -> serde_json::Valu
         "main": x.main, "backup": x.backup, "ads_dropped": x.ads_dropped, "starved": x.starved,
         "breaks": x.breaks, "repeats": x.repeats, "main_quality": s.main.quality, "main_resets": s.main.resets(),
         "backup_quality": s.backup_quality(), "backup_way": s.backup_way(),
+        "backup_cycles": s.backup_cycles, "ads_fallback": s.timeline.ads_fallback,
         "playlist_seq": g.playlist_seq,
         "last_publish_age_s": g.last_publish.map(|t| t.elapsed().as_secs()),
         "refreshing": refreshing,
