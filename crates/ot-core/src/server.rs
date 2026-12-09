@@ -311,7 +311,12 @@ fn status_json(g: &State, s: &LiveSession, refreshing: bool) -> serde_json::Valu
         "breaks": x.breaks, "repeats": x.repeats, "main_quality": s.main.quality, "main_resets": s.main.resets(),
         "backup_quality": s.backup_quality(), "backup_way": s.backup_way(),
         "backup_cycles": s.backup_cycles, "ads_fallback": s.timeline.ads_fallback,
-        "ads_played": x.ads_played, "starved_refreshes": s.starved_refreshes(),
+        "ads_played": x.ads_played, "ads_replayed": x.ads_replayed, "starved_refreshes": s.starved_refreshes(),
+        "warm_supply": s.warm_supply_len(),
+        "backup_sessions": s.backup_report().into_iter().map(|(way, polled, warm, pre, ads, clean, err)| serde_json::json!({
+            "way": way, "polled": polled, "warm": warm, "pre_break": pre,
+            "last_ads": ads, "last_clean": clean, "error": err,
+        })).collect::<Vec<_>>(),
         "last_clean_pdt": s.timeline.last_clean_pdt, "first_ad_pdt": s.timeline.first_ad_pdt,
         "transition_gap_ms": s.timeline.transition_gap_ms, "ads_skipped": s.timeline.ads_skipped,
         "playlist_seq": g.playlist_seq,
@@ -341,7 +346,7 @@ fn refresher(mut tw: Twitch, st: Arc<Mutex<State>>, wake: Arc<std::sync::Condvar
             // (down-switch then up-switch then down again) — taking it left
             // every later restart pool-less.
             {
-                let mut g = st.lock().unwrap();
+                let g = st.lock().unwrap();
                 if g.pool_login == login.to_lowercase() && !g.backup_pool.is_empty() {
                     let pool = g.backup_pool.clone();
                     s.restore_backup_pool(pool);
@@ -412,7 +417,11 @@ fn refresher(mut tw: Twitch, st: Arc<Mutex<State>>, wake: Arc<std::sync::Condvar
                 Some(l) => g.pool_login == *l && !g.backup_pool.is_empty(),
                 None => false,
             };
-            if let (Some(login), false) = (cur_login, keep_existing) {
+            // Only a non-break snapshot is a pre-break pool. A session born
+            // into a break resolves stitched tokens; storing them as
+            // "pre-break" would hand those stitched sessions the whole-break
+            // policy on restore (restore_backup_pool trusts the snapshot).
+            if let (Some(login), false, false) = (cur_login, keep_existing, g.in_break) {
                 let pool = g.session.as_mut().map(|s| s.take_backup_pool());
                 if let Some(pool) = pool {
                     g.pool_login = login;
