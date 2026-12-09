@@ -324,6 +324,8 @@ pub struct LiveSession {
     pub last_error: Option<String>,
     /// Test hook: main segments between these instants count as a stitched break.
     pub fake_break: Option<(Instant, Instant)>,
+    /// When this session was created (the entry hold's clock).
+    born: Instant,
 }
 
 impl LiveSession {
@@ -331,7 +333,7 @@ impl LiveSession {
         let mut main = Upstream::new(Way { player_type: tw.cfg.main_player_type.clone(), platform: tw.cfg.platform.clone() }, max_height);
         main.high = true;
         let backups = tw.cfg.backup.iter().map(|w| Upstream::new(w.clone(), max_height)).collect();
-        LiveSession { login: login.to_lowercase(), main, backups, timeline: Timeline::new(8), backup_at: 0, backup_ad_rotations: 0, backup_cycles: 0, backup_ad_streak: 0, starved_refreshes: 0, warm_backup: Vec::new(), pooled_backups: Vec::new(), was_breaking: false, last_error: None, fake_break: None }
+        LiveSession { login: login.to_lowercase(), main, backups, timeline: Timeline::new(8), backup_at: 0, backup_ad_rotations: 0, backup_cycles: 0, backup_ad_streak: 0, starved_refreshes: 0, warm_backup: Vec::new(), pooled_backups: Vec::new(), was_breaking: false, last_error: None, fake_break: None, born: Instant::now() }
     }
 
     /// Indices fetched every refresh: the top three ways by config order
@@ -395,6 +397,36 @@ impl LiveSession {
 
     /// Purely-ad batches needed on one way before rotating away from it.
     const BACKUP_AD_GRACE: usize = 3;
+
+    /// How long a session born into a break (nothing published yet) holds
+    /// the ads fallback off: the player stays in Loading (the traced
+    /// channel name) until the pod ends and clean content arrives, instead
+    /// of playing the pod from frame one. Fresh tokens resolved during a
+    /// break are stitched on every way, so no clean supply can exist
+    /// meanwhile; the bound (a maximal pod) still falls back to playing
+    /// rather than hanging on a perpetual pod.
+    const ENTRY_HOLD: Duration = Duration::from_secs(180);
+
+    fn entry_hold_active(&self) -> bool {
+        self.timeline.segments().is_empty() && self.born.elapsed() < Self::ENTRY_HOLD
+    }
+
+    /// A break just ended. Backup sessions resolved DURING it were stamped
+    /// stitched at issuance (every way, measured 2026-12-08): clean now the
+    /// pod is over, but the next pod would stitch them again while they
+    /// keep returning new segments (the stall re-resolve never fires).
+    /// Drop those URLs so the next fetch re-resolves them in clean time;
+    /// pre-break sessions keep theirs. Flags reset for the clean period.
+    fn on_break_end(&mut self) {
+        for b in &mut self.backups {
+            if b.url.is_some() && !b.resolved_before_break {
+                b.url = None;
+                b.last_new = None;
+                b.fetch_failures = 0;
+            }
+            b.resolved_before_break = false;
+        }
+    }
 
     fn on_backup_result(&mut self, breaking: bool, had_ad: bool, had_clean: bool) {
         if !breaking {
@@ -509,8 +541,12 @@ impl LiveSession {
                 }
             }
         } else if !breaking {
-            for b in &mut self.backups {
-                b.resolved_before_break = false;
+            if self.was_breaking {
+                self.on_break_end();
+            } else {
+                for b in &mut self.backups {
+                    b.resolved_before_break = false;
+                }
             }
         }
         self.was_breaking = breaking;
@@ -578,10 +614,15 @@ impl LiveSession {
         // once a breaking refresh appended no clean segment, a freeze
         // buys nothing — the retained pod head plays immediately instead
         // of ~6 s of still picture. (The counter still tracks depth.)
+        // Exception: that same born-into-a-break session has published
+        // nothing yet, so there is no picture to freeze — the entry hold
+        // (ENTRY_HOLD) keeps the fallback off and the player in Loading
+        // until the pod passes, instead of ads from frame one.
         let main_ads = main_new.iter().any(|s| s.is_ad(&live_title));
         if breaking && self.starved_refreshes == 0 && self.timeline.segments().is_empty() {
             self.starved_refreshes = 3;
         }
+        let entry_hold = self.entry_hold_active();
         // Arm from the PROSPECTIVE count: a breaking refresh whose batch
         // carries no clean segment arms fallback for THIS push (the counter
         // only increments after push, so reading it stale costs a refresh).
@@ -589,7 +630,7 @@ impl LiveSession {
         // through to ads in the same push), so arming here is prospective
         // only — push() gates on appended == 0.
         let batch_clean = backup_new.iter().any(|s| !s.is_ad(&live_title));
-        self.timeline.ads_fallback = self.starved_refreshes >= 1 || (breaking && main_ads && !batch_clean);
+        self.timeline.ads_fallback = !entry_hold && (self.starved_refreshes >= 1 || (breaking && main_ads && !batch_clean));
         let appended_clean = if let Some(e) = main_err {
             if backup_new.iter().any(|s| !s.is_ad(&live_title)) {
                 self.last_error = Some(format!("main: {e:#}"));
@@ -609,7 +650,8 @@ impl LiveSession {
         // No appended clean segment this breaking refresh: play main's ads
         // (pod head retained) rather than freeze. The pre-push assignment
         // above arms it for THIS push; this one keeps it armed next push.
-        self.timeline.ads_fallback = self.starved_refreshes >= 1;
+        // (Still held on a fresh entry: nothing published, nothing to freeze.)
+        self.timeline.ads_fallback = !entry_hold && self.starved_refreshes >= 1;
         Ok(())
     }
 
@@ -869,5 +911,51 @@ mod tests {
         // Clean backup or break end resets.
         assert_eq!(starved_update(3, true, true, true), 0);
         assert_eq!(starved_update(3, false, false, false), 0);
+    }
+
+    #[test]
+    fn entry_hold_only_while_nothing_published_and_fresh() {
+        let tw = crate::twitch::Twitch::new(Default::default(), None);
+        let mut s = super::LiveSession::new(&tw, "ch", 1080);
+        // Fresh session, nothing published: the hold is on.
+        assert!(s.entry_hold_active());
+        // Past the hold bound it expires even with nothing published (a
+        // perpetual pod falls back to playing instead of hanging).
+        s.born = std::time::Instant::now() - super::LiveSession::ENTRY_HOLD - std::time::Duration::from_secs(1);
+        assert!(!s.entry_hold_active());
+        // Once anything has been published the hold never applies again,
+        // however fresh the session is (mid-stream breaks keep the old
+        // freeze-vs-ads behaviour).
+        s.born = std::time::Instant::now();
+        let live = tw.cfg.live_title.clone();
+        s.timeline.push(
+            &[crate::hls::Segment { seq: 1, duration: 2.0, title: live.clone(), uri: "https://c/1.mp4".into(), map: None, program_date_time: None, discontinuity: false }],
+            &[],
+            &live,
+        );
+        assert!(!s.timeline.segments().is_empty());
+        assert!(!s.entry_hold_active());
+    }
+
+    #[test]
+    fn break_end_drops_only_break_born_backups() {
+        let tw = crate::twitch::Twitch::new(Default::default(), None);
+        let mut s = super::LiveSession::new(&tw, "ch", 1080);
+        // Way 0: resolved before the break (keeps its session).
+        s.backups[0].url = Some("pre-break".into());
+        s.backups[0].resolved_before_break = true;
+        // Way 1: resolved during the break (stitched at issuance: dropped).
+        s.backups[1].url = Some("break-born".into());
+        s.backups[1].last_new = Some(std::time::Instant::now());
+        s.backups[1].fetch_failures = 2;
+        // Way 2: never resolved (untouched).
+        s.on_break_end();
+        assert_eq!(s.backups[0].url.as_deref(), Some("pre-break"));
+        assert_eq!(s.backups[1].url, None);
+        assert!(s.backups[1].last_new.is_none());
+        assert_eq!(s.backups[1].fetch_failures, 0);
+        assert_eq!(s.backups[2].url, None);
+        // Flags reset for the clean period either way.
+        assert!(s.backups.iter().all(|b| !b.resolved_before_break));
     }
 }

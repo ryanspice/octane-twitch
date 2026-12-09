@@ -468,17 +468,34 @@ fn refresher(mut tw: Twitch, st: Arc<Mutex<State>>, wake: Arc<std::sync::Condvar
                         }
                     }
                 }
-                Ok(()) if after.main != before.main || after.backup != before.backup || after.ads_dropped != before.ads_dropped || after.repeats != before.repeats => log(&format!(
-                    "[{}]{} main={} backup={} ads={} starved={} breaks={} repeats={}",
-                    s.timeline.sketch(),
-                    if s.timeline.in_break() { " BREAK" } else { "" },
-                    after.main,
-                    after.backup,
-                    after.ads_dropped,
-                    after.starved,
-                    after.breaks,
-                    after.repeats
-                )),
+                Ok(()) if after.main != before.main || after.backup != before.backup || after.ads_dropped != before.ads_dropped || after.repeats != before.repeats => {
+                    log(&format!(
+                        "[{}]{} main={} backup={} ads={} starved={} breaks={} repeats={}",
+                        s.timeline.sketch(),
+                        if s.timeline.in_break() { " BREAK" } else { "" },
+                        after.main,
+                        after.backup,
+                        after.ads_dropped,
+                        after.starved,
+                        after.breaks,
+                        after.repeats
+                    ));
+                    // A starved break is playing ads: say what every polled
+                    // backup way last brought (throttled to the 1st, 11th, ...
+                    // starved refresh) so an "ads got through" report can be
+                    // diagnosed from app.log alone, without the tokened /status.
+                    let starved = s.starved_refreshes();
+                    if s.timeline.in_break() && starved >= 1 && starved % 10 == 1 {
+                        let ways: Vec<String> = s
+                            .backup_report()
+                            .iter()
+                            .map(|(way, _, warm, pre, ads, clean, err)| {
+                                format!("{way}[warm={warm} pre={pre} ads={ads} clean={clean} err={}]", err.as_deref().unwrap_or("-"))
+                            })
+                            .collect();
+                        log(&format!("starved break (refresh {starved}): last_error={:?} ways: {}", s.last_error, ways.join(" ")));
+                    }
+                }
                 Ok(()) => {}
             }
         }
