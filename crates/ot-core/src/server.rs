@@ -337,10 +337,14 @@ fn refresher(mut tw: Twitch, st: Arc<Mutex<State>>, wake: Arc<std::sync::Condvar
             let mut s = LiveSession::new(&tw, &login, max_height);
             // Same-login restart (1440p break down/up-switch): restore the
             // pre-break backup pool instead of resolving fresh mid-break.
+            // Clone (do not take): the pool must survive multiple restarts
+            // (down-switch then up-switch then down again) — taking it left
+            // every later restart pool-less.
             {
                 let mut g = st.lock().unwrap();
                 if g.pool_login == login.to_lowercase() && !g.backup_pool.is_empty() {
-                    s.restore_backup_pool(std::mem::take(&mut g.backup_pool));
+                    let pool = g.backup_pool.clone();
+                    s.restore_backup_pool(pool);
                 }
             }
             if let Some((from, len)) = fake_break {
@@ -396,14 +400,24 @@ fn refresher(mut tw: Twitch, st: Arc<Mutex<State>>, wake: Arc<std::sync::Condvar
             continue;
         }
         // Keep the backup pool fresh for a possible restart: snapshot
-        // resolved URLs/cursors while the session is published.
+        // resolved URLs/cursors while the session is published. NEVER
+        // overwrite a pooled session with one born after a same-login
+        // restart (its URLs are mid-break resolves, worthless as
+        // pre-break sessions): the pre-break pool survives until a
+        // different login (or a fresh non-break session) replaces it.
         {
             let mut g = st.lock().unwrap();
-            if let Some(s) = g.session.as_mut() {
-                let login = s.login.clone();
-                let pool = s.take_backup_pool();
-                g.pool_login = login;
-                g.backup_pool = pool;
+            let cur_login = g.session.as_ref().map(|s| s.login.clone());
+            let keep_existing = match &cur_login {
+                Some(l) => g.pool_login == *l && !g.backup_pool.is_empty(),
+                None => false,
+            };
+            if let (Some(login), false) = (cur_login, keep_existing) {
+                let pool = g.session.as_mut().map(|s| s.take_backup_pool());
+                if let Some(pool) = pool {
+                    g.pool_login = login;
+                    g.backup_pool = pool;
+                }
             }
         }
         // Refresh outside the lock (network), then publish.
