@@ -24,6 +24,7 @@ app folder (`crates/ot-core/src/prefs.rs`). Unknown or missing keys fall back to
 | Clear History | action | — | Empties Watch History after a confirmation. Past broadcasts still resume where you stopped. |
 | Mature Content Warning | On, Off | Off | When on, mature streams ask "Just one second..." first, once per channel. Twitch's age and region restrictions always apply. |
 | Remembered Quality | Auto, or the last quality picked | Auto | The quality new streams start at. OK forgets it. |
+| Loading Word | Channel Name, LOADING | Channel Name | While a stream loads, the traced wordmark spells the channel's name instead of the word LOADING. Videos and clips without a channel login still show LOADING. |
 | Ads Skipped Notice | On, Off | On | A short notice each time a commercial break is skipped. |
 | Start Dim | On, Off | On | On: a player opens with its info over a dimmed picture for a moment once the picture plays. Off: it opens on a clear picture and the first key shows its info. |
 | Keep Preview on Channel Page | On, Off | Off | A channel's page plays its live stream (or its newest video) in the preview box. On: the box stays in view beside the header while you browse the channel's videos. Off: the header covers it and only its sound goes on, as in Twitch's TV app. |

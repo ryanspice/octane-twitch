@@ -120,6 +120,25 @@ impl TextBackgrounds {
     }
 }
 
+/// What the traced loading wordmark spells while a stream loads
+/// (Settings › Loading Word): the channel's name (default) or the fixed
+/// LOADING word. When no channel login is known, LOADING is traced either way.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum LoadingWord {
+    #[default]
+    Channel,
+    Loading,
+}
+
+impl LoadingWord {
+    pub const ALL: &'static [Self] = &[Self::Channel, Self::Loading];
+
+    pub fn step(self, delta: isize) -> Self {
+        cycle(Self::ALL, self, delta)
+    }
+}
+
 /// Hiding the hero section at the top of the list screens (Settings › Minimal View): on, off, or
 /// following the theme (on in LG Minimal +) until changed explicitly.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -551,6 +570,9 @@ pub struct Prefs {
     pub preserve_secs: u32,
     /// Reduced motion: the loading wordmark is drawn complete and still, without tracing.
     pub reduced_motion: bool,
+    /// What the traced loading wordmark spells (Settings › Loading Word;
+    /// default: the channel name, falling back to LOADING).
+    pub loading_word: LoadingWord,
 
     // ---- Favorites ----
     pub favorites_live_row: bool,
@@ -601,6 +623,7 @@ impl Default for Prefs {
             overlay_start_ms: 5000,
             preserve_secs: 30,
             reduced_motion: false,
+            loading_word: LoadingWord::Channel,
 
             favorites_live_row: true,
             favorites_all_row: true,
@@ -679,6 +702,7 @@ impl Prefs {
             field!(overlay_start_ms);
             field!(preserve_secs);
             field!(reduced_motion);
+            field!(loading_word);
             field!(favorites_live_row);
             field!(favorites_all_row);
             p
@@ -960,6 +984,28 @@ mod tests {
         let loaded = Prefs::load(&dir);
         assert_eq!(loaded.overlay_start_ms, 5000);
         assert_eq!(loaded.preserve_secs, 30);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn loading_word_roundtrip_and_snap() {
+        // The channel name is traced by default; stepping cycles through both choices.
+        assert_eq!(Prefs::default().loading_word, LoadingWord::Channel);
+        assert_eq!(LoadingWord::Channel.step(1), LoadingWord::Loading);
+        assert_eq!(LoadingWord::Loading.step(1), LoadingWord::Channel);
+        assert_eq!(LoadingWord::Channel.step(-1), LoadingWord::Loading);
+
+        let dir = temp_dir("loading-word");
+        let mut p = Prefs::default();
+        p.loading_word = LoadingWord::Loading;
+        p.save(&dir).unwrap();
+        assert_eq!(Prefs::load(&dir).loading_word, LoadingWord::Loading);
+
+        // An unknown value falls back to the default without discarding the rest of the file.
+        fs::write(Prefs::path(&dir), r#"{"loading_word":"bogus","ads_notice":false}"#).unwrap();
+        let loaded = Prefs::load(&dir);
+        assert_eq!(loaded.loading_word, LoadingWord::Channel);
+        assert!(!loaded.ads_notice);
         let _ = fs::remove_dir_all(&dir);
     }
 }

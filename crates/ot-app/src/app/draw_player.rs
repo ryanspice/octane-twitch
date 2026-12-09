@@ -3,6 +3,22 @@
 use super::*;
 
 impl App {
+    /// The word the buffering trace spells: the channel's name when Settings › Loading Word says
+    /// so and a login is known, else LOADING. A video/clip's `id` is its video id/slug (never the
+    /// channel), so only its channel login counts; a live stream's login is its `id`.
+    pub(super) fn loading_word(&self) -> String {
+        if self.prefs.loading_word == LoadingWord::Channel {
+            if let Some(c) = &self.playing {
+                let raw = if matches!(c.kind, Kind::Video | Kind::Clip) { &c.login } else { &c.id };
+                let word = crate::ui::trace::sanitize_word(raw);
+                if !word.is_empty() {
+                    return word;
+                }
+            }
+        }
+        "LOADING".to_string()
+    }
+
     pub(super) fn draw_player(&mut self, g: &mut Gfx, t: &mut Text, img: &mut Images, player: &Player) {
         if self.playing.is_none() {
             return;
@@ -19,7 +35,8 @@ impl App {
             g.rect(vx + vw, vy, W - vx - vw, vh, rgba(0, 0, 0, 255));
         }
         // Buffering: the last decoded frame stays on the plane; after a short delay the traced
-        // LOADING wordmark (ui/trace.rs) fades in over it, and fades straight out on resume.
+        // wordmark (ui/trace.rs — the channel's name by default, Settings › Loading Word) fades
+        // in over it, and fades straight out on resume.
         if player.phase == Phase::Loading {
             if self.loading_since.is_none() {
                 self.loading_since = Some(Instant::now());
@@ -35,11 +52,13 @@ impl App {
                     let a = (((el.as_millis() - 250) as f32) / 120.0).min(1.0);
                     let cyc = el - Duration::from_millis(250);
                     let (cx, cy) = (vx + vw / 2.0, vy + vh / 2.0);
+                    let word = self.loading_word();
+                    let width = crate::ui::trace::word_width(&word, vw * 0.18).min(vw * 0.80);
                     if self.prefs.reduced_motion {
                         let (_, fg) = crate::ui::trace::theme_colors(g);
-                        crate::ui::trace::draw_static_word(g, "LOADING", cx, cy, vw * 0.18, fg, a);
+                        crate::ui::trace::draw_static_word(g, &word, cx, cy, width, fg, a);
                     } else {
-                        crate::ui::trace::draw_buffering_word(g, cx, cy, vw * 0.18, cyc, a);
+                        crate::ui::trace::draw_buffering_word(g, &word, cx, cy, width, cyc, a);
                     }
                 }
             }
@@ -48,11 +67,13 @@ impl App {
             if left > 0 {
                 let a = left as f32 / 180.0;
                 let (cx, cy) = (vx + vw / 2.0, vy + vh / 2.0);
+                let word = self.loading_word();
+                let width = crate::ui::trace::word_width(&word, vw * 0.18).min(vw * 0.80);
                 if self.prefs.reduced_motion {
                     let (_, fg) = crate::ui::trace::theme_colors(g);
-                    crate::ui::trace::draw_static_word(g, "LOADING", cx, cy, vw * 0.18, fg, a);
+                    crate::ui::trace::draw_static_word(g, &word, cx, cy, width, fg, a);
                 } else {
-                    crate::ui::trace::draw_buffering_word(g, cx, cy, vw * 0.18, cyc, a);
+                    crate::ui::trace::draw_buffering_word(g, &word, cx, cy, width, cyc, a);
                 }
             } else {
                 self.loading_fade = None;

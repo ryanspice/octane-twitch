@@ -6,7 +6,7 @@
 use crate::catalog::{self, Ask, Card, Catalog, Kind, Msg, Row};
 use crate::chat::{ChatPanel, Look};
 use crate::chatlayout::Rect;
-use crate::prefs::{Backgrounds, Language, MinimalView, PointsPos, Prefs, QualityPref, StartPage, TextBackgrounds, UiTheme};
+use crate::prefs::{Backgrounds, Language, LoadingWord, MinimalView, PointsPos, Prefs, QualityPref, StartPage, TextBackgrounds, UiTheme};
 use crate::watch::Watch;
 use crate::player::{Phase, Player};
 use crate::signin::{self, SignIn};
@@ -159,6 +159,7 @@ enum Set {
     BackgroundKeep,
     ResumeStream,
     ReducedMotion,
+    LoadingWord,
     Language,
     Mature,
     Quality,
@@ -176,7 +177,7 @@ enum Set {
     Updates,
     Version,
 }
-const SETTINGS: [Set; 29] = [
+const SETTINGS: [Set; 30] = [
     Set::Profile,
     Set::StartPage,
     Set::Accent,
@@ -190,6 +191,7 @@ const SETTINGS: [Set; 29] = [
     Set::BackgroundKeep,
     Set::ResumeStream,
     Set::ReducedMotion,
+    Set::LoadingWord,
     Set::Language,
     Set::WatchHistory,
     Set::ClearHistory,

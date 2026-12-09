@@ -99,6 +99,9 @@ impl App {
             Set::ReducedMotion if flip => {
                 self.prefs.reduced_motion = !self.prefs.reduced_motion;
             }
+            Set::LoadingWord if flip => {
+                self.prefs.loading_word = self.prefs.loading_word.step(if k == Key::Left { -1 } else { 1 });
+            }
             Set::Language if flip => {
                 self.prefs.language = self.prefs.language.step(if k == Key::Left { -1 } else { 1 });
                 self.apply_lang();
@@ -226,6 +229,10 @@ impl App {
                 (tr("Start Overlay"), value, tr("How long the controls and title stay when a video starts, in milliseconds. The overlay still shows for 5 seconds when you press a key.").into())
             }
             Set::ReducedMotion => (tr("Reduced Motion"), on(self.prefs.reduced_motion), tr("Show the loading wordmark complete and still, without tracing.").into()),
+            Set::LoadingWord => match self.prefs.loading_word {
+                LoadingWord::Channel => (tr("Loading Word"), tr("Channel Name").into(), tr("While a stream loads, trace the channel's name instead of the word LOADING.").into()),
+                LoadingWord::Loading => (tr("Loading Word"), tr("LOADING").into(), tr("While a stream loads, trace the word LOADING, whatever channel is loading.").into()),
+            },
             Set::PreserveStream => {
                 let secs = self.prefs.preserve_secs;
                 let value = if secs == 0 {
