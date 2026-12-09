@@ -336,17 +336,13 @@ impl LiveSession {
             return;
         }
         if had_ad {
-            self.backup_ad_streak += 1;
-            if self.backup_ad_streak < Self::BACKUP_AD_GRACE {
-                return; // give this session a few chances to flip clean
-            }
+            // Purely-ad batch: rotate NOW. With top-3 warm pooling the
+            // next way already has a live pre-break session; grace only
+            // burns break seconds on a provably stitched session.
             self.backup_ad_streak = 0;
             if self.backup_ad_rotations < self.backups.len().saturating_sub(1) {
                 self.backup_ad_rotations += 1;
             } else {
-                // Every way carried ads in this break. Parking on the last
-                // session froze the picture until the break ended; cycle
-                // again instead — each rotated way re-resolves fresh.
                 self.backup_ad_rotations = 0;
                 self.backup_cycles += 1;
             }
@@ -467,14 +463,15 @@ impl LiveSession {
                 }
             }
         }
-        // Break starting on a refresh whose fresh backup batch brought
-        // nothing clean: spend last refresh's warm clean segments now,
-        // falling back to this refresh's pooled warm segments.
+        // Break supply: prefer THIS refresh's pooled runners-up (already
+        // fetched, pre-break sessions) over last refresh's warm batch.
+        // The active way alone starved every captured break (backup=0)
+        // while pooled clean segments sat unused in warm_backup.
         if breaking && !backup_new.iter().any(|s| !s.is_ad(&live_title)) {
-            if !warm_prev.is_empty() {
-                backup_new = warm_prev;
-            } else if !pool_clean.is_empty() {
+            if !pool_clean.is_empty() {
                 backup_new = pool_clean;
+            } else if !warm_prev.is_empty() {
+                backup_new = warm_prev;
             }
         }
         // Break ended: next break re-warms from the top of the order.
@@ -633,11 +630,10 @@ mod tests {
         // Every rotated-to way must resolve fresh (no warm stitched session reuse).
         s.backups[1].url = Some("warm".into());
 
-        // Grace: a way gets BACKUP_AD_GRACE purely-ad batches before rotating.
+        // Immediate rotation on a purely-ad batch (top-3 pooling means the
+        // next way is already warm; grace only burned break seconds).
         for expected in 1..n {
-            for _ in 0..super::LiveSession::BACKUP_AD_GRACE {
-                s.on_backup_result(true, true, false);
-            }
+            s.on_backup_result(true, true, false);
             assert_eq!(s.backup_at, expected);
         }
         // Session kept: pre-break tokens survive rotation (fresh mid-break
@@ -645,15 +641,11 @@ mod tests {
         assert_eq!(s.backups[1].url.as_deref(), Some("warm"));
         // All ways carried ads: cycle again from the first way instead of
         // parking on the last session for the rest of the break.
-        for _ in 0..super::LiveSession::BACKUP_AD_GRACE {
-            s.on_backup_result(true, true, false);
-        }
+        s.on_backup_result(true, true, false);
         assert_eq!(s.backup_at, 0);
         assert_eq!(s.backup_cycles, 1);
         assert_eq!(s.backup_ad_rotations, 0);
-        for _ in 0..super::LiveSession::BACKUP_AD_GRACE {
-            s.on_backup_result(true, true, false);
-        }
+        s.on_backup_result(true, true, false);
         assert_eq!(s.backup_at, 1);
         assert_eq!(s.backup_ad_rotations, 1);
         // A mixed batch (ad + clean) never rotates and resets the streak.
