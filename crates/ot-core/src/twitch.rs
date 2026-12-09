@@ -106,22 +106,37 @@ impl Twitch {
         }
     }
 
+    /// The top `n` live streams (as GQL orders them). The streams connection
+    /// caps `first` at 30, so larger asks page through with cursors (live
+    /// rankings shift between pages, so logins are deduped keeping the first).
     pub fn top_streams(&self, n: u32) -> anyhow::Result<Vec<LiveStream>> {
-        let q = "query($n: Int) { streams(first: $n) { edges { node { title viewersCount broadcaster { login } game { name } } } } }";
-        let d = self.gql(q, json!({ "n": n }), true)?;
-        let edges = d["streams"]["edges"].as_array().context("streams.edges")?;
-        Ok(edges
-            .iter()
-            .map(|e| {
-                let n = &e["node"];
-                LiveStream {
-                    login: n["broadcaster"]["login"].as_str().unwrap_or_default().into(),
-                    viewers: n["viewersCount"].as_u64().unwrap_or(0),
-                    game: n["game"]["name"].as_str().unwrap_or_default().into(),
-                    title: n["title"].as_str().unwrap_or_default().into(),
+        let q = "query($n: Int, $after: Cursor) { streams(first: $n, after: $after) { pageInfo { hasNextPage endCursor } edges { node { title viewersCount broadcaster { login } game { name } } } } }";
+        let mut out: Vec<LiveStream> = Vec::new();
+        let mut after: Option<String> = None;
+        while (out.len() as u32) < n {
+            let want = (n - out.len() as u32).min(30);
+            let d = self.gql(q, json!({ "n": want, "after": after }), true)?;
+            let streams = &d["streams"];
+            let edges = streams["edges"].as_array().context("streams.edges")?;
+            for e in edges {
+                let node = &e["node"];
+                let s = LiveStream {
+                    login: node["broadcaster"]["login"].as_str().unwrap_or_default().into(),
+                    viewers: node["viewersCount"].as_u64().unwrap_or(0),
+                    game: node["game"]["name"].as_str().unwrap_or_default().into(),
+                    title: node["title"].as_str().unwrap_or_default().into(),
+                };
+                if !s.login.is_empty() && !out.iter().any(|o: &LiveStream| o.login.eq_ignore_ascii_case(&s.login)) {
+                    out.push(s);
                 }
-            })
-            .collect())
+            }
+            let page = &streams["pageInfo"];
+            match page["endCursor"].as_str().filter(|c| !c.is_empty()).filter(|_| page["hasNextPage"].as_bool() == Some(true)) {
+                Some(c) => after = Some(c.to_string()),
+                None => break,
+            }
+        }
+        Ok(out)
     }
 
     /// A live playback token as `player_type` / `platform`, asked as a guest (a signed-in token
