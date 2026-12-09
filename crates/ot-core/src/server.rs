@@ -355,7 +355,27 @@ fn refresher(mut tw: Twitch, st: Arc<Mutex<State>>, wake: Arc<std::sync::Condvar
             s.main.fake_stuck = fake_stuck.map(|(from, len)| (now + from, now + from + len));
             s.main.fake_error = fake_error.map(|at| now + at);
             s.timeline.allow_repeats = allow_repeats;
-            match s.refresh(&tw) {
+            // Bounded retry of the FIRST refresh: a transient GQL/usher
+            // reset (connection reset by peer) must not end playback —
+            // retry the same session up to 3 times with backoff before
+            // declaring failure. True offline strings fail fast below.
+            let init_result = {
+                let mut attempt = 0u32;
+                loop {
+                    match s.refresh(&tw) {
+                        Ok(()) => break Ok(()),
+                        Err(e) => {
+                            attempt += 1;
+                            if attempt >= 3 || is_offline(&e) {
+                                break Err(e);
+                            }
+                            log(&format!("session {login}: init refresh attempt {attempt} failed ({e:#}); retrying"));
+                            std::thread::sleep(Duration::from_millis(400 * attempt as u64));
+                        }
+                    }
+                }
+            };
+            match init_result {
                 Ok(()) => {
                     log(&format!("session {login}: main {} {}, backup {}, [{}]", s.main.way.player_type, s.main.quality, s.backup_quality(), s.timeline.sketch()));
                     let mut g = st.lock().unwrap();
