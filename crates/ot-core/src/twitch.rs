@@ -70,8 +70,11 @@ impl Twitch {
     }
 
     /// Playback lookups are read-only even though GQL uses POST. Replay once if the peer disconnects.
+    /// Guest playback tokens use a fresh random `Device-Id` so Twitch cannot link anonymous
+    /// backup sessions to the signed-in account's `self.device_id` (which watch-time reports as logged in).
     pub(crate) fn playback_gql(&self, query: &str, variables: Value, as_guest: bool) -> anyhow::Result<Value> {
-        let (req, body) = self.gql_request(query, variables, as_guest);
+        let dev = if as_guest { Some(random_id(32)) } else { None };
+        let (req, body) = self.gql_request_with_device(query, variables, as_guest, dev.as_deref().unwrap_or(&self.device_id));
         let response = match req.clone().send_string(&body) {
             Err(e) if is_disconnect(&e) => req.send_string(&body),
             result => result,
@@ -80,11 +83,15 @@ impl Twitch {
     }
 
     fn gql_request(&self, query: &str, variables: Value, as_guest: bool) -> (ureq::Request, String) {
+        self.gql_request_with_device(query, variables, as_guest, &self.device_id)
+    }
+
+    fn gql_request_with_device(&self, query: &str, variables: Value, as_guest: bool, device_id: &str) -> (ureq::Request, String) {
         let mut req = self
             .agent
             .post(GQL_URL)
             .set("Client-ID", &self.cfg.client_id)
-            .set("Device-Id", &self.device_id)
+            .set("Device-Id", device_id)
             .set("Content-Type", "text/plain;charset=UTF-8");
         let auth;
         if let (false, Some(t)) = (as_guest, &self.auth) {

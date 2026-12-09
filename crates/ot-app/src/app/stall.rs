@@ -194,9 +194,9 @@ impl App {
                     && player.last_pos_at.is_some_and(|p| p.elapsed() < Duration::from_secs(3));
                 let over = if self.stalls.saw_break {
                     // Bounded: an empty-batch in_break latch cannot pin
-                    // 1080p forever (90s cap), and restore needs the
-                    // picture actually moving.
-                    (!player.in_break() && advancing) || t.elapsed() >= Duration::from_secs(90)
+                    // 1080p forever (240s cap — normal pods run 2-3 min), and
+                    // restore needs the picture actually moving.
+                    (!player.in_break() && advancing) || t.elapsed() >= Duration::from_secs(240)
                 } else {
                     t.elapsed() >= Duration::from_secs(10)
                         && !player.in_break()

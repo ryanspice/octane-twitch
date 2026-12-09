@@ -673,9 +673,20 @@ impl LiveSession {
     }
 
     /// Snapshot the backup pool for a same-login restart (1440p down-switch):
-    /// resolved URLs + cursors survive; the way list itself is config-fixed.
+    /// clean resolved URLs + cursors survive; ways already returning ads are
+    /// dropped so they re-resolve fresh instead of locking in stitched.
     pub fn take_backup_pool(&mut self) -> Vec<(Way, Option<String>, Cursor)> {
-        self.backups.iter().map(|b| (b.way.clone(), b.url.clone(), b.cursor.clone())).collect()
+        self.backups
+            .iter()
+            .map(|b| {
+                let keep = b.last_batch_ads == 0;
+                (
+                    b.way.clone(),
+                    if keep { b.url.clone() } else { None },
+                    if keep { b.cursor.clone() } else { Cursor::default() },
+                )
+            })
+            .collect()
     }
 
     /// Restore pooled backup sessions (same login only; caller checks).
