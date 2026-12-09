@@ -163,6 +163,7 @@ pub(super) static ES_ES: &[(&str, &str)] = &[
     ("Live channels", "Canales en directo"),
     ("Live channels we think you'll like", "Canales en directo que creemos que te gustarán"),
     ("Live channels you follow", "Canales en directo que sigues"),
+    ("Live in games you follow", "En directo en juegos que sigues"),
     ("Live now", "En directo"),
     ("Live {0}", "En directo {0}"),
     ("Loading Word", "Palabra de carga"),

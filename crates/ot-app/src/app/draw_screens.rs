@@ -379,6 +379,7 @@ impl App {
                     "Live channels you follow" => tr("Live channels you follow"),
                     "Live channels we think you'll like" => tr("Live channels we think you'll like"),
                     "Categories we think you'll like" => tr("Categories we think you'll like"),
+                    "Live in games you follow" => tr("Live in games you follow"),
                     "Live Followed Channels" => tr("Live Followed Channels"),
                     "Followed Offline Channels" => tr("Followed Offline Channels"),
                     "Past Broadcasts" => tr("Past Broadcasts"),

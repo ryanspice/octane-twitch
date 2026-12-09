@@ -644,6 +644,7 @@ fn home(tw: &Twitch) -> anyhow::Result<Vec<Row>> {
     // row below: those channels are already reachable from the first row and
     // the Following page, and the second row is for finding new stuff.
     let mut followed: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut followed_all: Vec<ot_core::follow::FollowedChannel> = Vec::new();
     if tw.auth.is_some() {
         match ot_core::follow::followed_all(tw) {
             Ok(all) => {
@@ -657,6 +658,7 @@ fn home(tw: &Twitch) -> anyhow::Result<Vec<Row>> {
                 if !live.is_empty() {
                     rows.push(Row { title: "Live channels you follow".into(), cards: live });
                 }
+                followed_all = all;
             }
             Err(e) => crate::log(&format!("catalog: followed: {e:#}")),
         }
@@ -674,7 +676,71 @@ fn home(tw: &Twitch) -> anyhow::Result<Vec<Row>> {
         title: "Categories we think you'll like".into(),
         cards: cats.iter().map(category_card).collect(),
     });
+    // The algorithmic row under Categories: new channels in the games the
+    // account's live follows are playing (see for_you_row).
+    if let Some(row) = for_you_row(tw, &followed_all, &followed) {
+        rows.push(row);
+    }
     Ok(rows)
+}
+
+/// The games the account's live follows are playing, most-followed first
+/// (ties: most total viewers, then name), capped at three: the seed games
+/// for the algorithmic row under Categories. Offline follows carry no
+/// game here (Helix's followed-channels list has none to give).
+fn for_you_games(all: &[ot_core::follow::FollowedChannel]) -> Vec<String> {
+    let mut by_game: std::collections::HashMap<&str, (usize, u64)> = std::collections::HashMap::new();
+    for c in all {
+        if c.live && !c.game.is_empty() {
+            let e = by_game.entry(c.game.as_str()).or_default();
+            e.0 += 1;
+            e.1 += c.viewers;
+        }
+    }
+    let mut games: Vec<(&str, usize, u64)> = by_game.into_iter().map(|(g, (n, v))| (g, n, v)).collect();
+    games.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| b.2.cmp(&a.2)).then_with(|| a.0.cmp(b.0)));
+    games.truncate(3);
+    games.into_iter().map(|(g, _, _)| g.to_string()).collect()
+}
+
+/// Merge per-game candidate pools into the algorithmic row: nobody
+/// followed, no login twice, most viewers first, at most 24 cards.
+fn merge_for_you(candidates: Vec<LiveStream>, followed: &std::collections::HashSet<String>) -> Vec<Card> {
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut pool: Vec<LiveStream> = candidates
+        .into_iter()
+        .filter(|s| {
+            let key = s.login.to_lowercase();
+            !key.is_empty() && !followed.contains(&key) && seen.insert(key)
+        })
+        .collect();
+    pool.sort_by(|a, b| b.viewers.cmp(&a.viewers).then_with(|| a.login.cmp(&b.login)));
+    pool.truncate(24);
+    pool.iter().map(stream_card).collect()
+}
+
+/// The algorithmic row under Categories: the top live channels in the
+/// games the account's live follows are playing, excluding everyone
+/// followed. Absent when there is nothing to seed it from (signed out,
+/// no live follows) or no candidate survives the filter.
+fn for_you_row(tw: &Twitch, all: &[ot_core::follow::FollowedChannel], followed: &std::collections::HashSet<String>) -> Option<Row> {
+    let games = for_you_games(all);
+    if games.is_empty() {
+        return None;
+    }
+    let mut candidates = Vec::new();
+    for g in &games {
+        match ot_core::browse::category_streams(tw, g, 24) {
+            Ok(v) => candidates.extend(v),
+            Err(e) => crate::log(&format!("catalog: for_you {g}: {e:#}")),
+        }
+    }
+    let cards = merge_for_you(candidates, followed);
+    if cards.is_empty() {
+        None
+    } else {
+        Some(Row { title: "Live in games you follow".into(), cards })
+    }
 }
 
 /// A channel page's rows as Twitch has them (bolli api/channel.ts shelves, in its order and words).
@@ -771,4 +837,58 @@ fn current_recording_unavailable(tw: &Twitch, login: &str, id: &str, failure: ot
     ot_core::vod::live_info(tw, login).ok().flatten()
         .and_then(|live| live.archive)
         .is_some_and(|archive| archive.id == id)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn followed(login: &str, live: bool, viewers: u64, game: &str) -> ot_core::follow::FollowedChannel {
+        ot_core::follow::FollowedChannel {
+            id: login.to_string(),
+            login: login.to_string(),
+            display_name: login.to_string(),
+            followed_at: String::new(),
+            live,
+            viewers,
+            game: game.to_string(),
+            title: String::new(),
+            started_at: None,
+        }
+    }
+
+    fn stream(login: &str, viewers: u64) -> LiveStream {
+        LiveStream { login: login.to_string(), viewers, game: "G".to_string(), title: "t".to_string() }
+    }
+
+    #[test]
+    fn for_you_games_rank_by_follow_count_then_viewers() {
+        let all = vec![
+            followed("a", true, 100, "Fortnite"),
+            followed("b", true, 50, "Fortnite"),
+            followed("c", true, 900, "Dota 2"),
+            followed("d", false, 0, "Fortnite"), // offline: no game signal
+            followed("e", true, 0, ""),          // live but gameless: skipped
+        ];
+        assert_eq!(for_you_games(&all), vec!["Fortnite".to_string(), "Dota 2".to_string()]);
+        assert!(for_you_games(&[]).is_empty());
+    }
+
+    #[test]
+    fn merge_for_you_excludes_followed_dedupes_and_ranks() {
+        let followed_set: std::collections::HashSet<String> = ["FOLLOWED".to_lowercase()].into_iter().collect();
+        let candidates = vec![
+            stream("small", 10),
+            stream("followed", 9999), // followed (any case): out despite viewers
+            stream("big", 500),
+            stream("SMALL", 20), // duplicate login: first occurrence kept
+            stream("", 9999),    // no login: out
+        ];
+        let cards = merge_for_you(candidates, &followed_set);
+        let logins: Vec<&str> = cards.iter().map(|c| c.id.as_str()).collect();
+        assert_eq!(logins, vec!["big", "small"]);
+        // Caps at 24.
+        let many: Vec<LiveStream> = (0..30).map(|i| stream(&format!("ch{i}"), i)).collect();
+        assert_eq!(merge_for_you(many, &std::collections::HashSet::new()).len(), 24);
+    }
 }
