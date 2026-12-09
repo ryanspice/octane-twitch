@@ -156,6 +156,8 @@ enum Set {
     MinimalView,
     StartOverlay,
     PreserveStream,
+    BackgroundKeep,
+    ResumeStream,
     ReducedMotion,
     Language,
     Mature,
@@ -174,7 +176,7 @@ enum Set {
     Updates,
     Version,
 }
-const SETTINGS: [Set; 27] = [
+const SETTINGS: [Set; 29] = [
     Set::Profile,
     Set::StartPage,
     Set::Accent,
@@ -185,6 +187,8 @@ const SETTINGS: [Set; 27] = [
     Set::MinimalView,
     Set::StartOverlay,
     Set::PreserveStream,
+    Set::BackgroundKeep,
+    Set::ResumeStream,
     Set::ReducedMotion,
     Set::Language,
     Set::WatchHistory,
@@ -521,6 +525,9 @@ pub struct App {
     pp_focus: usize,
     /// A stream kept loaded (paused) after leaving the player, within its preservation window.
     preserved: Option<Preserved>,
+    /// The stream that was playing when Octane last closed, to return to on startup
+    /// (Settings › Resume Last Stream); kept in `last-stream.json`.
+    last_stream: Option<ot_core::laststream::LastStream>,
     /// Buffering wordmark state: when the current loading stretch began, and the fade-out
     /// (start instant, cycle time frozen at resume) once playback resumes.
     loading_since: Option<Instant>,
@@ -730,6 +737,7 @@ impl App {
             cat_back_focus: false,
             pp_focus: 0,
             preserved: None,
+            last_stream: ot_core::laststream::LastStream::load(data_dir),
             loading_since: None,
             loading_fade: None,
             text: String::new(),
@@ -1140,6 +1148,7 @@ impl App {
             Act::WatchLive => {
                 if let Some(c) = self.playing.as_ref().filter(|c| c.kind == Kind::Video && !c.login.is_empty()) {
                     let card = Card { kind: Kind::Stream, id: c.login.clone(), login: c.login.clone(), title: c.title.clone(), ..Default::default() };
+                    self.record_last_stream(&card);
                     self.play_live(&card.id, player, catalog);
                     self.playing = Some(card);
                     self.screen = Screen::Player;
@@ -1148,6 +1157,7 @@ impl App {
             }
             Act::Again | Act::Reload => {
                 if let Some(mut c) = self.playing.clone() {
+                    self.record_last_stream(&c);
                     if c.kind == Kind::Stream {
                         self.play_live(&c.id, player, catalog);
                         self.screen = Screen::Player;
@@ -1383,6 +1393,9 @@ impl App {
     /// Leaving the player: keep the feed loaded (paused) for the preservation window so going
     /// straight back in resumes without reloading the stream; otherwise stop it for real.
     pub(super) fn stop_or_preserve(&mut self, player: &mut Player) {
+        // Leaving the player on purpose: the next launch starts on the Start Page, not back
+        // in this stream. (Reopening it within the preservation window records it again.)
+        self.clear_last_stream();
         let secs = self.prefs.preserve_secs;
         let keep = secs > 0 && self.playing.as_ref().is_some_and(|c| matches!(c.kind, Kind::Stream | Kind::Video | Kind::Clip));
         if keep {
@@ -1410,7 +1423,8 @@ impl App {
     /// reduced motion is on), at the caller's fade alpha.
     pub fn draw_splash(&mut self, g: &mut Gfx, elapsed: Duration, alpha: f32) {
         if self.prefs.reduced_motion {
-            crate::ui::trace::draw_static_word(g, "TWITCH", W / 2.0, H / 2.0, W * 0.30, crate::ui::trace::SOFT_WHITE, alpha);
+            let (_, fg) = crate::ui::trace::theme_colors(g);
+            crate::ui::trace::draw_static_word(g, "TWITCH", W / 2.0, H / 2.0, W * 0.30, fg, alpha);
         } else {
             crate::ui::trace::draw_startup_word(g, W / 2.0, H / 2.0, W * 0.30, elapsed, alpha);
         }
@@ -1425,7 +1439,7 @@ impl App {
         self.toast = Some(Toast { text: s.to_string(), until: Instant::now() + Duration::from_secs(4) });
     }
 
-    pub fn enter_background(&mut self, player: &Player) {
+    pub fn enter_background(&mut self, player: &mut Player) {
         self.clear_held_key();
         self.stalls.wd.reset_for_channel();
         if let Some(watch) = &self.watch {
@@ -1437,6 +1451,7 @@ impl App {
         if self.playing.is_some() && player.phase == Phase::Playing {
             self.keep_position(player);
         }
+        player.enter_background(self.prefs.background_keep_secs);
     }
 
     /// A live chat worker may still be receiving lines. Keep its bounded history up to date.

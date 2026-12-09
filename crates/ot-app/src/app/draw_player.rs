@@ -36,7 +36,8 @@ impl App {
                     let cyc = el - Duration::from_millis(250);
                     let (cx, cy) = (vx + vw / 2.0, vy + vh / 2.0);
                     if self.prefs.reduced_motion {
-                        crate::ui::trace::draw_static_word(g, "LOADING", cx, cy, vw * 0.18, crate::ui::trace::SOFT_WHITE, a);
+                        let (_, fg) = crate::ui::trace::theme_colors(g);
+                        crate::ui::trace::draw_static_word(g, "LOADING", cx, cy, vw * 0.18, fg, a);
                     } else {
                         crate::ui::trace::draw_buffering_word(g, cx, cy, vw * 0.18, cyc, a);
                     }
@@ -48,7 +49,8 @@ impl App {
                 let a = left as f32 / 180.0;
                 let (cx, cy) = (vx + vw / 2.0, vy + vh / 2.0);
                 if self.prefs.reduced_motion {
-                    crate::ui::trace::draw_static_word(g, "LOADING", cx, cy, vw * 0.18, crate::ui::trace::SOFT_WHITE, a);
+                    let (_, fg) = crate::ui::trace::theme_colors(g);
+                    crate::ui::trace::draw_static_word(g, "LOADING", cx, cy, vw * 0.18, fg, a);
                 } else {
                     crate::ui::trace::draw_buffering_word(g, cx, cy, vw * 0.18, cyc, a);
                 }

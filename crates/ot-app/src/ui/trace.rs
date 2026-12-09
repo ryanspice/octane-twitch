@@ -10,10 +10,17 @@
 use super::gfx::{alpha, Color, Gfx};
 use std::time::Duration;
 
-/// Twitch violet, the trace's starting colour.
+/// Twitch violet, the trace's starting colour (Original theme fallback).
 pub const VIOLET: Color = 0xff91_46ff;
-/// Soft white-lavender, the completed wordmark's colour.
+/// Soft white-lavender, the completed wordmark's colour (theme fg fallback).
 pub const SOFT_WHITE: Color = 0xfff1_eaff;
+
+/// Theme colours for a trace: start = theme accent, end = theme foreground.
+/// The Gfx carries both (set from prefs accent), so LG Minimal/LG Minimal +/
+/// Original all tint the ident and LOADING alike instead of always violet.
+pub fn theme_colors(g: &Gfx) -> (Color, Color) {
+    (g.theme_acc, g.theme_fg)
+}
 
 /// Glyph box: width x height in drawing units (y down).
 const GW: f32 = 100.0;
@@ -132,13 +139,15 @@ pub fn draw_static_word(g: &mut Gfx, word: &str, cx: f32, cy: f32, target_w: f32
 }
 
 /// Startup ident timing: letters trace sequentially (100 ms stagger, 900 ms each — the word is
-/// complete at 1,400 ms for TWITCH) while the stroke transitions violet to soft white over the
-/// last 500 ms of the trace. The caller holds the completed word until ready, then fades `alpha`.
+/// complete at 1,400 ms for TWITCH) while the stroke transitions from the theme accent to the
+/// theme foreground over the last 500 ms of the trace. The caller holds the completed word
+/// until ready, then fades `alpha`.
 pub fn draw_startup_word(g: &mut Gfx, cx: f32, cy: f32, target_w: f32, elapsed: Duration, alpha: f32) {
     let word = "TWITCH";
     let t = elapsed.as_millis() as f64;
     let progresses: Vec<f64> = word.chars().enumerate().map(|(i, _)| ((t - i as f64 * 100.0) / 900.0).clamp(0.0, 1.0)).collect();
-    let col = mix(VIOLET, SOFT_WHITE, ((t - 900.0) / 500.0) as f32);
+    let (from, to) = theme_colors(g);
+    let col = mix(from, to, ((t - 900.0) / 500.0) as f32);
     draw_progress(g, word, cx, cy, target_w, &progresses, col, alpha);
 }
 
@@ -159,7 +168,8 @@ pub fn draw_buffering_word(g: &mut Gfx, cx: f32, cy: f32, target_w: f32, cycle: 
             trace * (1.0 - erase)
         })
         .collect();
-    let col = mix(VIOLET, SOFT_WHITE, ((t - 700.0) / 500.0) as f32);
+    let (from, to) = theme_colors(g);
+    let col = mix(from, to, ((t - 700.0) / 500.0) as f32);
     let edge = (t / 150.0).min(1.0) * if t > 2400.0 { ((2600.0 - t) / 200.0).clamp(0.0, 1.0) } else { 1.0 };
     draw_progress(g, word, cx, cy, target_w, &progresses, col, alpha * edge as f32);
 }
