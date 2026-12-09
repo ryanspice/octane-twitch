@@ -81,6 +81,14 @@ pub struct Upstream {
     pub codec_flipped: bool,
     /// This session was resolved before the current break (kept whole-break).
     pub(crate) resolved_before_break: bool,
+    /// Consecutive transient fetch errors. A slow GET must not throw a
+    /// warm pre-break session away (a mid-break resolve is stitched); the
+    /// URL is only dropped after repeated failures (expired/moved edge).
+    fetch_failures: u8,
+    /// Last fetched batch (ads, clean) and why the last fetch failed, for /status.
+    pub last_batch_ads: usize,
+    pub last_batch_clean: usize,
+    pub last_fetch_err: Option<String>,
     /// Test hook (issue 1): between these instants the media playlist stays as it was when they began, as a Twitch
     /// edge that stops moving; at this instant one fetch fails, as the network does.
     pub fake_stuck: Option<(Instant, Instant)>,
@@ -104,6 +112,10 @@ impl Upstream {
             playing_high: false,
             codec_flipped: false,
             resolved_before_break: false,
+            fetch_failures: 0,
+            last_batch_ads: 0,
+            last_batch_clean: 0,
+            last_fetch_err: None,
             fake_stuck: None,
             stuck_text: None,
             fake_error: None,
@@ -115,6 +127,11 @@ impl Upstream {
     }
 
     pub fn resolve(&mut self, tw: &Twitch, login: &str) -> anyhow::Result<()> {
+        // A new usher session: whatever age the previous token had, this
+        // one was resolved now (mid-break when the break is running), so it
+        // must not inherit the pre-break whole-break policy.
+        self.resolved_before_break = false;
+        self.fetch_failures = 0;
         // (the signed-in viewer's list for Twitch's 1440p, asked at the same time: bolli session.ts HighList)
         let high = self.high && tw.auth.is_some();
         let way = self.way.clone();
@@ -245,15 +262,27 @@ impl Upstream {
         let text = match self.stuck_text.clone().map(Ok).unwrap_or_else(|| get) {
             Ok(t) => t,
             Err(e) => {
-                self.url = None; // re-resolve next time (expired URL, moved edge)
+                // A short-budget timeout (the backup agent is 0.9 s/1.5 s)
+                // is not an expired URL: keeping the warm session and
+                // retrying it next refresh preserves the only pre-break
+                // token. Re-resolving here would draw a fresh stitched one.
+                self.fetch_failures = self.fetch_failures.saturating_add(1);
+                self.last_fetch_err = Some(format!("{e:#}"));
+                if self.fetch_failures >= 3 {
+                    self.url = None; // repeated failure: expired or moved edge
+                }
                 return Err(e);
             }
         };
+        self.fetch_failures = 0;
+        self.last_fetch_err = None;
         if stuck && self.stuck_text.is_none() {
             self.stuck_text = Some(text.clone());
         }
         let p = hls::parse_media(&text, &url, &tw.cfg.ad_class);
         let new = self.cursor.select(p.segments);
+        self.last_batch_ads = new.iter().filter(|s| s.is_ad(&tw.cfg.live_title)).count();
+        self.last_batch_clean = new.len() - self.last_batch_ads;
         if p.ended && new.is_empty() {
             // Stream ended normally (#EXT-X-ENDLIST): re-resolve on the next refresh instead of waiting STALL.
             self.url = None;
@@ -303,6 +332,51 @@ impl LiveSession {
         main.high = true;
         let backups = tw.cfg.backup.iter().map(|w| Upstream::new(w.clone(), max_height)).collect();
         LiveSession { login: login.to_lowercase(), main, backups, timeline: Timeline::new(8), backup_at: 0, backup_ad_rotations: 0, backup_cycles: 0, backup_ad_streak: 0, starved_refreshes: 0, warm_backup: Vec::new(), pooled_backups: Vec::new(), was_breaking: false, last_error: None, fake_break: None }
+    }
+
+    /// Indices fetched every refresh: the top three ways by config order
+    /// (the warm pool) PLUS the active way, which may have rotated past
+    /// them. Polling only the top three left a rotated-to way unfetched:
+    /// its URL was never refreshed, so the active session could only
+    /// starve until rotation came back around.
+    fn poll_indices(&self) -> Vec<usize> {
+        let n = self.backups.len();
+        let mut v: Vec<usize> = (0..n.min(3)).collect();
+        if n > 0 {
+            let active = self.backup_at % n;
+            if !v.contains(&active) {
+                v.push(active);
+            }
+        }
+        v.sort_unstable();
+        v
+    }
+
+    /// The clean supply of ONE way for this push: the active way's batch
+    /// first (freshest edge), then the other polled ways in config order,
+    /// then last refresh's warm batch. One way at a time on purpose: ways
+    /// carry different resolutions/maps, and interleaving them would switch
+    /// the decoder's picture several times inside one push.
+    fn warm_supply(
+        active: &[Segment],
+        pooled: &[(usize, Vec<Segment>)],
+        prev: &[Segment],
+        live_title: &str,
+    ) -> Vec<Segment> {
+        let clean = |b: &[Segment]| -> Vec<Segment> { b.iter().filter(|s| !s.is_ad(live_title) && !s.uri.is_empty()).cloned().collect() };
+        let a = clean(active);
+        if !a.is_empty() {
+            return a;
+        }
+        let mut ways: Vec<&(usize, Vec<Segment>)> = pooled.iter().collect();
+        ways.sort_by_key(|(i, _)| *i);
+        for (_, b) in ways {
+            let c = clean(b);
+            if !c.is_empty() {
+                return c;
+            }
+        }
+        clean(prev)
     }
 
     fn rotate_backup(&mut self) {
@@ -359,33 +433,26 @@ impl LiveSession {
         // not stall-re-resolve inside a break: peek at main first (cheap
         // when its URL is warm), then fetch both with the right policy.
         let breaking_peek = self.timeline.in_break();
-        // Mark pre-break sessions ONLY at the moment a break first becomes
-        // observable (transition false->true): sessions resolved before
-        // that instant keep the whole-break policy; sessions born during
-        // the break stay break-born (45s stall) and are never promoted by
-        // later refreshes (K2 F4: promotion inferred the wrong origin).
-        if breaking_peek && !self.was_breaking {
-            for b in &mut self.backups {
-                if b.url.is_some() {
-                    b.resolved_before_break = true;
-                }
-            }
-        }
-        self.was_breaking = breaking_peek;
-        // Warm pool: poll the ACTIVE way plus two runners-up in parallel
-        // (top-3 by config order), so at break start three pre-break
-        // sessions exist. All fetches are media-playlist GETs on warm URLs
-        // (no resolves mid-break except stall/error paths).
-        let top: Vec<usize> = (0..self.backups.len().min(3)).collect();
+        // Which sessions were already resolved BEFORE this fetch: a session
+        // born during this very refresh (or restored from a pool) is judged
+        // by this, so a break-born way cannot be promoted to pre-break on
+        // the next refresh (K2 F4 kept happening through the late edge).
+        let pre_warm: Vec<bool> = self.backups.iter().map(|b| b.url.is_some()).collect();
+        // Warm pool: poll the ACTIVE way plus the top three by config order
+        // in parallel, so at break start several pre-break sessions exist.
+        // All fetches are media-playlist GETs on warm URLs (no resolves
+        // mid-break except stall/error paths).
+        let poll = self.poll_indices();
         let login2 = login.clone();
         let (main_r, backup_results) = {
             let main = &mut self.main;
             let backups = &mut self.backups;
             std::thread::scope(|sc| {
-                // Split the top slice so each spawn owns a disjoint &mut.
-                let (head, _tail) = backups.split_at_mut(top.len());
-                let mut handles = Vec::with_capacity(head.len());
-                for (idx, b) in head.iter_mut().enumerate() {
+                let mut handles = Vec::with_capacity(poll.len());
+                for (idx, b) in backups.iter_mut().enumerate() {
+                    if !poll.contains(&idx) {
+                        continue;
+                    }
                     let login_ref = &login2;
                     handles.push((idx, sc.spawn(move || b.fetch_new_breaking(tw, login_ref, breaking_peek))));
                 }
@@ -396,9 +463,18 @@ impl LiveSession {
                 (m, results)
             })
         };
-        let mut backup_results_iter = backup_results.into_iter();
-        let backup_r = backup_results_iter.by_ref().find(|(idx, _)| Some(*idx) == bi).map(|(_, r)| r);
-        let pooled_rest: Vec<(usize, anyhow::Result<Vec<Segment>>)> = backup_results_iter.collect();
+        // Split the active way's result from every other polled way: the
+        // runners-up are the supply of last resort, and a `find` would drop
+        // the ones ordered before the active way.
+        let mut backup_r = None;
+        let mut pooled_rest: Vec<(usize, anyhow::Result<Vec<Segment>>)> = Vec::new();
+        for (idx, r) in backup_results {
+            if Some(idx) == bi {
+                backup_r = Some(r);
+            } else {
+                pooled_rest.push((idx, r));
+            }
+        }
         let (mut main_new, main_err) = match main_r {
             Ok(m) => (m, None),
             Err(e) => {
@@ -420,30 +496,41 @@ impl LiveSession {
             }
         }
         let breaking = breaking_peek || self.main_breaking(&main_new, &live_title);
-        if !breaking {
+        // Pre-break marking at the first observable breaking refresh: a way
+        // that existed BEFORE this fetch (a surviving session, or one
+        // restored from the pre-break pool) keeps the whole-break policy.
+        // A way resolved during this refresh is break-born, and `was_breaking`
+        // keeps it so on later refreshes (K2 F4: promotion through a late
+        // false->true edge kept mid-break stitched sessions all break).
+        if breaking && !self.was_breaking {
+            for (i, b) in self.backups.iter_mut().enumerate() {
+                if pre_warm.get(i).copied().unwrap_or(false) {
+                    b.resolved_before_break = true;
+                }
+            }
+        } else if !breaking {
             for b in &mut self.backups {
                 b.resolved_before_break = false;
             }
         }
+        self.was_breaking = breaking;
         // Take the warm batch BEFORE this refresh's fetch overwrites it:
         // the spend below needs last refresh's segments, not this one's.
         let warm_prev = std::mem::take(&mut self.warm_backup);
         // Warm-pool results (top ways): keep runners-up warm; splice pool
-        // for a break-start spend. Active way result handled below.
-        let mut pool_clean: Vec<Segment> = Vec::new();
-        for (_idx, r) in &pooled_rest {
+        // for a break-start spend. Each way stays its own batch so the
+        // supply picked below never interleaves two qualities. Active way
+        // result handled below.
+        let mut pool_batches: Vec<(usize, Vec<Segment>)> = Vec::new();
+        for (idx, r) in &pooled_rest {
             match r {
-                Ok(b) => {
-                    pool_clean.extend(b.iter().filter(|s| !s.is_ad(&live_title)).cloned());
-                }
+                Ok(b) => pool_batches.push((*idx, b.clone())),
                 Err(e) => {
                     self.last_error = Some(format!("backup pooled: {e}"));
                 }
             }
         }
-        if !pool_clean.is_empty() {
-            self.warm_backup = pool_clean.clone();
-        }
+        let mut active_clean: Vec<Segment> = Vec::new();
         let mut backup_new = Vec::new();
         if let (Some(i), Some(r)) = (bi, backup_r) {
             // The backup is polled every refresh so it is warm (its edge known) when a break starts.
@@ -452,9 +539,7 @@ impl LiveSession {
                     let had_ad = b.iter().any(|s| s.is_ad(&live_title));
                     let had_clean = b.iter().any(|s| !s.is_ad(&live_title));
                     self.on_backup_result(breaking, had_ad, had_clean);
-                    // Keep this batch's clean segments warm for a break that
-                    // starts between polls (dedupe guards repeats).
-                    self.warm_backup = b.iter().filter(|s| !s.is_ad(&live_title)).cloned().collect();
+                    active_clean = b.iter().filter(|s| !s.is_ad(&live_title)).cloned().collect();
                     backup_new = b;
                 }
                 Err(e) => {
@@ -463,15 +548,21 @@ impl LiveSession {
                 }
             }
         }
-        // Break supply: prefer THIS refresh's pooled runners-up (already
-        // fetched, pre-break sessions) over last refresh's warm batch.
-        // The active way alone starved every captured break (backup=0)
-        // while pooled clean segments sat unused in warm_backup.
+        // Next refresh's warm supply: every clean segment seen now, active
+        // way first (freshest). An all-ad active batch no longer wipes a
+        // runner-up's clean batch (the old overwrite lost it until the
+        // timeline starved).
+        let supply_now = Self::warm_supply(&active_clean, &pool_batches, &[], &live_title);
+        if !supply_now.is_empty() {
+            self.warm_backup = supply_now;
+        }
+        // A refresh whose batches brought nothing clean still has this
+        // refresh's runner-up supply and last refresh's warm batch: splice
+        // with that instead of publishing nothing.
         if breaking && !backup_new.iter().any(|s| !s.is_ad(&live_title)) {
-            if !pool_clean.is_empty() {
-                backup_new = pool_clean;
-            } else if !warm_prev.is_empty() {
-                backup_new = warm_prev;
+            let supply = Self::warm_supply(&active_clean, &pool_batches, &warm_prev, &live_title);
+            if !supply.is_empty() {
+                backup_new = supply;
             }
         }
         // Break ended: next break re-warms from the top of the order.
@@ -549,12 +640,45 @@ impl LiveSession {
     pub fn restore_backup_pool(&mut self, pool: Vec<(Way, Option<String>, Cursor)>) {
         for (way, url, cursor) in pool {
             if let Some(b) = self.backups.iter_mut().find(|b| b.way == way) {
+                // The pool is the pre-break snapshot (it is never replaced
+                // by a restarted session's mid-break resolves): a restored
+                // way keeps the whole-break policy instead of being
+                // re-resolved at the 45 s break-born stall.
+                b.resolved_before_break = url.is_some();
                 b.url = url;
                 b.cursor = cursor;
                 b.last_new = None;
+                b.fetch_failures = 0;
             }
         }
         self.pooled_backups.clear();
+    }
+
+    /// Per-way state for /status: (way, polled, warm URL, pre-break,
+    /// last batch ads, last batch clean, last fetch error).
+    pub fn backup_report(&self) -> Vec<(String, bool, bool, bool, usize, usize, Option<String>)> {
+        let poll = self.poll_indices();
+        self.backups
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| poll.contains(i))
+            .map(|(i, b)| {
+                (
+                    format!("{}/{}", b.way.player_type, b.way.platform),
+                    poll.contains(&i),
+                    b.url.is_some(),
+                    b.resolved_before_break,
+                    b.last_batch_ads,
+                    b.last_batch_clean,
+                    b.last_fetch_err.clone(),
+                )
+            })
+            .collect()
+    }
+
+    /// Clean segments held for the next break-start splice.
+    pub fn warm_supply_len(&self) -> usize {
+        self.warm_backup.len()
     }
 
     /// Consecutive starved refreshes (post-dedup); exposed for /status.
@@ -657,6 +781,82 @@ mod tests {
         // Once the break ends, rotation budget resets.
         s.on_backup_result(false, false, true);
         assert_eq!(s.backup_ad_rotations, 0);
+    }
+
+    #[test]
+    fn active_way_is_polled_even_after_rotating_past_the_top_three() {
+        let tw = crate::twitch::Twitch::new(Default::default(), None);
+        let mut s = super::LiveSession::new(&tw, "ch", 1080);
+        assert_eq!(s.poll_indices(), vec![0, 1, 2]);
+        s.backup_at = 5;
+        // The rotated-to way must still be fetched: it used to be skipped
+        // by a top-3-only poll, so the active session was never refreshed.
+        assert_eq!(s.poll_indices(), vec![0, 1, 2, 5]);
+        s.backup_at = 1;
+        assert_eq!(s.poll_indices(), vec![0, 1, 2]);
+    }
+
+    #[test]
+    fn restored_pool_keeps_the_whole_break_policy() {
+        let tw = crate::twitch::Twitch::new(Default::default(), None);
+        let mut s = super::LiveSession::new(&tw, "ch", 1080);
+        let mut pool = s.take_backup_pool();
+        pool[0].1 = Some("warm-pre-break".into());
+        s.restore_backup_pool(pool);
+        assert_eq!(s.backups[0].url.as_deref(), Some("warm-pre-break"));
+        // A restored pre-break session must not be re-resolved at the
+        // break-born 45 s stall; an unresolved way stays break-born.
+        assert!(s.backups[0].resolved_before_break);
+        assert!(!s.backups[1].resolved_before_break);
+    }
+
+    #[test]
+    fn warm_supply_keeps_a_runner_up_batch_when_the_active_way_is_ads() {
+        let tw = crate::twitch::Twitch::new(Default::default(), None);
+        let live = &tw.cfg.live_title;
+        let seg = |seq: u64, sec: u64, title: &str| crate::hls::Segment {
+            seq,
+            duration: 2.0,
+            title: title.into(),
+            uri: format!("https://c/{seq}.mp4"),
+            map: None,
+            program_date_time: Some(format!("#EXT-X-PROGRAM-DATE-TIME:2026-12-08T00:14:{sec:02}.000Z")),
+            discontinuity: false,
+        };
+        let active_ads = vec![seg(10, 6, "Amazon|1"), seg(11, 8, "Amazon|1")];
+        let runner0 = (0usize, vec![seg(50, 6, live), seg(51, 8, live)]);
+        let runner2 = (2usize, vec![seg(70, 6, live)]);
+        let prev = vec![seg(40, 4, live), seg(50, 6, live)];
+        // The active way has only ads: the first runner-up's clean pair is
+        // the supply, not an interleaving of both runners-up.
+        let out = super::LiveSession::warm_supply(&active_ads, &[runner2.clone(), runner0.clone()], &prev, live);
+        assert_eq!(out.iter().map(|s| s.seq).collect::<Vec<_>>(), vec![50, 51]);
+        // The active way's own clean segments win (freshest edge), and one
+        // way stays one way even when an older warm batch has more.
+        let active_clean = vec![seg(60, 10, live)];
+        let out = super::LiveSession::warm_supply(&active_clean, &[runner0], &prev, live);
+        assert_eq!(out.iter().map(|s| s.seq).collect::<Vec<_>>(), vec![60]);
+        // Nothing clean this refresh: the warm batch is the fallback.
+        let out = super::LiveSession::warm_supply(&[], &[], &prev, live);
+        assert_eq!(out.iter().map(|s| s.seq).collect::<Vec<_>>(), vec![40, 50]);
+    }
+
+    #[test]
+    fn backup_report_exposes_the_supply_state() {
+        let tw = crate::twitch::Twitch::new(Default::default(), None);
+        let mut s = super::LiveSession::new(&tw, "ch", 1080);
+        s.backups[0].url = Some("warm".into());
+        s.backups[0].resolved_before_break = true;
+        s.backups[0].last_batch_clean = 2;
+        s.backups[0].last_batch_ads = 0;
+        s.backups[1].last_batch_ads = 3;
+        let r = s.backup_report();
+        assert_eq!(r.len(), 3);
+        assert_eq!(r[0].0, format!("{}/{}", s.backups[0].way.player_type, s.backups[0].way.platform));
+        assert!(r[0].1 && r[0].2 && r[0].3);
+        assert_eq!((r[0].4, r[0].5), (0, 2));
+        assert_eq!((r[1].4, r[1].5), (3, 0));
+        assert!(r[1].6.is_none());
     }
 
     #[test]

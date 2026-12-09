@@ -14,6 +14,7 @@
 //! them overlaps the same way. Without this the TV plays those seconds again (issue 1: a short stretch replayed).
 
 use crate::hls::Segment;
+use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Source {
@@ -42,6 +43,9 @@ pub struct Stats {
     pub repeats: u64,
     /// Main ad segments actually appended via the ads fallback (played, not dropped).
     pub ads_played: u64,
+    /// Pod segments replayed to fill a starved break's dead gap (the ad
+    /// pod ended before the break did and no clean supply exists).
+    pub ads_replayed: u64,
 }
 
 /// Maximum backward timestamp difference (ms) treated as a cross-source overlap rather than clock skew.
@@ -78,6 +82,22 @@ pub struct Timeline {
     /// Ad segments dropped while starved, retained so the fallback can
     /// start the pod at its beginning instead of mid-pod.
     retained_ads: Vec<Segment>,
+    /// The whole pod seen this break, in order, for the replay filler: a
+    /// cold join can only reach the pod's tail, and once that tail is
+    /// played main's playlist stops moving until the break ends (the
+    /// 17 s still picture the watchdog reloaded). Replaying the pod keeps
+    /// the picture moving instead of freezing. Cleared at every break.
+    pod_ads: Vec<Segment>,
+    pod_replay_at: usize,
+    pod_replay_left: usize,
+    /// Wall clock of the last replay append. One 2 s pod segment appended
+    /// per 1 s refresh would publish at 2x real time: the TV would buffer a
+    /// break-long backlog, exit the break late and stay behind live. The
+    /// filler is paced at (about) the segment's own duration instead.
+    filler_at: Option<Instant>,
+    /// Pace override for tests (`Some(Duration::ZERO)` bursts, a long value
+    /// proves the filler does not run ahead). None: the segment's duration.
+    pub(crate) replay_pace: Option<Duration>,
     /// A main-live segment was appended earlier in this push (mid-refresh
     /// break): same-batch overlaps then dedupe normally, no splice entry.
     push_main_appended: bool,
@@ -93,7 +113,7 @@ pub struct Timeline {
 
 impl Timeline {
     pub fn new(window: usize) -> Timeline {
-        Timeline { window: window.max(3), segs: Vec::new(), first_seq: 0, disc_seq: 0, target_duration: 3, last: None, in_break: false, last_at: 0, last_main_at: 0, last_backup_at: 0, last_live_at: 0, disc_pending: false, allow_repeats: false, ads_fallback: false, warm_splice_open: false, push_main_appended: false, retained_ads: Vec::new(), last_clean_pdt: 0, first_ad_pdt: 0, transition_gap_ms: 0, ads_skipped: 0, stats: Stats::default() }
+        Timeline { window: window.max(3), segs: Vec::new(), first_seq: 0, disc_seq: 0, target_duration: 3, last: None, in_break: false, last_at: 0, last_main_at: 0, last_backup_at: 0, last_live_at: 0, disc_pending: false, allow_repeats: false, ads_fallback: false, warm_splice_open: false, push_main_appended: false, retained_ads: Vec::new(), pod_ads: Vec::new(), pod_replay_at: 0, pod_replay_left: 0, filler_at: None, replay_pace: None, last_clean_pdt: 0, first_ad_pdt: 0, transition_gap_ms: 0, ads_skipped: 0, stats: Stats::default() }
     }
 
     pub fn in_break(&self) -> bool {
@@ -233,13 +253,25 @@ impl Timeline {
         // backup's cursor has moved past them, so dropping them here would lose them: issue 1)
         if ends_in_ad || (main_new.is_empty() && self.in_break) {
             if !self.in_break {
-                // Break start: snapshot the transition record.
+                // Break start: snapshot the transition record and start a
+                // fresh pod record (a cold join only reaches the pod tail;
+                // the replay filler needs the segments it did see).
                 self.last_clean_pdt = self.last_live_at;
                 self.first_ad_pdt = 0;
                 self.transition_gap_ms = 0;
                 self.ads_skipped = 0;
+                self.retained_ads.clear();
+                self.pod_ads.clear();
+                self.pod_replay_at = 0;
+                self.pod_replay_left = 32; // 32 replays (~64 s at 2 s), then wait for the break end
+                self.filler_at = None;
             }
             self.in_break = true;
+            for s in main_new.iter().filter(|s| s.is_ad(live_title)) {
+                if self.pod_ads.len() < 32 && !self.pod_ads.iter().any(|p| p.uri == s.uri) {
+                    self.pod_ads.push(s.clone());
+                }
+            }
             let clean: Vec<&Segment> = backup_new.iter().filter(|s| !s.is_ad(live_title)).collect();
             // Try clean first (post-dedup outcome decides): a raw-clean but
             // fully-deduped batch must fall through to the ads below in the
@@ -249,11 +281,8 @@ impl Timeline {
                 self.append(s, Source::Backup);
             }
             let appended_clean = (self.stats.backup - before_clean) as usize;
-            if appended_clean == 0 && ads > 0 && self.ads_fallback {
+            if appended_clean == 0 && self.ads_fallback && ads > 0 {
                 self.stats.ads_dropped += 0; // ads below are played, not dropped
-                if clean.is_empty() {
-                    // (starved counting lives in the else branch below)
-                }
                 // No clean backup anywhere: a moving picture with ads beats a
                 // frozen frame for the rest of the break. Play the retained
                 // pod head first so the break starts at the pod's beginning.
@@ -281,28 +310,92 @@ impl Timeline {
                     }
                 }
                 return 0;
-            } else {
-                // Clean appended (or fallback not armed): ads are dropped,
-                // and an empty clean supply retains the pod head.
-                self.stats.ads_dropped += ads as u64;
-                if clean.is_empty() && ads > 0 {
-                    self.stats.starved += 1;
-                    for s in main_new.iter().filter(|s| s.is_ad(live_title)) {
-                        if self.retained_ads.len() < 16 {
-                            self.retained_ads.push(s.clone());
-                        }
+            }
+            if appended_clean == 0 && self.ads_fallback {
+                // Main's playlist has stopped at the pod's tail (no new ad
+                // segments) and no clean supply exists: the pod ended before
+                // the break did. Replaying it keeps the picture moving; a
+                // still picture here is exactly what the watchdog reloaded.
+                if self.replay_pod() > 0 {
+                    self.stats.ads_dropped += ads as u64;
+                    return 0;
+                }
+            }
+            // Clean appended (or fallback not armed): ads are dropped,
+            // and an empty clean supply retains the pod head.
+            self.stats.ads_dropped += ads as u64;
+            if clean.is_empty() && ads > 0 {
+                self.stats.starved += 1;
+                for s in main_new.iter().filter(|s| s.is_ad(live_title)) {
+                    if self.retained_ads.len() < 16 && !self.retained_ads.iter().any(|p| p.uri == s.uri) {
+                        self.retained_ads.push(s.clone());
                     }
                 }
-                return appended_clean;
             }
+            return appended_clean;
         } else {
             self.retained_ads.clear();
+            self.pod_ads.clear();
+            self.pod_replay_at = 0;
+            self.pod_replay_left = 0;
+            self.filler_at = None;
             self.stats.ads_dropped += ads as u64;
             if !lives.is_empty() {
                 self.in_break = false;
             }
         }
         0
+    }
+
+    /// Append the next pod segment as a gap filler (bounded), under a
+    /// discontinuity at the start of each replay pass. The live clocks are
+    /// untouched: this is ads, not content, and the real main next segment
+    /// must still win the splice when the break ends.
+    fn replay_pod(&mut self) -> usize {
+        let n = self.pod_ads.len();
+        if n == 0 || self.pod_replay_left == 0 {
+            return 0;
+        }
+        let idx = self.pod_replay_at % n;
+        let s = self.pod_ads[idx].clone();
+        // Pace the filler in real time: the first segment goes at once (the
+        // pod's tail was just played), the rest wait for the segment's own
+        // duration minus half a refresh, so a 1 s refresh cadence never
+        // leaves the TV a whole duration without a segment. Publishing 2 s of
+        // pod per 1 s refresh would build a break-long backlog the viewer
+        // keeps playing after the break ends and stays behind live by.
+        let pace = self.replay_pace.unwrap_or_else(|| Duration::from_secs_f64(s.duration.max(0.0)));
+        if self.pod_replay_at > 0 {
+            let lead = Duration::from_millis(500).min(pace / 2);
+            if self.filler_at.is_some_and(|t| t.elapsed() + lead < pace) {
+                return 0;
+            }
+        }
+        let disc = idx == 0;
+        self.pod_replay_at += 1;
+        self.pod_replay_left -= 1;
+        self.append_filler(&s, disc);
+        self.stats.ads_replayed += 1;
+        1
+    }
+
+    /// Append a repeated ad segment without the dedupe guards (it is a
+    /// deliberate replay, counted in `ads_replayed`).
+    fn append_filler(&mut self, s: &Segment, discontinuity: bool) {
+        self.filler_at = Some(Instant::now());
+        self.target_duration = self.target_duration.max(s.duration.ceil() as u64);
+        self.segs.push(OutSeg { uri: s.uri.clone(), duration: s.duration, map: s.map.clone(), discontinuity, source: Source::Main });
+        self.last = Some((Source::Main, s.map.clone()));
+        self.stats.main += 1;
+        self.stats.ads_played += 1;
+        while self.segs.len() > self.window {
+            self.segs.remove(0);
+            self.first_seq += 1;
+            if self.segs[0].discontinuity {
+                self.disc_seq += 1;
+                self.segs[0].discontinuity = false;
+            }
+        }
     }
 
     pub fn render(&self) -> String {
@@ -495,6 +588,111 @@ mod tests {
         // the at-edge follower appends same-source (no new discontinuity).
         t.push(&[dated_min(3, 1, 4, "Amazon|1", "ad")], &[dated_min(52, 0, 58, "live", "b"), dated_min(53, 1, 4, "live", "b")], "live");
         assert_eq!(t.sketch(), "M|bb");
+    }
+
+    #[test]
+    fn prebreak_clean_supply_splices_mid_break() {
+        let dated_min = |seq: u64, sec: u64, title: &str, map: &str| Segment {
+            program_date_time: Some(format!("#EXT-X-PROGRAM-DATE-TIME:2026-11-30T12:01:{sec:02}.000Z")),
+            ..seg(seq, title, map)
+        };
+        let mut t = Timeline::new(8);
+        t.push(&[dated_min(1, 0, "live", "m")], &[], "live");
+        // Break: no clean supply in the batches, the fallback plays the pod.
+        t.ads_fallback = true;
+        t.push(&[dated_min(2, 2, "Amazon|1", "ad")], &[dated_min(90, 2, "Amazon|1", "ad")], "live");
+        assert!(t.in_break());
+        assert_eq!(t.sketch(), "M|M");
+        // Next refresh: the warm pre-break session is one segment ahead of
+        // the live picture — it must splice, not be judged against the ad
+        // clock (which is what latched backup=0 for a whole break).
+        let appended = t.push(&[dated_min(3, 4, "Amazon|1", "ad")], &[dated_min(50, 2, "live", "b"), dated_min(51, 4, "live", "b")], "live");
+        assert_eq!(appended, 2);
+        assert_eq!(t.sketch(), "M|M|bb");
+        assert_eq!(t.stats.repeats, 0);
+        // The splice lands the same push the clean batch arrives: the replay
+        // filler must not have inserted a pod segment at the splice entry.
+        assert_eq!(t.stats.ads_replayed, 0);
+        // Clean appended: the session clears the fallback (no more ad play).
+        t.ads_fallback = false;
+        // A segment at the picture already shown is a repeat: it must not replay.
+        t.push(&[dated_min(4, 6, "Amazon|1", "ad")], &[dated_min(52, 2, "live", "b")], "live");
+        assert_eq!(t.stats.repeats, 1);
+        assert_eq!(t.sketch(), "M|M|bb");
+    }
+
+    #[test]
+    fn deduped_clean_falls_through_to_ads_in_the_same_push() {
+        let dated_min = |seq: u64, sec: u64, title: &str, map: &str| Segment {
+            program_date_time: Some(format!("#EXT-X-PROGRAM-DATE-TIME:2026-11-30T12:02:{sec:02}.000Z")),
+            ..seg(seq, title, map)
+        };
+        let mut t = Timeline::new(8);
+        t.push(&[dated_min(1, 0, "live", "m"), dated_min(2, 2, "live", "m")], &[], "live");
+        t.ads_fallback = true; // the session arms it when no clean batch exists
+        // The batch is clean by title but only repeats the picture already shown.
+        let appended = t.push(&[dated_min(3, 4, "Amazon|1", "ad")], &[dated_min(50, 2, "live", "b")], "live");
+        assert_eq!(appended, 0);
+        assert_eq!(t.stats.repeats, 1);
+        assert_eq!(t.stats.ads_played, 1);
+        assert_eq!(t.sketch(), "MM|M");
+        assert!(t.in_break());
+    }
+
+    #[test]
+    fn born_into_break_replays_the_pod_instead_of_freezing() {
+        let dated_min = |seq: u64, sec: u64, title: &str, map: &str| Segment {
+            program_date_time: Some(format!("#EXT-X-PROGRAM-DATE-TIME:2026-11-30T12:03:{sec:02}.000Z")),
+            ..seg(seq, title, map)
+        };
+        let mut t = Timeline::new(8);
+        t.ads_fallback = true; // a session born into a break arms it at once
+        t.replay_pace = Some(Duration::ZERO); // burst: this test is about the gap, not pacing
+        // Cold join mid-break: the first batch is only the pod's tail.
+        t.push(&[dated_min(5, 6, "Amazon|1", "ad"), dated_min(6, 8, "Amazon|1", "ad")], &[], "live");
+        assert!(t.in_break());
+        assert_eq!(t.sketch(), "MM");
+        assert_eq!(t.stats.ads_played, 2);
+        // The pod ended before the break: main's playlist stops moving and
+        // no clean supply exists. A frozen playlist is what the TV reloaded.
+        for i in 0..6 {
+            t.push(&[], &[], "live");
+            assert!(t.stats.ads_replayed == i + 1, "the gap must keep appending");
+            assert!(!t.segments().is_empty());
+        }
+        assert_eq!(t.pod_ads.len(), 2);
+        // Break over: real content returns and the filler stops.
+        t.push(&[dated_min(7, 20, "live", "m")], &[], "live");
+        assert!(!t.in_break());
+        assert_eq!(t.segments().last().unwrap().uri, "https://c/m/7.mp4");
+        t.push(&[], &[], "live");
+        assert_eq!(t.stats.ads_replayed, 6);
+    }
+
+    #[test]
+    fn pod_replay_is_paced_in_real_time() {
+        let dated_min = |seq: u64, sec: u64, title: &str, map: &str| Segment {
+            program_date_time: Some(format!("#EXT-X-PROGRAM-DATE-TIME:2026-11-30T12:04:{sec:02}.000Z")),
+            ..seg(seq, title, map)
+        };
+        let mut t = Timeline::new(8);
+        t.ads_fallback = true;
+        t.push(&[dated_min(5, 6, "Amazon|1", "ad")], &[], "live");
+        assert_eq!(t.stats.ads_replayed, 0);
+        // A pace far longer than the test: the first filler segment lands (the
+        // pod's tail was just played) and the next must wait — one 2 s segment
+        // per refresh would publish at 2x and leave the viewer behind live.
+        t.replay_pace = Some(Duration::from_secs(3600));
+        t.push(&[], &[], "live");
+        assert_eq!(t.stats.ads_replayed, 1);
+        t.push(&[], &[], "live");
+        t.push(&[], &[], "live");
+        assert_eq!(t.stats.ads_replayed, 1);
+        // The break ends: the queue is dropped, nothing replays afterwards.
+        t.push(&[dated_min(6, 20, "live", "m")], &[], "live");
+        t.push(&[], &[], "live");
+        assert_eq!(t.stats.ads_replayed, 1);
+        assert!(!t.in_break());
     }
 
     #[test]
