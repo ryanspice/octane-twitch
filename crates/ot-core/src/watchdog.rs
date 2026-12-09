@@ -89,6 +89,8 @@ pub struct LiveWatchdog {
     seen_time: bool,
     last_pos: f64,
     last_pos_ms: u64,
+    loading_since_ms: Option<u64>,
+    pending_fatal: bool,
     stalled_at: Option<Progress>,
     seq_moved_at_ms: Option<u64>,
     reload_times_ms: Vec<u64>,
@@ -104,6 +106,10 @@ impl Default for LiveWatchdog {
 impl LiveWatchdog {
     /// Picture must remain still this long (ms) before triggering a reload.
     pub const STILL_MS: u64 = 10_000;
+    /// A loaded pipeline stuck in `Loading` this long (ms) while the proxy
+    /// advances segments triggers a reload (entry holds freeze progress so they
+    /// never trigger).
+    pub const LOAD_STALL_MS: u64 = 15_000;
     /// Window (ms) in which repeated reloads count toward stepping down / giving up.
     pub const AGAIN_MS: u64 = 60_000;
     /// Maximum reloads allowed within `AGAIN_MS` before giving up.
@@ -122,6 +128,8 @@ impl LiveWatchdog {
             seen_time: false,
             last_pos: -1.0,
             last_pos_ms: 0,
+            loading_since_ms: None,
+            pending_fatal: false,
             stalled_at: None,
             seq_moved_at_ms: None,
             reload_times_ms: Vec::new(),
@@ -133,6 +141,8 @@ impl LiveWatchdog {
         self.seen_time = false;
         self.last_pos = -1.0;
         self.last_pos_ms = now_ms;
+        self.loading_since_ms = None;
+        self.pending_fatal = false;
         self.stalled_at = None;
         self.seq_moved_at_ms = None;
     }
@@ -141,6 +151,20 @@ impl LiveWatchdog {
         self.reset_for_load(0);
         self.reload_times_ms.clear();
         self.total_reloads = 0;
+    }
+
+    /// Tracks whether a live pipeline is loaded (`media_id.is_some()`) and still
+    /// waiting in `Loading` (not paused). Cleared once playback starts or resets.
+    pub fn set_loading(&mut self, loading: bool, now_ms: u64) {
+        if loading {
+            self.loading_since_ms.get_or_insert(now_ms);
+        } else {
+            self.loading_since_ms = None;
+        }
+    }
+
+    pub fn has_pending_fatal(&self) -> bool {
+        self.pending_fatal
     }
 
     pub fn on_time(&mut self, pos_s: f64, now_ms: u64) {
@@ -188,27 +212,52 @@ impl LiveWatchdog {
         suppress_still: bool,
     ) -> WatchAction {
         self.reload_times_ms.retain(|&t| now_ms.saturating_sub(t) <= Self::AGAIN_MS);
-        if !playing && !fatal_event {
+        if fatal_event {
+            self.pending_fatal = true;
+        }
+        let fatal = self.pending_fatal;
+        let loading_since = if playing {
+            self.loading_since_ms = None;
+            None
+        } else {
+            self.loading_since_ms
+        };
+        if !playing && loading_since.is_none() && !fatal {
             return WatchAction::None;
         }
 
-        let trigger = if fatal_event {
+        let (trigger, since_ms) = if fatal {
             let cooling = self.reload_times_ms.last().is_some_and(|&t| now_ms.saturating_sub(t) < Self::RELOAD_COOLDOWN_MS);
             if cooling {
                 return WatchAction::None;
             }
-            true
+            (true, now_ms)
         } else if playing && self.seen_time && now_ms.saturating_sub(self.last_pos_ms) >= Self::STILL_MS {
             let stalled = *self.stalled_at.get_or_insert(progress);
-            if progress <= stalled {
+            let ready = if progress <= stalled {
                 // Proxy itself has not published new segments (e.g. starved ad break): wait.
                 false
             } else {
                 let moved_at = *self.seq_moved_at_ms.get_or_insert(now_ms);
                 now_ms.saturating_sub(moved_at) >= Self::PROXY_RESUME_GRACE_MS
+            };
+            (ready, self.last_pos_ms)
+        } else if let Some(started) = loading_since {
+            if now_ms.saturating_sub(started) >= Self::LOAD_STALL_MS {
+                let stalled = *self.stalled_at.get_or_insert(progress);
+                let ready = if progress <= stalled {
+                    // Proxy itself has not published new segments (e.g. entry hold / starved break): wait.
+                    false
+                } else {
+                    let moved_at = *self.seq_moved_at_ms.get_or_insert(now_ms);
+                    now_ms.saturating_sub(moved_at) >= Self::PROXY_RESUME_GRACE_MS
+                };
+                (ready, started)
+            } else {
+                (false, started)
             }
         } else {
-            false
+            (false, now_ms)
         };
 
         if !trigger {
@@ -217,8 +266,8 @@ impl LiveWatchdog {
         // Suppressed stills never count and never escalate to GiveUp —
         // but only within the grace window: stillness past SUPPRESS_MAX_MS
         // is a genuinely dead pipeline and must reload normally.
-        if suppress_still && !fatal_event
-            && now_ms.saturating_sub(self.last_pos_ms) < Self::SUPPRESS_MAX_MS {
+        if suppress_still && !fatal
+            && now_ms.saturating_sub(since_ms) < Self::SUPPRESS_MAX_MS {
             return WatchAction::None;
         }
 
@@ -304,5 +353,36 @@ mod tests {
         assert_eq!(wd.tick(6_000, true, (0, 3), true, true), WatchAction::StepDownAndReload);
         assert_eq!(wd.tick(12_000, true, (0, 4), true, true), WatchAction::StepDownAndReload);
         assert_eq!(wd.tick(18_000, true, (0, 5), true, true), WatchAction::GiveUp);
+    }
+
+    #[test]
+    fn fatal_during_cooldown_is_latched_and_fires_after_cooldown() {
+        let mut wd = LiveWatchdog::new();
+        // Initial fatal error triggers reload #1 at t=1_000.
+        assert_eq!(wd.tick(1_000, true, (1, 10), true, true), WatchAction::Reload);
+        // Reloaded pipeline dies 700ms later while still in Loading (during 5s cooldown).
+        wd.set_loading(true, 1_700);
+        assert_eq!(wd.tick(1_700, false, (1, 10), true, true), WatchAction::None);
+        assert!(wd.has_pending_fatal());
+        // Still cooling at t=5_999 (even with fatal_event=false because caller already consumed it).
+        assert_eq!(wd.tick(5_999, false, (1, 12), false, true), WatchAction::None);
+        // Cooldown expires at t=6_000: latched fatal fires even without a new fatal_event.
+        assert_eq!(wd.tick(6_000, false, (1, 12), false, true), WatchAction::StepDownAndReload);
+        assert!(!wd.has_pending_fatal());
+    }
+
+    #[test]
+    fn loading_stuck_while_proxy_advances_reloads_but_entry_hold_does_not() {
+        let mut wd = LiveWatchdog::new();
+        // Entry hold: proxy progress stays at (1, 0) for 60s -> must NOT reload.
+        for t in (0..=60_000).step_by(2_000) {
+            wd.set_loading(true, t);
+            assert_eq!(wd.tick(t, false, (1, 0), false, true), WatchAction::None);
+        }
+        // Proxy starts advancing at t=62_000 -> after 4s grace (t=66_000), reloads.
+        wd.set_loading(true, 62_000);
+        assert_eq!(wd.tick(62_000, false, (1, 1), false, true), WatchAction::None);
+        assert_eq!(wd.tick(65_999, false, (1, 2), false, true), WatchAction::None);
+        assert_eq!(wd.tick(66_000, false, (1, 3), false, true), WatchAction::Reload);
     }
 }

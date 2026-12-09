@@ -30,6 +30,7 @@ pub(super) struct Stalls {
     high_back: Option<Instant>,
     pub(super) high_stay: bool,
     pub(super) wd: ot_core::watchdog::LiveWatchdog,
+    last_fatal: Option<String>,
 }
 
 impl Default for Stalls {
@@ -46,6 +47,7 @@ impl Default for Stalls {
             high_back: None,
             high_stay: false,
             wd: ot_core::watchdog::LiveWatchdog::new(),
+            last_fatal: None,
         }
     }
 }
@@ -91,7 +93,12 @@ impl App {
                 self.stalls.wd.on_time(player.position, now_ms);
             }
             let fatal = player.live_fatal.take();
+            if let Some(ref msg) = fatal {
+                self.stalls.last_fatal = Some(msg.clone());
+            }
             let playing_live = player.phase == Phase::Playing && !player.paused;
+            let loading_live = player.phase == Phase::Loading && !player.paused && player.media_id_present();
+            self.stalls.wd.set_loading(loading_live, now_ms);
             // Mid-break with the ads fallback engaged the picture advancing
             // on ads is the intended degraded state: a still-reload would
             // only cut to Loading. Suppression lives inside the watchdog
@@ -102,20 +109,28 @@ impl App {
             } else {
                 self.stalls.wd.tick(now_ms, playing_live, player.proxy.progress(), fatal.is_some(), self.qpick.is_none())
             };
+            if playing_live && !self.stalls.wd.has_pending_fatal() {
+                self.stalls.last_fatal = None;
+            }
             match action {
                 ot_core::watchdog::WatchAction::None => {}
                 ot_core::watchdog::WatchAction::Reload => {
-                    let why = fatal.as_deref().unwrap_or("picture still");
-                    player.reload_pipeline(why);
+                    let why = self.stalls.last_fatal.take().unwrap_or_else(|| {
+                        if loading_live { "loading stuck".into() } else { "picture still".into() }
+                    });
+                    player.reload_pipeline(&why);
                 }
                 ot_core::watchdog::WatchAction::StepDownAndReload => {
                     crate::log("stall: stepping down after repeated live freezes");
+                    let why = self.stalls.last_fatal.take().unwrap_or_else(|| {
+                        if loading_live { "loading stuck".into() } else { "picture still".into() }
+                    });
                     if !self.step_down(player) {
-                        let why = fatal.as_deref().unwrap_or("picture still");
-                        player.reload_pipeline(why);
+                        player.reload_pipeline(&why);
                     }
                 }
                 ot_core::watchdog::WatchAction::GiveUp => {
+                    self.stalls.last_fatal = None;
                     crate::log("stall: live playback failed after repeated reloads");
                     player.fail("Playback stopped responding.");
                 }
