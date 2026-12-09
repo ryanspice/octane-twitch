@@ -640,15 +640,35 @@ fn search(tw: &Twitch, term: &str) -> anyhow::Result<Vec<Row>> {
 
 fn home(tw: &Twitch) -> anyhow::Result<Vec<Row>> {
     let mut rows = Vec::new();
+    // Everyone the account follows (live or not) is kept out of the discovery
+    // row below: those channels are already reachable from the first row and
+    // the Following page, and the second row is for finding new stuff.
+    let mut followed: std::collections::HashSet<String> = std::collections::HashSet::new();
     if tw.auth.is_some() {
-        match ot_core::auth::followed_live(tw, 30) {
-            Ok(v) if !v.is_empty() => rows.push(Row { title: "Live channels you follow".into(), cards: v.iter().map(stream_card).collect() }),
-            Ok(_) => {}
+        match ot_core::follow::followed_all(tw) {
+            Ok(all) => {
+                followed = all.iter().map(|c| c.login.to_lowercase()).collect();
+                let live: Vec<Card> = all
+                    .iter()
+                    .filter(|c| c.live)
+                    .take(30)
+                    .map(|c| stream_card(&LiveStream { login: c.login.clone(), viewers: c.viewers, game: c.game.clone(), title: c.title.clone() }))
+                    .collect();
+                if !live.is_empty() {
+                    rows.push(Row { title: "Live channels you follow".into(), cards: live });
+                }
+            }
             Err(e) => crate::log(&format!("catalog: followed: {e:#}")),
         }
     }
-    let top = tw.top_streams(24)?;
-    rows.push(Row { title: "Live channels we think you'll like".into(), cards: top.iter().map(stream_card).collect() });
+    let top = tw.top_streams(60)?;
+    let discovery: Vec<Card> = top
+        .iter()
+        .filter(|s| !followed.contains(&s.login.to_lowercase()))
+        .take(24)
+        .map(stream_card)
+        .collect();
+    rows.push(Row { title: "Live channels we think you'll like".into(), cards: discovery });
     let cats = ot_core::browse::top_categories(tw, 20)?;
     rows.push(Row {
         title: "Categories we think you'll like".into(),
