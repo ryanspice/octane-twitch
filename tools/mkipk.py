@@ -10,6 +10,7 @@ import gzip
 import hashlib
 import io
 import json
+import os
 import re
 import struct
 import sys
@@ -60,7 +61,12 @@ def tar_gz(files, extra_dirs=()):
             ti = tarfile.TarInfo("./" + name)
             ti.size, ti.mode, ti.mtime = len(data), mode, int(time.time())
             t.addfile(ti, io.BytesIO(data))
-    return gzip.compress(raw.getvalue(), mtime=0)
+    # Release packaging can spend extra host CPU to shrink the download.
+    # The TV still consumes ordinary gzip, with the same uncompressed files.
+    if os.environ.get("OT_COMPACT_IPK") == "1" and len(raw.getbuffer()) > 65536:
+        import zopfli.gzip
+        return zopfli.gzip.compress(raw.getvalue(), numiterations=8)
+    return gzip.compress(raw.getvalue(), compresslevel=9, mtime=0)
 
 
 def ar(members):

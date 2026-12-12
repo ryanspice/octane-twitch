@@ -19,7 +19,7 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-      - run: python -m pip install ziglang==0.13.0
+      - run: python -m pip install ziglang==0.13.0 zopfli==0.4.3
       - name: Check the tag against the version
         shell: bash
         run: |
@@ -30,7 +30,7 @@ jobs:
           grep -qF "\"$ver\"" .github/ISSUE_TEMPLATE/bug_report.yml || { echo "bug_report.yml still names another version"; exit 1; }
       - name: Build the ipk
         shell: bash
-        run: OT_DEBUG_IPK=1 sh tools/build-tv.sh
+        run: OT_COMPACT_IPK=1 OT_DEBUG_IPK=1 sh tools/build-tv.sh
       - name: Publish the release
         shell: bash
         env:
