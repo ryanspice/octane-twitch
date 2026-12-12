@@ -183,8 +183,14 @@ impl Player {
         self.media_id.is_some()
     }
 
-    pub fn awaiting_live(&self) -> bool {
-        self.awaiting_live
+    /// A successful Luna call can still lose its mediaId reply. Watch the
+    /// current load from dispatch through the first frame, including a
+    /// same-generation return from replay. A new channel awaiting its first
+    /// playlist has no outstanding decoder request.
+    pub fn watch_live_load(&self) -> bool {
+        self.source == Source::Live && self.phase == Phase::Loading
+            && !self.background && !self.paused && !self.hold && !self.replaying()
+            && (self.awaiting_live || self.load_sent.is_some())
     }
 
     /// Waiting for the address of a video or clip (asked on the catalog worker): shows Loading.
@@ -532,6 +538,7 @@ impl Player {
 
     fn unload(&mut self) {
         self.next_seq();
+        self.load_sent = None;
         self.replay_url = None;
         self.awaiting_live = false;
         self.break_picture = BreakPicture::Off;
@@ -894,7 +901,7 @@ mod tests {
         player.proxy.state.lock().unwrap().playlist_seq = 10;
         player.tick();
         let resumed = player.load_seq;
-        assert!(player.played_once && !player.replaying() && !player.awaiting_live());
+        assert!(player.played_once && !player.replaying() && !player.awaiting_live);
         assert_eq!(player.login, "example");
         assert_eq!(player.phase, Phase::Loading);
         assert!(player.load_sent.is_some());
@@ -905,6 +912,44 @@ mod tests {
     }
 
     #[test]
+    fn lost_live_load_reply_after_replay_reloads_once_and_ignores_late_reply() {
+        use ot_core::watchdog::{LiveWatchdog, WatchAction};
+        let (mut player, tx) = playing_video();
+        player.source = Source::Live;
+        player.start_replay("http://127.0.0.1/break.m3u8".into());
+        assert!(!player.watch_live_load());
+        player.proxy.state.lock().unwrap().playlist_seq = 10;
+        player.tick();
+        let lost = player.load_seq;
+        assert!(player.watch_live_load() && !player.media_id_present());
+        let mut wd = LiveWatchdog::new();
+        let end = LiveWatchdog::LOAD_STALL_MS + LiveWatchdog::PROXY_RESUME_GRACE_MS + 2_000;
+        for ms in (0..=end).step_by(1000) {
+            let seq = 10 + ms / 2000;
+            player.proxy.state.lock().unwrap().playlist_seq = seq;
+            player.tick();
+            wd.set_loading(player.watch_live_load(), ms);
+            match wd.tick_full(ms, false, (player.generation, seq), false, true, false, false) {
+                WatchAction::None => {}
+                WatchAction::Reload => player.reload_pipeline("missing reply"),
+                other => panic!("unexpected recovery {other:?}"),
+            }
+        }
+        let replacement = player.load_seq;
+        assert_eq!(player.reloads, 1);
+        assert_ne!(lost, replacement);
+        tx.send((TAG_LOAD_BIT | u64::from(lost), r#"{"mediaId":"late"}"#.into())).unwrap();
+        tx.send((TAG_LOAD_BIT | u64::from(replacement), r#"{"mediaId":"current"}"#.into())).unwrap();
+        tx.send((TAG_EVENTS_BIT | u64::from(replacement), r#"{"playing":{},"currentTime":2000}"#.into())).unwrap();
+        player.tick();
+        assert_eq!(player.media_id.as_deref(), Some("current"));
+        assert_eq!(player.phase, Phase::Playing);
+        assert!(!player.watch_live_load());
+        player.reset_decoder();
+        assert!(!player.watch_live_load());
+    }
+
+    #[test]
     fn pausing_replay_never_autoplays_returned_live_video() {
         let (mut player, _) = playing_video();
         player.source = Source::Live;
@@ -912,11 +957,11 @@ mod tests {
         player.pause();
         player.proxy.state.lock().unwrap().playlist_seq = 90;
         player.tick();
-        assert!(player.paused && player.awaiting_live());
+        assert!(player.paused && player.awaiting_live);
         assert!(player.load_sent.is_none());
         player.resume();
         player.tick();
-        assert!(!player.replaying() && !player.awaiting_live());
+        assert!(!player.replaying() && !player.awaiting_live);
         assert!(player.load_sent.is_some());
     }
 
@@ -928,12 +973,12 @@ mod tests {
         player.load_sent = Some(Instant::now() - Duration::from_secs(13));
         player.check_replay_decoder();
         let seq = player.load_seq;
-        assert!(player.awaiting_live() && !player.replaying());
+        assert!(player.awaiting_live && !player.replaying());
         player.tick();
         assert_eq!(player.load_seq, seq);
         assert_eq!(player.phase, Phase::Loading);
         player.stop();
-        assert!(!player.awaiting_live() && !player.replaying());
+        assert!(!player.awaiting_live && !player.replaying());
     }
 
     #[test]

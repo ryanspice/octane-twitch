@@ -174,8 +174,8 @@ impl LiveWatchdog {
         self.total_reloads = 0;
     }
 
-    /// Tracks whether a live pipeline is loaded (`media_id.is_some()`) and still
-    /// waiting in `Loading` (not paused). Cleared once playback starts or resets.
+    /// Track live startup through the first frame, including the wait for
+    /// a media ID. Cleared once playback starts, pauses or resets.
     pub fn set_loading(&mut self, loading: bool, now_ms: u64) {
         if loading {
             self.loading_since_ms.get_or_insert(now_ms);

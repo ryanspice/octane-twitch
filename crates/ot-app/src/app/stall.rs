@@ -168,7 +168,7 @@ impl App {
                 self.stalls.last_fatal = Some(msg.clone());
             }
             let playing_live = player.phase == Phase::Playing && !player.paused;
-            let loading_live = player.phase == Phase::Loading && !player.paused && (player.media_id_present() || player.awaiting_live());
+            let loading_live = player.watch_live_load();
             self.stalls.wd.set_loading(loading_live, now_ms);
             let action = self.stalls.wd.tick_full(
                 now_ms,
