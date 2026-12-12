@@ -248,10 +248,17 @@ impl Timeline {
     /// proxy publication and the next UI tick. On return retain the original
     /// sequence numbers of the main-only suffix, including its first splice.
     pub(crate) fn render_for_decoder(&self, high: bool) -> String {
+        self.render_since(high, 0)
+    }
+
+    /// A recording takes over the decoder. On return neither codec can
+    /// resume at a segment consumed before the takeover.
+    pub(crate) fn render_since(&self, high: bool, floor: u64) -> String {
         let skip = if high {
             let after_backup = self.segs.iter().rposition(|s| s.source == Source::Backup).map_or(0, |i| i + 1);
             after_backup.max(self.resume_seq.saturating_sub(self.first_seq) as usize)
         } else { 0 };
+        let skip = skip.max(floor.saturating_sub(self.first_seq).min(self.segs.len() as u64) as usize);
         if skip > 0 && skip == self.segs.len() { return String::new(); }
         let removed = if skip == 0 { 0 } else {
             self.segs[..=skip].iter().filter(|s| s.discontinuity).count() as u64
@@ -302,6 +309,25 @@ mod tests {
             discontinuity: false,
             ad_marker: false,
         }
+    }
+
+    #[test]
+    fn recording_floor_expires_with_the_window_and_preserves_sequences() {
+        let mut t = Timeline::new(4);
+        for i in 0..6 { t.push(&[seg(i, "live", "same")], &[], "live"); }
+        t.push(&[seg(6, "Amazon", "ad")], &[], "live");
+        assert!(t.render_since(false, 6).is_empty());
+        for i in 10..13 {
+            t.push(&[seg(i, "live", "same")], &[], "live");
+            let fresh = t.render_since(false, 6);
+            assert!(fresh.contains("#EXT-X-MEDIA-SEQUENCE:6\n"));
+            assert!(fresh.contains("#EXT-X-DISCONTINUITY-SEQUENCE:1\n"));
+            assert_eq!(fresh.matches("#EXTINF:").count(), (i - 9) as usize);
+            assert_eq!(fresh, t.render_since(true, 6));
+            assert_eq!(t.render().matches("#EXTINF:").count(), 4);
+        }
+        t.push(&[seg(13, "live", "same")], &[], "live");
+        assert_eq!(t.render_since(false, 6), t.render());
     }
 
     #[test]

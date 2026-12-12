@@ -4,6 +4,11 @@ Each release's ipk is attached to its GitHub Release. Versions follow [Semantic 
 
 ## [Unreleased]
 
+## [0.4.10]
+
+- After switching to a recording during a break, restart live playback with fresh segments on both AVC and HEVC streams. Preserve normal live splices when the recording was only prepared.
+- Reclaim unused shelf textures sooner during playback. Group animated chat redraws and reduce wakeups while the video overlay is unchanged.
+
 ## [0.4.9]
 
 - Start the returning HEVC decoder on fresh live segments after a recording fallback. Exclude the older video even when no backup was published and the initialization map stayed the same.

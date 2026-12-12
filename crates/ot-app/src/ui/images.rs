@@ -21,6 +21,9 @@ const SHEET_W: u32 = 2048;
 /// enough time to return from a short visit to a channel without a refetch.
 const MAX_SLOTS: usize = 450;
 const MAX_VRAM_BYTES: usize = 64 * 1024 * 1024;
+// During full-screen viewing, shelves are offscreen. Release cold art sooner
+// while retaining recently drawn chat, previews and negative cache entries.
+const PLAYER_PRESSURE_BYTES: usize = 8 * 1024 * 1024;
 const KEEP_S: u64 = 30;
 const PRESSURE_KEEP_S: u64 = 5;
 const MAX_DROPS_PER_PUMP: usize = 12;
@@ -149,6 +152,7 @@ pub struct Images {
     total_bytes: usize,
     next_eviction: Instant,
     under_pressure: bool,
+    viewing: bool,
     next_animation: Option<Instant>,
     next_job: u64,
     pub(crate) revision: u64,
@@ -344,7 +348,7 @@ impl Images {
         }
         let t0 = Instant::now();
         Images { slots: HashMap::new(), total_bytes: 0, next_eviction: t0, under_pressure: false,
-            next_animation: None, next_job: 0, revision: 0, jobs, done, _tx: tx, t0 }
+            viewing: false, next_animation: None, next_job: 0, revision: 0, jobs, done, _tx: tx, t0 }
     }
 
     pub fn cache_stats(&self) -> (usize, usize) {
@@ -361,8 +365,12 @@ impl Images {
         self.next_animation = None;
     }
 
-    pub fn animation_due(&self, now: Instant) -> bool {
-        self.next_animation.is_some_and(|deadline| now >= deadline)
+    pub fn animation_delay(&self, now: Instant) -> Option<Duration> {
+        self.next_animation.map(|deadline| deadline.saturating_duration_since(now))
+    }
+
+    pub fn set_viewing(&mut self, viewing: bool) {
+        self.viewing = viewing;
     }
 
     /// The texture if it is in; asks for it otherwise. (An animation's is its whole sheet: draw it with `draw`.)
@@ -530,7 +538,8 @@ impl Images {
     fn evict_expired(&mut self, now: Instant) {
         // Drawing an image can only postpone expiry. New loads and failures start
         // their own full retention period, so none can expire before this deadline.
-        let pressure = self.slots.len() > MAX_SLOTS || self.total_bytes > MAX_VRAM_BYTES;
+        let limit = if self.viewing { PLAYER_PRESSURE_BYTES } else { MAX_VRAM_BYTES };
+        let pressure = self.slots.len() > MAX_SLOTS || self.total_bytes > limit;
         if now < self.next_eviction && (!pressure || self.under_pressure) {
             return;
         }
@@ -850,6 +859,27 @@ mod tests {
         img.evict_expired(cutoff);
         assert_eq!(img.cache_stats(), (1, 1024));
         assert!(img.slots.contains_key("in-chat"));
+    }
+
+    #[test]
+    fn entering_playback_reclaims_cold_shelves_without_churning_visible_art() {
+        let mut img = Images::new(0);
+        let start = img.t0;
+        let now = start + Duration::from_secs(PRESSURE_KEEP_S);
+        img.slots.insert("shelf".into(), ready(PLAYER_PRESSURE_BYTES, start));
+        img.slots.insert("chat".into(), ready(1024, now));
+        img.slots.insert("missing".into(), Slot::Failed(start));
+        img.total_bytes = PLAYER_PRESSURE_BYTES + 1024;
+        img.evict_expired(start);
+        img.evict_expired(now);
+        assert_eq!(img.slots.len(), 3);
+        img.set_viewing(true);
+        img.evict_expired(now);
+        assert_eq!(img.cache_stats(), (2, 1024));
+        assert!(img.slots.contains_key("chat") && img.failed("missing"));
+        img.set_viewing(false);
+        img.evict_expired(now + Duration::from_secs(PRESSURE_KEEP_S));
+        assert!(img.slots.contains_key("chat"));
     }
 
     #[test]

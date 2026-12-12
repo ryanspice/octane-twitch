@@ -43,6 +43,7 @@ pub struct State {
     pub session: Option<LiveSession>,
     pub playlist: Arc<str>,
     pub playlist_seq: u64,
+    replay_floor: u64,
     pub last_publish: Option<Instant>,
     pub last_status: Option<Arc<serde_json::Value>>,
     pub requests: u64,
@@ -267,6 +268,7 @@ impl State {
             session: None,
             playlist: Arc::from(""),
             playlist_seq: 0,
+            replay_floor: 0,
             last_publish: None,
             last_status: None,
             requests: 0,
@@ -327,6 +329,7 @@ impl State {
         self.session = None;
         self.playlist = Arc::from("");
         self.playlist_seq = 0;
+        self.replay_floor = 0;
         self.last_publish = None;
         self.last_status = None;
         self.offline = false;
@@ -356,6 +359,15 @@ impl State {
         self.network_down = false;
         self.error = Some(crate::gate::ACCOUNT_AUTH_EXPIRED.into());
         true
+    }
+
+    fn publish_rendered(&mut self, timeline: &crate::timeline::Timeline, high: bool, floor: u64, playlist: Arc<str>) {
+        // A claim can race the network poll. Only that first publication
+        // needs to rebuild its bounded window under the state lock.
+        let playlist = if floor == self.replay_floor { playlist } else {
+            Arc::from(timeline.render_since(high, self.replay_floor))
+        };
+        self.publish_playlist(timeline.stats.main + timeline.stats.backup, playlist);
     }
 
     fn publish_playlist(&mut self, seq: u64, playlist: Arc<str>) {
@@ -726,8 +738,12 @@ impl Proxy {
             return None;
         }
         let r = g.replay.as_mut().filter(|r| r.status == ReplayStatus::Ready)?;
-        r.claimed = true;
-        Some(format!("http://127.0.0.1:{}/break.m3u8?k={}", self.port, r.key))
+        let url = format!("http://127.0.0.1:{}/break.m3u8?k={}", self.port, r.key);
+        if !r.claimed {
+            r.claimed = true;
+            g.replay_floor = g.playlist_seq;
+        }
+        Some(url)
     }
 
     pub fn fail_replay(&self) {
@@ -867,8 +883,8 @@ fn status_body(st: &Mutex<State>) -> std::io::Result<Arc<str>> {
 }
 
 /// The clean main timeline can be served while its backup refreshes are still in flight.
-fn publish_clean_main(st: &Mutex<State>, epoch: u64, first_login: Option<&str>, main: &crate::live::Upstream, timeline: &crate::timeline::Timeline) {
-    let playlist = Arc::from(timeline.render_for_decoder(main.playing_high));
+fn publish_clean_main(st: &Mutex<State>, epoch: u64, floor: u64, first_login: Option<&str>, main: &crate::live::Upstream, timeline: &crate::timeline::Timeline) {
+    let playlist = Arc::from(timeline.render_since(main.playing_high, floor));
     let first_status = first_login.map(|login| Arc::new(serde_json::json!({
         "login": login, "main": timeline.stats.main, "backup": timeline.stats.backup,
         "main_quality": main.quality, "breaks": timeline.stats.breaks,
@@ -877,7 +893,7 @@ fn publish_clean_main(st: &Mutex<State>, epoch: u64, first_login: Option<&str>, 
     if g.epoch != epoch || g.want.is_some() {
         return;
     }
-    g.publish_playlist(timeline.stats.main + timeline.stats.backup, playlist);
+    g.publish_rendered(timeline, main.playing_high, floor, playlist);
     g.publish_envelope(main);
     g.in_break = false;
     g.downshift = None;
@@ -1019,7 +1035,7 @@ fn refresher(mut tw: Twitch, st: Arc<Mutex<State>>, wake: Arc<std::sync::Condvar
                     let mut early = false;
                     cycle_start = Some(Instant::now());
                     match s.refresh_with_main(&tw, |main, timeline| {
-                        publish_clean_main(&st, want_epoch, Some(&login), main, timeline);
+                        publish_clean_main(&st, want_epoch, 0, Some(&login), main, timeline);
                         early = true;
                     }) {
                         Ok(()) => break Ok(early),
@@ -1092,10 +1108,10 @@ fn refresher(mut tw: Twitch, st: Arc<Mutex<State>>, wake: Arc<std::sync::Condvar
             }
         }
         // Refresh outside the lock (network), then publish.
-        let (mut taken, lent_at) = {
+        let (mut taken, lent_at, floor) = {
             let mut g = st.lock().unwrap();
             g.remember_clean_backups();
-            (g.session.take(), g.epoch)
+            (g.session.take(), g.epoch, g.replay_floor)
         };
         let mut playlist = None;
         let mut status = None;
@@ -1105,7 +1121,7 @@ fn refresher(mut tw: Twitch, st: Arc<Mutex<State>>, wake: Arc<std::sync::Condvar
             cycle_start = Some(Instant::now());
             let previous_trial = s.fresh_status();
             let r = s.refresh_with_main(&tw, |main, timeline| {
-                publish_clean_main(&st, lent_at, None, main, timeline);
+                publish_clean_main(&st, lent_at, floor, None, main, timeline);
                 early = true;
             });
             if previous_trial != s.fresh_status() {
@@ -1115,7 +1131,7 @@ fn refresher(mut tw: Twitch, st: Arc<Mutex<State>>, wake: Arc<std::sync::Condvar
             let after = s.timeline.stats;
             // Every change to the served window appends a segment and advances these counters.
             if !early && (before.main != after.main || before.backup != after.backup) {
-                playlist = Some(Arc::from(s.timeline.render_for_decoder(s.main.playing_high)));
+                playlist = Some(Arc::from(s.timeline.render_since(s.main.playing_high, floor)));
             }
             match r {
                 Err(e) if e.to_string() == crate::gate::ACCOUNT_AUTH_EXPIRED => {
@@ -1205,7 +1221,7 @@ fn refresher(mut tw: Twitch, st: Arc<Mutex<State>>, wake: Arc<std::sync::Condvar
         if g.session.is_none() && g.want.is_none() && g.epoch == lent_at {
             if let Some(s) = taken {
                 if let Some(playlist) = playlist {
-                    g.publish_playlist(s.timeline.stats.main + s.timeline.stats.backup, playlist);
+                    g.publish_rendered(&s.timeline, s.main.playing_high, floor, playlist);
                 }
                 // Republish the envelope every refresh: an in-session
                 // re-resolve can change the pick (1440p HEVC <-> 1080p H.264)
@@ -1495,12 +1511,15 @@ mod tests {
         state.replay = Some(ready());
         session.timeline.push(&seg("ad", "ad"), &seg("backup", "live"), "live");
         state.publish_playlist(1, "backup".into());
+        state.replay_floor = 1;
         state.publish_break(&session);
         let st = Mutex::new(state);
         for index in 1..=3 {
             session.timeline.push(&seg(&format!("main{index}"), "live"), &[], "live");
-            super::publish_clean_main(&st, 0, None, &session.main, &session.timeline);
+            super::publish_clean_main(&st, 0, if index == 1 { 0 } else { 1 }, None, &session.main, &session.timeline);
             let mut g = st.lock().unwrap();
+            assert!(!g.playlist.contains("backup.ts"));
+            assert!(g.playlist.contains("main1.ts"));
             assert!(!g.in_break);
             assert_eq!(g.replay.is_some(), index < 3);
             g.publish_break(&session);
@@ -1670,9 +1689,15 @@ mod tests {
         {
             let mut g = proxy.state.lock().unwrap();
             assert!(!g.replay.as_ref().unwrap().claimed);
+            assert_eq!(g.replay_floor, 0);
+            g.playlist_seq = 27;
             g.last_publish = Some(at - Duration::from_secs(5));
         }
         assert!(proxy.replay_url().is_some());
+        let mut g = proxy.state.lock().unwrap();
+        assert_eq!(g.replay_floor, 27);
+        g.reset_live(None);
+        assert_eq!(g.replay_floor, 0);
     }
 
     #[test]
@@ -1878,7 +1903,7 @@ mod tests {
         let segments = crate::hls::parse_media("#EXTM3U\n#EXTINF:2,live\nfirst.ts\n", "https://example.test/master.m3u8", "ads").segments;
         session.timeline.push(&segments, &[], "live");
         let state = std::sync::Mutex::new(State::new(720));
-        super::publish_clean_main(&state, 0, Some("first"), &session.main, &session.timeline);
+        super::publish_clean_main(&state, 0, 0, Some("first"), &session.main, &session.timeline);
         state.lock().unwrap().requests = 4;
         let status = super::status_body(&state).unwrap();
         let status: serde_json::Value = serde_json::from_str(&status).unwrap();
@@ -1888,7 +1913,7 @@ mod tests {
         assert_eq!(status["refreshing"], true);
 
         state.lock().unwrap().reset_live(Some("second".into()));
-        super::publish_clean_main(&state, 0, Some("first"), &session.main, &session.timeline);
+        super::publish_clean_main(&state, 0, 0, Some("first"), &session.main, &session.timeline);
         let state = state.lock().unwrap();
         assert!(state.playlist.is_empty() && state.last_status.is_none());
         assert_eq!(state.generation, 1);

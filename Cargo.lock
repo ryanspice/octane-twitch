@@ -439,7 +439,7 @@ checksum = "9f7c3e4beb33f85d45ae3e3a1792185706c8e16d043238c593331cc7cd313b50"
 
 [[package]]
 name = "ot-app"
-version = "0.4.9"
+version = "0.4.10"
 dependencies = [
  "anyhow",
  "image",
@@ -451,7 +451,7 @@ dependencies = [
 
 [[package]]
 name = "ot-core"
-version = "0.4.9"
+version = "0.4.10"
 dependencies = [
  "anyhow",
  "serde",
@@ -462,7 +462,7 @@ dependencies = [
 
 [[package]]
 name = "otctl"
-version = "0.4.9"
+version = "0.4.10"
 dependencies = [
  "anyhow",
  "ot-core",

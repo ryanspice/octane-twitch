@@ -539,6 +539,7 @@ fn run() -> anyhow::Result<()> {
             unsafe { SDL_ShowCursor(SDL_DISABLE) };
             cursor_visible = false;
         }
+        images.set_viewing(app.can_hide_cursor() && player.phase == player::Phase::Playing);
         images.pump(3);
 
         let splash_el = ui_started_at.elapsed();
@@ -548,10 +549,13 @@ fn run() -> anyhow::Result<()> {
         let settled = if splash_done && !cfg!(feature = "test-hooks") { app.idle_video(&player) } else { None };
         let current = settled.map(|layer| (layer, images.revision));
         if current.is_some_and(|key| reuse_video_layer(invalidate, settled_revision, key, last_swap.elapsed())
-            && app.unchanged_video_layer(key.0, gfx.draw_calls)) && !images.animation_due(Instant::now()) {
-            idle_skips += 1;
-            std::thread::sleep(Duration::from_millis(16));
-            continue;
+            && app.unchanged_video_layer(key.0, gfx.draw_calls)) {
+            let delay = idle_delay(last_swap.elapsed(), images.animation_delay(Instant::now()));
+            if !delay.is_zero() {
+                idle_skips += 1;
+                std::thread::sleep(delay);
+                continue;
+            }
         }
         settled_revision = current;
         images.begin_frame();
@@ -642,6 +646,27 @@ fn run() -> anyhow::Result<()> {
     std::thread::sleep(Duration::from_millis(300));
     unsafe { SDL_Quit() };
     Ok(())
+}
+
+// Only coalesce redraws caused by emotes. Input, new chat, changed video
+// layers and completed images bypass this wait. Animations use absolute
+// timestamps so multiple independent clocks cannot force a swap per emote.
+fn idle_delay(elapsed: Duration, animation: Option<Duration>) -> Duration {
+    let until_refresh = Duration::from_millis(200).saturating_sub(elapsed);
+    let until_frame = Duration::from_millis(33).saturating_sub(elapsed);
+    let delay = animation.map_or(Duration::from_millis(32), |d| d.max(until_frame));
+    delay.min(Duration::from_millis(32)).min(until_refresh)
+}
+
+#[test]
+fn settled_emotes_share_a_frame_and_maintenance_remains_bounded() {
+    let ms = Duration::from_millis;
+    assert_eq!(idle_delay(ms(0), None), ms(32));
+    assert_eq!(idle_delay(ms(16), Some(ms(0))), ms(17));
+    assert_eq!(idle_delay(ms(34), Some(ms(0))), ms(0));
+    assert_eq!(idle_delay(ms(40), Some(ms(7))), ms(7));
+    assert_eq!(idle_delay(ms(196), None), ms(4));
+    assert_eq!(idle_delay(ms(200), Some(ms(90))), ms(0));
 }
 
 fn reuse_video_layer(invalidate: bool, settled: Option<(app::VideoLayer, u64)>, revision: (app::VideoLayer, u64), elapsed: Duration) -> bool {
