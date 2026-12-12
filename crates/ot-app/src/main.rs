@@ -534,14 +534,15 @@ fn run() -> anyhow::Result<()> {
         let splash_done = splash_fade.is_some_and(|t| t.elapsed() >= Duration::from_millis(450));
         // A skipped swap leaves the compositor's UI surface in place, with
         // live video underneath. Drain input, chat and media on every tick.
-        let settled = splash_done && !cfg!(feature = "test-hooks") && app.idle_video(&player);
-        if settled && reuse_video_layer(invalidate, settled_revision, images.revision, last_swap.elapsed())
-            && app.unchanged_video_layer(gfx.draw_calls) && !images.animation_due(Instant::now()) {
+        let settled = if splash_done && !cfg!(feature = "test-hooks") { app.idle_video(&player) } else { None };
+        let current = settled.map(|layer| (layer, images.revision));
+        if current.is_some_and(|key| reuse_video_layer(invalidate, settled_revision, key, last_swap.elapsed())
+            && app.unchanged_video_layer(key.0, gfx.draw_calls)) && !images.animation_due(Instant::now()) {
             idle_skips += 1;
             std::thread::sleep(Duration::from_millis(16));
             continue;
         }
-        settled_revision = settled.then_some(images.revision);
+        settled_revision = current;
         images.begin_frame();
         if splash_done {
             gfx.begin(app.clear());
@@ -629,18 +630,32 @@ fn run() -> anyhow::Result<()> {
     Ok(())
 }
 
-fn reuse_video_layer(invalidate: bool, settled: Option<u64>, revision: u64, elapsed: Duration) -> bool {
+fn reuse_video_layer(invalidate: bool, settled: Option<(app::VideoLayer, u64)>, revision: (app::VideoLayer, u64), elapsed: Duration) -> bool {
     !invalidate && settled == Some(revision) && elapsed < Duration::from_millis(200)
 }
 
 #[test]
 fn reuse_only_a_recent_settled_surface_until_input_or_an_image_change() {
+    use app::VideoLayer::{Playing, Waiting};
+    use ot_core::server::BreakPicture;
     let tick = Duration::from_millis(16);
-    assert!(reuse_video_layer(false, Some(2), 2, tick));
-    assert!(!reuse_video_layer(false, None, 2, tick));
-    assert!(!reuse_video_layer(true, Some(2), 2, tick));
-    assert!(!reuse_video_layer(false, Some(2), 3, tick));
-    assert!(!reuse_video_layer(false, Some(2), 2, Duration::from_millis(200)));
+    let live = Playing(BreakPicture::Off);
+    let waiting = Waiting { elapsed_s: 3, has_frame: false };
+    for layer in [live, waiting, Playing(BreakPicture::Replay), Playing(BreakPicture::Small), Playing(BreakPicture::Backup)] {
+        let old = Some((layer, 2));
+        assert!(reuse_video_layer(false, old, (layer, 2), tick));
+        assert!(!reuse_video_layer(false, None, (layer, 2), tick));
+        assert!(!reuse_video_layer(true, old, (layer, 2), tick));
+        assert!(!reuse_video_layer(false, old, (layer, 3), tick));
+        assert!(!reuse_video_layer(false, old, (layer, 2), Duration::from_millis(200)));
+        if layer != waiting {
+            assert!(!reuse_video_layer(false, old, (waiting, 2), tick));
+            assert!(!reuse_video_layer(false, Some((waiting, 2)), (layer, 2), tick));
+        }
+    }
+    for changed in [Waiting { elapsed_s: 4, has_frame: false }, Waiting { elapsed_s: 3, has_frame: true }] {
+        assert!(!reuse_video_layer(false, Some((waiting, 2)), (changed, 2), tick));
+    }
 }
 
 /// webOS 5+: the exported window the media pipeline renders into, covering the whole screen.

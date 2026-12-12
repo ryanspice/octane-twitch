@@ -4,6 +4,12 @@ Each release's ipk is attached to its GitHub Release. Versions follow [Semantic 
 
 ## [Unreleased]
 
+## [0.4.6]
+
+- Avoid redrawing an unchanged break preview, small-video frame or recording overlay
+  at TV refresh speed. Changes to the timer, preview, chat, controls and video
+  placement still trigger a fresh frame.
+
 ## [0.4.5]
 
 - Channel Up and Down now recognize the remote codes seen on the LG C3.

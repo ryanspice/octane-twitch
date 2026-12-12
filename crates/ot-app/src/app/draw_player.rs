@@ -253,7 +253,7 @@ impl App {
     /// Leave the last clean frame on the decoder plane. Before the first frame
     /// there is no video to preserve, so center the thumbnail on a dark field.
     fn draw_break_preview(&self, g: &mut Gfx, t: &mut Text, img: &mut Images, player: &Player, v: Rect) {
-        let has_frame = player.phase == Phase::Playing && player.media_id_present() && player.played_once;
+        let has_frame = player.has_break_frame();
         let preview = img.get_refreshing(&player.preview_url, BREAK_PREVIEW_INTERVAL);
         let elapsed = player.break_wait_s().unwrap_or(0);
         let caption = format!("{}  ·  {}:{:02}", tr("Ad break"), elapsed / 60, elapsed % 60);

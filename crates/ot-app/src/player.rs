@@ -572,6 +572,10 @@ impl Player {
         self.waiting_since.map(|start| start.elapsed().as_secs())
     }
 
+    pub fn has_break_frame(&self) -> bool {
+        self.phase == Phase::Playing && self.media_id_present() && self.played_once
+    }
+
     fn update_break_picture(&mut self, picture: BreakPicture, now: Instant) {
         self.break_picture = picture;
         if self.break_picture() == BreakPicture::Waiting {

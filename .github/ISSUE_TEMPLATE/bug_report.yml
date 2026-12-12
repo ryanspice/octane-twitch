@@ -29,7 +29,7 @@ body:
     attributes:
       label: Octane version
       description: Shown at the bottom of Settings.
-      placeholder: "0.4.5"
+      placeholder: "0.4.6"
   - type: dropdown
     id: mode
     attributes:

@@ -37,20 +37,28 @@ impl App {
         self.screen == Screen::Player && self.compose.is_none() && self.qmenu.is_none() && self.unf_box.is_none()
     }
 
-    /// webOS composites video on a separate plane. Require settled playback
-    /// both when drawing a reusable layer and when considering reusing it.
-    pub fn idle_video(&self, player: &Player) -> bool {
-        self.can_hide_cursor() && self.gating == Gating::Open
-            && player.phase == Phase::Playing && !player.paused && player.played_once
+    /// webOS composites video on a separate plane. A waiting preview is
+    /// static even before the first frame. Ordinary loading animates.
+    pub fn idle_video(&self, player: &Player) -> Option<VideoLayer> {
+        let now = Instant::now();
+        let idle = self.can_hide_cursor() && self.gating == Gating::Open && !player.paused
             && self.playing.as_ref().is_some_and(|c| c.kind == Kind::Stream)
             && self.loading_since.is_none() && self.loading_fade.is_none()
-            && Instant::now() >= self.overlay_until && self.skip_muted_to().is_none()
-            && !self.toast.as_ref().is_some_and(|t| Instant::now() < t.until)
-            && self.break_picture(player) == BreakPicture::Off
+            && now >= self.overlay_until && self.skip_muted_to().is_none()
+            && !self.toast.as_ref().is_some_and(|t| now < t.until);
+        if !idle { return None; }
+        match self.break_picture(player) {
+            BreakPicture::Waiting if matches!(player.phase, Phase::Playing | Phase::Loading) =>
+                Some(VideoLayer::Waiting { elapsed_s: player.break_wait_s().unwrap_or(0), has_frame: player.has_break_frame() }),
+            picture if player.phase == Phase::Playing && player.played_once => Some(VideoLayer::Playing(picture)),
+            _ => None,
+        }
     }
 
-    pub fn unchanged_video_layer(&self, draws: u32) -> bool {
-        self.chat.as_ref().map_or(draws == 0, |chat| chat.can_reuse())
+    pub fn unchanged_video_layer(&self, layer: VideoLayer, draws: u32) -> bool {
+        // The preview and small-video mask have their own draw calls even without chat.
+        let static_mask = matches!(layer, VideoLayer::Waiting { .. } | VideoLayer::Playing(BreakPicture::Small));
+        self.chat.as_ref().map_or(draws == 0 || static_mask, |chat| chat.can_reuse())
     }
 
     /// The accent fade, the chat settings' example and the backdrop's fade.

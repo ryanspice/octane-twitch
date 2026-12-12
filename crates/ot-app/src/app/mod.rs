@@ -29,6 +29,13 @@ use ot_core::history::{self as hist, HistoryAnswer, WatchHistory};
 use crate::prefs::HistoryMode;
 use std::collections::HashMap;
 
+/// A change to the video cutout or break caption always needs a fresh swap.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum VideoLayer {
+    Playing(BreakPicture),
+    Waiting { elapsed_s: u64, has_frame: bool },
+}
+
 mod draw_menu;
 mod draw_player;
 mod draw_screens;
