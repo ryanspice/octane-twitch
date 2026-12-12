@@ -130,6 +130,11 @@ impl LiveSession {
         }
         batch.retain(|s| self.timeline.advances_edge(s));
         batch.first_mut()?.discontinuity = true;
+        self.activate_trial(index, feed);
+        Some((index, batch))
+    }
+
+    fn activate_trial(&mut self, index: usize, feed: Upstream) {
         // Reuse an existing polling slot. No permanent extra GET per tick.
         let original = Box::new(std::mem::replace(&mut self.backups[index], feed));
         self.fresh = Trial::Active { index, original };
@@ -137,7 +142,24 @@ impl LiveSession {
         self.backup_at = index;
         self.backup_idle_polls = 0;
         self.backup_err_streak = 0;
-        Some((index, batch))
+    }
+
+    /// Only carry the feed that actually contributed the latest clean picture.
+    pub(crate) fn trial_for_downshift(&self) -> Option<&Upstream> {
+        let Trial::Active { index, .. } = &self.fresh else { return None };
+        let feed = &self.backups[*index];
+        (self.main.playing_high && self.timeline.in_break() && self.last_backup == Some(*index)
+            && feed.url.is_some() && feed.last_batch_ads == 0 && feed.cursor.next_seq.is_some()
+            && feed.last_new.is_some_and(|at| at.elapsed() < Upstream::BACKUP_STALL)).then_some(feed)
+    }
+
+    pub(crate) fn resume_trial(&mut self, feed: Upstream) {
+        if feed.last_new.is_none_or(|at| at.elapsed() >= Upstream::BACKUP_STALL) { return; }
+        let Some(index) = self.backups.iter().position(|b| b.way == feed.way) else { return };
+        // The clean pool was restored first. Keep its original slot for
+        // break end, even if the very first new main poll is already clean.
+        self.activate_trial(index, feed);
+        self.was_breaking = true;
     }
 
     pub(super) fn retire_stalled_trial(&mut self) {
@@ -155,6 +177,19 @@ impl LiveSession {
             self.backups[index] = *original;
             self.backup_gap[index] = true;
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn simulate_trial_picture(&mut self) {
+        let ad = crate::hls::parse_media("#EXTINF:2,ad\nad.ts", "https://example.test/ad.m3u8", "").segments;
+        let video = crate::hls::parse_media("#EXTINF:2,live\nnext.ts", "https://example.test/fresh.m3u8", "").segments;
+        let index = self.backups.iter().position(|b| b.way.player_type == "site").unwrap();
+        let mut feed = Upstream::new(self.backups[index].way.clone(), 1080);
+        feed.url = Some("fresh".into());
+        feed.cursor.next_seq = Some(42);
+        feed.last_new = Some(Instant::now());
+        self.activate_trial(index, feed);
+        self.push_clean(&ad, Some((index, video)), "live");
     }
 }
 
@@ -247,6 +282,29 @@ mod tests {
         assert!(send.send(Confirmed { feed, batch: batch(4, 2), at: Instant::now() }).is_err());
         assert!(s.take_fresh_feed().is_none());
         assert_eq!(s.backups[0].url.as_deref(), Some("warm"));
+    }
+
+    #[test]
+    fn downshift_preserves_the_warm_slot_and_rejects_stale_trials() {
+        let tw = Twitch::new(Default::default(), None);
+        let mut s = starving(&tw);
+        s.main.playing_high = true;
+        s.simulate_trial_picture();
+        let feed = s.trial_for_downshift().unwrap().clone();
+        let mut next = LiveSession::new(&tw, "test", 1080);
+        let i = next.backups.iter().position(|b| b.way == feed.way).unwrap();
+        next.backups[i].url = Some("prior".into());
+        next.backups[i].resolved_before_break = true;
+        next.resume_trial(feed.clone());
+        assert!(next.was_breaking && next.poll_indices().contains(&i));
+        assert_eq!(next.backups[i].cursor.next_seq, Some(42));
+        assert!(!next.backups[i].resolved_before_break);
+        next.on_break_end();
+        assert_eq!(next.backups[i].url.as_deref(), Some("prior"));
+        let mut expired = feed;
+        expired.last_new = Some(Instant::now() - Upstream::BACKUP_STALL);
+        next.resume_trial(expired);
+        assert_eq!(next.fresh_status(), "idle");
     }
 
     #[test]

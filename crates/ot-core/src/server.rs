@@ -112,6 +112,9 @@ pub struct State {
     backup_pool: Vec<(crate::config::Way, Option<String>, crate::live::Cursor)>,
     /// Login the backup pool belongs to.
     pool_login: String,
+    /// Temporary guest feed for a single HEVC to AVC break restart. Keep it
+    /// separate from the warm pool even while the refresher owns the session.
+    downshift: Option<(String, Box<crate::live::Upstream>)>,
 }
 
 /// What the last clean publication can supply during a commercial break.
@@ -234,11 +237,16 @@ impl State {
             debug_status: None,
             backup_pool: Vec::new(),
             pool_login: String::new(),
+            downshift: None,
         }
     }
 
     /// Discard all published state for the old live channel, even if the next lookup fails.
     fn reset_live(&mut self, want: Option<String>) {
+        if !self.high || !self.in_break || self.max_height != 1080
+            || !self.downshift.as_ref().zip(want.as_ref()).is_some_and(|((login, _), next)| login.eq_ignore_ascii_case(next)) {
+            self.downshift = None;
+        }
         // Only an immediate restart of the same channel can reuse its signed backup URLs.
         if !want.as_ref().is_some_and(|login| login.eq_ignore_ascii_case(&self.pool_login)) {
             self.pool_login.clear();
@@ -308,6 +316,27 @@ impl State {
         if pool.iter().any(|(_, url, _)| url.is_some()) {
             self.pool_login.clone_from(&s.login);
             self.backup_pool = pool;
+        }
+    }
+
+    fn finish_refresh(&mut self, session: LiveSession, auth: Option<&str>) {
+        self.publish_break(&session);
+        self.downshift = if self.auth.as_deref() == auth {
+            session.trial_for_downshift().map(|feed| (session.login.clone(), Box::new(feed.clone())))
+        } else {
+            None
+        };
+        self.session = Some(session);
+    }
+
+    fn restore_backups(&mut self, session: &mut LiveSession) {
+        if self.pool_login == session.login && !self.backup_pool.is_empty() {
+            session.restore_backup_pool(self.backup_pool.clone());
+        }
+        if let Some((login, feed)) = self.downshift.take() {
+            if login == session.login && session.main.max_height == 1080 {
+                session.resume_trial(*feed);
+            }
         }
     }
 
@@ -425,6 +454,7 @@ impl Proxy {
             g.auth = token;
             g.pool_login.clear();
             g.backup_pool.clear();
+            g.downshift = None;
             g.vod_epoch += 1;
             g.vod.clear();
             g.vod_cache = None;
@@ -716,6 +746,7 @@ fn publish_clean_main(st: &Mutex<State>, epoch: u64, first_login: Option<&str>, 
     g.publish_playlist(timeline.stats.main + timeline.stats.backup, playlist);
     g.publish_envelope(main);
     g.in_break = false;
+    g.downshift = None;
     g.replay = None;
     g.break_picture = BreakPicture::Off;
     g.last_ad_at = None;
@@ -826,11 +857,9 @@ fn refresher(mut tw: Twitch, st: Arc<Mutex<State>>, wake: Arc<std::sync::Condvar
             // (down-switch then up-switch then down again) — taking it left
             // every later restart pool-less.
             {
-                let g = st.lock().unwrap();
-                if g.pool_login == login.to_lowercase() && !g.backup_pool.is_empty() {
-                    let pool = g.backup_pool.clone();
-                    s.restore_backup_pool(pool);
-                }
+                let mut g = st.lock().unwrap();
+                if g.epoch != want_epoch { continue 'refresh; }
+                g.restore_backups(&mut s);
             }
             if let Some((from, len)) = fake_break {
                 let t = Instant::now() + from;
@@ -881,12 +910,11 @@ fn refresher(mut tw: Twitch, st: Arc<Mutex<State>>, wake: Arc<std::sync::Condvar
                         if let Some(playlist) = playlist {
                             g.publish_playlist(s.timeline.stats.main + s.timeline.stats.backup, playlist);
                         }
-                        g.publish_break(&s);
                         if !early {
                             g.publish_envelope(&s.main);
                         }
                         g.last_status = Some(status);
-                        g.session = Some(s);
+                        g.finish_refresh(s, tw.auth.as_deref());
                         g.error = None;
                         g.offline_streak = 0;
                         g.network_down = false;
@@ -1042,7 +1070,6 @@ fn refresher(mut tw: Twitch, st: Arc<Mutex<State>>, wake: Arc<std::sync::Condvar
                 if let Some(playlist) = playlist {
                     g.publish_playlist(s.timeline.stats.main + s.timeline.stats.backup, playlist);
                 }
-                g.publish_break(&s);
                 // Republish the envelope every refresh: an in-session
                 // re-resolve can change the pick (1440p HEVC <-> 1080p H.264)
                 // and a stale master would strand the TV decoder.
@@ -1050,7 +1077,7 @@ fn refresher(mut tw: Twitch, st: Arc<Mutex<State>>, wake: Arc<std::sync::Condvar
                     g.publish_envelope(&s.main);
                 }
                 g.last_status = status;
-                g.session = Some(s);
+                g.finish_refresh(s, tw.auth.as_deref());
             }
         }
     }
@@ -1619,6 +1646,45 @@ mod tests {
         state.session.as_mut().unwrap().restore_backup_pool(pool);
         state.remember_clean_backups();
         assert_eq!(state.backup_pool[1].1.as_deref(), Some("small"));
+    }
+
+    #[test]
+    fn confirmed_guest_survives_only_one_matching_codec_downshift() {
+        let tw = crate::twitch::Twitch::new(Default::default(), None);
+        let start = || {
+            let mut state = State::new(1440);
+            let mut session = crate::live::LiveSession::new(&tw, "channel", 1440);
+            session.main.playing_high = true;
+            session.simulate_trial_picture();
+            state.publish_envelope(&session.main);
+            state.finish_refresh(session, None);
+            assert!(state.downshift.is_some() && state.backup_pool.is_empty());
+            // The UI can request the switch while the proxy polls outside the lock.
+            state.session.take();
+            let proxy = Proxy { state: Arc::new(std::sync::Mutex::new(state)), wake: Arc::new(std::sync::Condvar::new()), port: 0 };
+            proxy.set_max_height(1080);
+            proxy
+        };
+        let proxy = start();
+        proxy.switch("CHANNEL");
+        let mut next = crate::live::LiveSession::new(&tw, "channel", 1080);
+        proxy.state.lock().unwrap().restore_backups(&mut next);
+        assert_eq!(next.fresh_status(), "active");
+        let pool = next.take_backup_pool();
+        assert!(pool.iter().any(|(_, url, cursor)| url.as_deref() == Some("fresh") && cursor.next_seq == Some(42)));
+        let mut again = crate::live::LiveSession::new(&tw, "channel", 1080);
+        proxy.state.lock().unwrap().restore_backups(&mut again);
+        assert_eq!(again.fresh_status(), "idle");
+        let other = start();
+        other.switch("other");
+        assert!(other.state.lock().unwrap().downshift.is_none());
+        let signed = start();
+        signed.switch("channel");
+        signed.set_auth(Some("test".into()));
+        assert!(signed.state.lock().unwrap().downshift.is_none());
+        let stopped = start();
+        stopped.stop();
+        assert!(stopped.state.lock().unwrap().downshift.is_none());
     }
 
     #[test]

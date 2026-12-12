@@ -70,6 +70,7 @@ impl Cursor {
     }
 }
 
+#[derive(Clone)]
 pub struct Upstream {
     pub way: Way,
     pub max_height: u32,
