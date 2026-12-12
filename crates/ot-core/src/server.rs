@@ -52,6 +52,7 @@ pub struct State {
     /// Bumped on every switch: the player must load the stream again.
     pub generation: u64,
     pub fake_break: Option<(Duration, Duration)>,
+    fake_window: Option<(Instant, Instant)>,
     /// Test hooks (issue 1): main's playlist stuck (from, len) and one failed fetch (at), after each session starts;
     /// repeats appended as 0.1.0 did.
     pub fake_stuck: Option<(Duration, Duration)>,
@@ -273,6 +274,7 @@ impl State {
             want: None,
             generation: 0,
             fake_break: None,
+            fake_window: None,
             fake_stuck: None,
             fake_error: None,
             allow_repeats: false,
@@ -357,6 +359,12 @@ impl State {
     }
 
     fn publish_playlist(&mut self, seq: u64, playlist: Arc<str>) {
+        if playlist.is_empty() {
+            // A backup is available for the AVC restart. Preserve the last
+            // HEVC window without treating it as decoder or replay progress.
+            self.last_publish = Some(Instant::now());
+            return;
+        }
         if let Some(r) = self.replay.as_mut().filter(|_| seq > self.playlist_seq) {
             // A newly joined feed can send three buffered segments at once.
             // Require another advancing poll before leaving a moving replay.
@@ -860,7 +868,7 @@ fn status_body(st: &Mutex<State>) -> std::io::Result<Arc<str>> {
 
 /// The clean main timeline can be served while its backup refreshes are still in flight.
 fn publish_clean_main(st: &Mutex<State>, epoch: u64, first_login: Option<&str>, main: &crate::live::Upstream, timeline: &crate::timeline::Timeline) {
-    let playlist = Arc::from(timeline.render());
+    let playlist = Arc::from(timeline.render_for_decoder(main.playing_high));
     let first_status = first_login.map(|login| Arc::new(serde_json::json!({
         "login": login, "main": timeline.stats.main, "backup": timeline.stats.backup,
         "main_quality": main.quality, "breaks": timeline.stats.breaks,
@@ -972,7 +980,13 @@ fn refresher(mut tw: Twitch, st: Arc<Mutex<State>>, wake: Arc<std::sync::Condvar
                 g.want.is_none() && (g.session.is_none() || g.codec_flipped)
             }).unwrap();
             tw.auth.clone_from(&g.auth);
-            g.want.take().map(|login| (login, g.epoch, g.max_height, g.fake_break, g.fake_stuck, g.fake_error, g.allow_repeats))
+            if let Some((from, len)) = g.fake_break.take() {
+                // A simulated midroll is one wall-clock interval across
+                // decoder restarts, just like the broadcast it represents.
+                let start = Instant::now() + from;
+                g.fake_window = Some((start, start + len));
+            }
+            g.want.take().map(|login| (login, g.epoch, g.max_height, g.fake_window, g.fake_stuck, g.fake_error, g.allow_repeats))
         };
         if let Some((login, want_epoch, max_height, fake_break, fake_stuck, fake_error, allow_repeats)) = init {
             let mut s = LiveSession::new(&tw, &login, max_height);
@@ -987,10 +1001,7 @@ fn refresher(mut tw: Twitch, st: Arc<Mutex<State>>, wake: Arc<std::sync::Condvar
                 if g.epoch != want_epoch { continue 'refresh; }
                 g.restore_backups(&mut s);
             }
-            if let Some((from, len)) = fake_break {
-                let t = Instant::now() + from;
-                s.fake_break = Some((t, t + len));
-            }
+            s.fake_break = fake_break;
             let now = Instant::now();
             s.main.fake_stuck = fake_stuck.map(|(from, len)| (now + from, now + from + len));
             s.main.fake_error = fake_error.map(|at| now + at);
@@ -1029,7 +1040,7 @@ fn refresher(mut tw: Twitch, st: Arc<Mutex<State>>, wake: Arc<std::sync::Condvar
             match init_result {
                 Ok(early) => {
                     log(&format!("session {login}: main {} {}, backup {}, [{}]", s.main.way.player_type, s.main.quality, s.backup_quality(), s.timeline.sketch()));
-                    let playlist = (!early && !s.timeline.segments().is_empty()).then(|| Arc::from(s.timeline.render()));
+                    let playlist = (!early && !s.timeline.segments().is_empty()).then(|| Arc::from(s.timeline.render_for_decoder(s.main.playing_high)));
                     let status = session_status(&s);
                     let mut g = st.lock().unwrap();
                     if g.epoch == want_epoch && g.want.is_none() {
@@ -1104,7 +1115,7 @@ fn refresher(mut tw: Twitch, st: Arc<Mutex<State>>, wake: Arc<std::sync::Condvar
             let after = s.timeline.stats;
             // Every change to the served window appends a segment and advances these counters.
             if !early && (before.main != after.main || before.backup != after.backup) {
-                playlist = Some(Arc::from(s.timeline.render()));
+                playlist = Some(Arc::from(s.timeline.render_for_decoder(s.main.playing_high)));
             }
             match r {
                 Err(e) if e.to_string() == crate::gate::ACCOUNT_AUTH_EXPIRED => {
@@ -1587,6 +1598,19 @@ mod tests {
         assert!(g.replay.is_none());
         drop(g);
         assert!(!update_replay(&st, "valid", |_| panic!("expired writer")));
+    }
+
+    #[test]
+    fn withheld_backup_does_not_boot_or_advance_a_high_decoder() {
+        let mut g = State::new(1440);
+        let generation = g.generation;
+        g.publish_playlist(2, "".into());
+        assert_eq!((g.generation, g.playlist_seq), (generation, 0));
+        g.publish_playlist(3, "hevc".into());
+        g.publish_playlist(4, "".into());
+        assert_eq!(g.playlist.as_ref(), "hevc");
+        assert_eq!((g.generation, g.playlist_seq), (generation + 1, 3));
+        assert!(g.last_publish.is_some());
     }
 
     #[test]

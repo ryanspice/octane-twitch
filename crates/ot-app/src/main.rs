@@ -621,6 +621,7 @@ fn run() -> anyhow::Result<()> {
                 "break_wait_s": player.break_wait_s(),
                 "break_advancing": playback.break_advancing, "playlist_seq": playback.progress.1,
                 "proxy_generation": playback.progress.0, "network_down": playback.network_down,
+                "high_codec": playback.high, "test_hooks": cfg!(feature = "test-hooks"),
                 "surf_w": surf_w, "surf_h": surf_h, "scale": scale,
                 "rss_kb": rss, "memory": memory,
                 "pos": player.position, "dur": player.duration, "paused": player.paused,

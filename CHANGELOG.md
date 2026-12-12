@@ -4,6 +4,12 @@ Each release's ipk is attached to its GitHub Release. Versions follow [Semantic 
 
 ## [Unreleased]
 
+## [0.4.8]
+
+- Keep H.264 backup segments out of the 1440p HEVC playlist while the TV changes decoders. Preserve media and discontinuity sequence numbers when main video returns.
+- Write animated emotes directly into the upload buffer and compact long animations in place, preserving frame timing and avoiding a second set of frame images.
+- Report codec family and test-hook status in local diagnostics. Simulated breaks now follow a single clock through decoder restarts.
+
 ## [0.4.7]
 
 - Prepare delayed replay during a stalled backup and recheck live supply before switching. Allow one delayed retry for temporary network failures or a recording that hasn't appeared yet.

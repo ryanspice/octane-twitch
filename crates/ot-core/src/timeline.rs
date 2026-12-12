@@ -234,12 +234,26 @@ impl Timeline {
     }
 
     pub fn render(&self) -> String {
+        self.render_for_decoder(false)
+    }
+
+    /// AVC backups must never reach the HEVC decoder, even between the
+    /// proxy publication and the next UI tick. On return retain the original
+    /// sequence numbers of the main-only suffix, including its first splice.
+    pub(crate) fn render_for_decoder(&self, high: bool) -> String {
+        let skip = if high {
+            self.segs.iter().rposition(|s| s.source == Source::Backup).map_or(0, |i| i + 1)
+        } else { 0 };
+        if skip > 0 && skip == self.segs.len() { return String::new(); }
+        let removed = if skip == 0 { 0 } else {
+            self.segs[..=skip].iter().filter(|s| s.discontinuity).count() as u64
+        };
         let mut out = format!(
             "#EXTM3U\n#EXT-X-VERSION:6\n#EXT-X-TARGETDURATION:{}\n#EXT-X-MEDIA-SEQUENCE:{}\n#EXT-X-DISCONTINUITY-SEQUENCE:{}\n",
-            self.target_duration, self.first_seq, self.disc_seq
+            self.target_duration, self.first_seq + skip as u64, self.disc_seq + removed
         );
         let mut cur_map: Option<&str> = None;
-        for (i, s) in self.segs.iter().enumerate() {
+        for (i, s) in self.segs[skip..].iter().enumerate() {
             if s.discontinuity && i > 0 {
                 out.push_str("#EXT-X-DISCONTINUITY\n");
                 cur_map = None;
@@ -279,6 +293,24 @@ mod tests {
             program_date_time: None,
             discontinuity: false,
             ad_marker: false,
+        }
+    }
+
+    #[test]
+    fn hevc_never_advertises_avc_even_on_an_overlapping_return() {
+        let mut t = Timeline::new(4);
+        t.push(&[seg(1, "live", "high")], &[], "live");
+        assert_eq!(t.render_for_decoder(true), t.render());
+        t.push(&[seg(2, "Amazon", "ad")], &[seg(2, "live", "low")], "live");
+        assert!(t.render_for_decoder(true).is_empty());
+        assert!(t.render().contains("/low/"));
+        for seq in 3..=6 {
+            t.push(&[seg(seq, "live", "high")], &[], "live");
+            let high = t.render_for_decoder(true);
+            assert!(!high.contains("/low/"));
+            assert!(high.contains("#EXT-X-MEDIA-SEQUENCE:2\n"));
+            assert!(high.contains("#EXT-X-DISCONTINUITY-SEQUENCE:2\n"));
+            assert_eq!(high.matches("#EXT-X-MAP:").count(), 1);
         }
     }
 

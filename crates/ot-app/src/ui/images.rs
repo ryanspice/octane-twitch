@@ -205,7 +205,17 @@ fn animation_sheet(mut iter: impl Iterator<Item = image::Frame>) -> Option<Decod
     // Limit complete rows, including padding in the last row of the sheet.
     let rows_max = (SHEET_W / fh).min(SHEET_PIXELS / (cols_max * fw * fh));
     let limit = ((cols_max * rows_max) as usize).min(MAX_FRAMES);
-    let mut frames: Vec<image::RgbaImage> = Vec::with_capacity(limit);
+    // Store directly in upload order. A second full set of decoded frames
+    // would sit outside the pixel reservation while building the sheet.
+    let cols = cols_max.min(limit as u32);
+    let sw = cols * fw;
+    let mut sheet = Vec::<u8>::new();
+    let row_bytes = (sw * fh * 4) as usize;
+    let line = (fw * 4) as usize;
+    let offset = |i: usize, y: u32| {
+        let i = i as u32;
+        (((i / cols * fh + y) * sw + i % cols * fw) * 4) as usize
+    };
     let mut ends = Vec::with_capacity(limit);
     let mut stride = 1;
     let mut elapsed = 0u32;
@@ -213,9 +223,14 @@ fn animation_sheet(mut iter: impl Iterator<Item = image::Frame>) -> Option<Decod
         let (n, d) = frame.delay().numer_denom_ms();
         let ms = n.checked_div(d).unwrap_or(100);
         elapsed = elapsed.saturating_add(if ms < 20 { 100 } else { ms });
-        if i % stride == 0 && frames.len() == limit {
+        if i % stride == 0 && ends.len() == limit {
             // Keep frames 0,2,4,... with the end time of the last frame in each pair.
-            frames = frames.into_iter().step_by(2).collect();
+            for dst in 1..limit.div_ceil(2) {
+                for y in 0..fh {
+                    let src = offset(dst * 2, y);
+                    sheet.copy_within(src..src + line, offset(dst, y));
+                }
+            }
             ends = ends.chunks(2).map(|pair| *pair.last().unwrap()).collect();
             stride *= 2;
         }
@@ -227,26 +242,37 @@ fn animation_sheet(mut iter: impl Iterator<Item = image::Frame>) -> Option<Decod
         if u64::from(buf.width()) * u64::from(buf.height()) > ANIM_MAX_PIXELS {
             return None;
         }
-        frames.push(if buf.dimensions() == (fw, fh) { buf } else {
+        let small = if buf.dimensions() == (fw, fh) { buf } else {
             image::imageops::resize(&buf, fw, fh, image::imageops::FilterType::Triangle)
-        });
+        };
+        let idx = ends.len();
+        let needed = (idx / cols as usize + 1) * row_bytes;
+        if needed > sheet.len() {
+            sheet.try_reserve_exact(needed - sheet.len()).ok()?;
+            sheet.resize(needed, 0);
+        }
+        for y in 0..fh {
+            let d = offset(idx, y);
+            let src = y as usize * line;
+            sheet[d..d + line].copy_from_slice(&small.as_raw()[src..src + line]);
+        }
         ends.push(elapsed);
     }
-    if frames.len() < 2 {
+    if ends.len() < 2 {
         return None;
     }
-    let cols = cols_max.min(frames.len() as u32);
-    let rows = (frames.len() as u32).div_ceil(cols);
-    let (sw, sh) = (cols * fw, rows * fh);
-    let mut sheet = vec![0u8; (sw * sh * 4) as usize];
-    for (i, small) in frames.iter().enumerate() {
-        let (cx, cy) = ((i as u32 % cols) * fw, (i as u32 / cols) * fh);
-        for y in 0..fh {
-            let src = &small.as_raw()[(y * fw * 4) as usize..((y + 1) * fw * 4) as usize];
-            let d = (((cy + y) * sw + cx) * 4) as usize;
-            sheet[d..d + src.len()].copy_from_slice(src);
+    let cols = cols.min(ends.len() as u32);
+    let sh = (ends.len() as u32).div_ceil(cols) * fh;
+    let width = cols * fw;
+    if width < sw {
+        for y in 1..fh {
+            let src = (y * sw * 4) as usize;
+            sheet.copy_within(src..src + (width * 4) as usize, (y * width * 4) as usize);
         }
     }
+    let sw = width;
+    sheet.truncate((sw * sh * 4) as usize);
+    sheet.shrink_to_fit();
     Some(Decoded { px: sheet, w: sw, h: sh, palette, anim: Some(Anim { cols, fw, fh, ends }), _reservation: None })
 }
 
@@ -658,6 +684,24 @@ mod tests {
         assert_eq!(queue.queue.len(), MAX_PENDING);
         assert!(!queue.queue.iter().any(|j| j.url == "x1"));
         assert_eq!(queue.queue.back().unwrap().url, "current");
+    }
+
+    #[test]
+    fn compacted_animation_preserves_pixels_across_rows_and_sampling_passes() {
+        for count in [2, 47, 49, 97, 240] {
+            let frames = (0..count).map(|i| image::Frame::new(image::RgbaImage::from_fn(
+                100, 7, |x, y| image::Rgba([i as u8, x as u8, y as u8, 255]))));
+            let sheet = animation_sheet(frames).unwrap();
+            let anim = sheet.anim.unwrap();
+            let stride = (count as usize).div_ceil(MAX_FRAMES).next_power_of_two();
+            assert_eq!(sheet.px.len(), (sheet.w * sheet.h * 4) as usize);
+            for i in 0..anim.ends.len() as u32 {
+                let x = i % anim.cols * 100 + 99;
+                let y = i / anim.cols * 7 + 6;
+                let start = ((y * sheet.w + x) * 4) as usize;
+                assert_eq!(&sheet.px[start..start+4], &[(i as usize * stride) as u8, 99, 6, 255]);
+            }
+        }
     }
 
     #[test]
