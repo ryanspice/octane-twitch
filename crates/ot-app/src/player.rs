@@ -400,15 +400,23 @@ impl Player {
         self.replay_url.is_some()
     }
 
-    pub fn try_break_replay(&mut self, status: ReplayStatus) {
-        if self.replaying() || self.break_picture() != BreakPicture::Waiting
-            || self.break_wait_s().unwrap_or(0) < 4 {
+    fn can_prepare_replay(&self, supply_stalled: bool) -> bool {
+        self.source == Source::Live && self.break_picture == BreakPicture::Waiting
+            && !self.replaying() && !self.paused && !self.hold && !self.background
+            && matches!(self.phase, Phase::Playing | Phase::Loading)
+            && (supply_stalled || self.break_wait_s().is_some_and(|s| s >= 1))
+    }
+
+    pub fn try_break_replay(&mut self, status: ReplayStatus, supply_stalled: bool) {
+        if self.replaying() {
             return;
         }
-        if status == ReplayStatus::Idle {
+        if status == ReplayStatus::Idle && self.can_prepare_replay(supply_stalled) {
             log("break: checking the current recording");
             self.proxy.request_replay(&self.login);
-        } else if status == ReplayStatus::Ready {
+        } else if status == ReplayStatus::Ready && self.break_picture() == BreakPicture::Waiting {
+            // Do not replace a moving live picture just because the archive
+            // resolved early. break_picture gives the live clock 1.5 s grace.
             if let Some(url) = self.proxy.replay_url() {
                 self.start_replay(url);
             }
@@ -641,18 +649,19 @@ impl Player {
             self.proxy.stop();
             return;
         }
+        // A codec flip suspends live polling until we restart. Handle it
+        // even if the delayed recording still has playable video.
+        if !self.paused && !self.hold && state.codec_flipped {
+            log("player: codec family changed, restarting live playback");
+            self.restart_live();
+            return;
+        }
         if self.replaying() {
             if self.paused || self.hold || (state.replay == ReplayStatus::Ready && state.in_break) {
                 return;
             }
             self.leave_replay();
             self.update_break_picture(state.break_picture, Instant::now());
-        }
-        // This also covers live previews and streams pinned to 1080p after a break.
-        if !self.paused && !self.hold && state.codec_flipped {
-            log("player: codec family changed, restarting live playback");
-            self.restart_live();
-            return;
         }
         if self.phase == Phase::Loading && !self.hold && self.media_id.is_none() {
             let gen = state.progress.0;
@@ -880,6 +889,25 @@ mod tests {
         assert_eq!(player.phase, Phase::Playing);
         assert_eq!(player.position, 12.0);
         (player, tx)
+    }
+
+    #[test]
+    fn recording_can_prepare_while_clean_video_still_has_the_screen() {
+        let (mut player, _) = playing_video();
+        player.source = Source::Live;
+        player.last_pos_at = Some(Instant::now());
+        player.update_break_picture(BreakPicture::Waiting, Instant::now());
+        assert!(!player.can_prepare_replay(false));
+        assert!(player.can_prepare_replay(true));
+        assert_eq!(player.break_picture(), BreakPicture::Off);
+        player.paused = true;
+        assert!(!player.can_prepare_replay(true));
+        player.paused = false;
+        player.last_pos_at = Some(Instant::now() - Duration::from_secs(2));
+        player.update_break_picture(BreakPicture::Waiting, Instant::now());
+        assert_eq!(player.break_picture(), BreakPicture::Waiting);
+        player.update_break_picture(BreakPicture::Backup, Instant::now());
+        assert!(!player.can_prepare_replay(true));
     }
 
     #[test]

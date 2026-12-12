@@ -59,6 +59,11 @@ pub struct Timeline {
     /// main, so also remember the main edge across a change of source.
     last_at: u64,
     last_main_at: u64,
+    // A skewed backup can be ahead of the restored main clock. Keep a
+    // bounded history of actual backup frames across that reset, including
+    // those already evicted from the small playlist served to the decoder.
+    backup_times: [u64; 32],
+    backup_edge: u64,
     /// Carry a decoder boundary past skipped segments to the next real one.
     disc_pending: bool,
     /// Test hook for overlapping live segments. Ads are always discarded.
@@ -82,6 +87,8 @@ impl Timeline {
             in_break: false,
             last_at: 0,
             last_main_at: 0,
+            backup_times: [0; 32],
+            backup_edge: 0,
             disc_pending: false,
             allow_repeats: false,
             last_clean_pdt: 0,
@@ -111,18 +118,18 @@ impl Timeline {
             .unwrap_or(0)
     }
 
-    fn repeats(&self, s: &Segment, at: u64) -> bool {
+    fn repeats(&self, s: &Segment, at: u64, src: Source) -> bool {
         if at == 0 {
             self.segs.iter().any(|prev| prev.uri == s.uri)
         } else {
-            at <= self.last_at
+            at <= self.last_at || (src == Source::Backup && at <= self.backup_edge && self.backup_times.contains(&at))
         }
     }
 
     /// Use the same edge as append_clean before committing to a backup feed.
     /// The clock-skew escape applies only when returning to main.
     pub(crate) fn advances_edge(&self, s: &Segment) -> bool {
-        self.allow_repeats || !self.repeats(s, Self::program_time(s))
+        self.allow_repeats || !self.repeats(s, Self::program_time(s), Source::Backup)
     }
 
     fn append_clean(&mut self, s: &Segment, src: Source) {
@@ -132,7 +139,7 @@ impl Timeline {
         // a main frame already shown before the switch.
         let reset = src == Source::Main && at > 0 && self.last_at.saturating_sub(at) > MAX_CROSS_SKEW_MS
             && self.segs.last().is_some_and(|prev| prev.source == Source::Backup && at > self.last_main_at);
-        let repeat = self.repeats(s, if reset { 0 } else { at });
+        let repeat = self.repeats(s, if reset { 0 } else { at }, src);
         if repeat {
             self.stats.repeats += 1;
             if !self.allow_repeats {
@@ -144,6 +151,9 @@ impl Timeline {
             self.last_at = at;
             if src == Source::Main {
                 self.last_main_at = at;
+            } else {
+                self.backup_edge = self.backup_edge.max(at);
+                self.backup_times[self.stats.backup as usize % self.backup_times.len()] = at;
             }
         }
         // Even when the map stays the same, a gap in the main media clock
@@ -592,6 +602,20 @@ mod tests {
         // A real rejoin repeat on main at 12:00:14 is still dropped.
         t.push(&[dated_min(3, 0, 14, "live", "m")], &[], "live");
         assert_eq!(t.stats.repeats, 1);
+
+        // A re-resolved URL can describe the same skewed picture after
+        // it left the playlist. Another backup with a normal clock is usable.
+        for seq in 4..=12 {
+            t.push(&[dated_min(seq, 0, seq * 2 + 8, "live", "m")], &[], "live");
+        }
+        let stale = dated_min(70, 1, 10, "live", "new-token");
+        assert!(!t.advances_edge(&stale));
+        t.push(&[dated_min(13, 0, 34, "Amazon|2", "ad")], &[stale], "live");
+        assert_eq!(t.stats.backup, 1);
+        let clean = dated_min(71, 0, 36, "live", "other");
+        assert!(t.advances_edge(&clean));
+        t.push(&[], &[clean], "live");
+        assert_eq!(t.stats.backup, 2);
     }
 
     #[test]

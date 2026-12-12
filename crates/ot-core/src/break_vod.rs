@@ -8,6 +8,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 pub(crate) struct Recording {
     uri: String,
+    lower: Option<String>,
     created_ms: u64,
 }
 
@@ -58,16 +59,37 @@ impl Recording {
             Failure::Network => "recording_network",
             _ => "recording_lookup",
         })?;
-        let variant = hls::parse_master(&text, &master).into_iter().find(|v|
-            v.height <= height.min(720) && v.uri.starts_with("https://")
-                && (v.codecs.is_empty() || v.codecs.contains("avc1"))).ok_or("no_compatible_quality")?;
-        Ok(Self { uri: variant.uri, created_ms })
+        Self::select(&text, &master, height, created_ms).ok_or("no_compatible_quality")
     }
 
-    pub fn poll(&self, tw: &Twitch) -> anyhow::Result<Option<Window>> {
-        let text = http::get_hls(tw.fast_agent(), &self.uri)?;
+    fn select(text: &str, master: &str, height: u32, created_ms: u64) -> Option<Self> {
+        let mut variants = hls::parse_master(text, master).into_iter().filter(|v|
+            (1..=height.min(1080)).contains(&v.height) && v.uri.starts_with("https://")
+                && (v.codecs.contains("avc1") || (v.height <= 720 && v.codecs.is_empty())));
+        let best = variants.next()?;
+        let lower = if best.height > 720 {
+            variants.find(|v| v.height <= 720).map(|v| v.uri)
+        } else { None };
+        Some(Self { uri: best.uri, lower, created_ms })
+    }
+
+    pub fn poll(&mut self, tw: &Twitch) -> anyhow::Result<Option<Window>> {
         let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_millis() as u64;
-        Ok(self.window(&tw.cfg, &text, now))
+        self.poll_with(&tw.cfg, now, |url| http::get_hls(tw.fast_agent(), url))
+    }
+
+    fn poll_with(&mut self, cfg: &crate::config::Config, now: u64,
+                 mut fetch: impl FnMut(&str) -> anyhow::Result<String>) -> anyhow::Result<Option<Window>> {
+        let first = fetch(&self.uri).map(|body| self.window(cfg, &body, now));
+        // Keep the proven 720p path if the HD playlist is unusable. Once
+        // video starts, switching clocks or init maps in place is unsafe.
+        if let Some(lower) = self.lower.take() {
+            if !matches!(first, Ok(Some(_))) {
+                self.uri = lower;
+                return fetch(&self.uri).map(|body| self.window(cfg, &body, now));
+            }
+        }
+        first
     }
 
     fn window(&self, cfg: &crate::config::Config, text: &str, now: u64) -> Option<Window> {
@@ -144,8 +166,33 @@ mod tests {
     const RAW: &str = "#EXTM3U\n#EXT-X-PLAYLIST-TYPE:EVENT\n#EXT-X-TARGETDURATION:10\n#EXT-X-DISCONTINUITY\n#EXTINF:10,\n0.ts\n#EXT-X-MAP:URI=\"init.mp4\"\n#EXTINF:10,\n1.m4s\n#EXTINF:10,\n2.m4s\n#EXT-X-DISCONTINUITY\n#EXTINF:10,\n3.m4s\n#EXTINF:10,\n4.m4s\n";
 
     fn window(text: &str, now: u64) -> Option<Window> {
-        Recording { uri: "https://cdn.test/v/index.m3u8".into(), created_ms: 100_000 }
+        Recording { uri: "https://cdn.test/v/index.m3u8".into(), lower: None, created_ms: 100_000 }
             .window(&Default::default(), text, now)
+    }
+
+    #[test]
+    fn recording_prefers_avc_hd_and_keeps_one_safe_startup_fallback() {
+        let master = "#EXTM3U\n#EXT-X-STREAM-INF:RESOLUTION=2560x1440,CODECS=\"hvc1\"\nuhd.m3u8\n\
+                      #EXT-X-STREAM-INF:RESOLUTION=1920x1080,CODECS=\"avc1.64002A,mp4a.40.2\"\nhd.m3u8\n\
+                      #EXT-X-STREAM-INF:RESOLUTION=1280x720,CODECS=\"avc1.640020\"\nprior.m3u8\n";
+        let select = |cap| Recording::select(master, "https://cdn.test/v/master.m3u8", cap, 100_000);
+        assert!(select(480).is_none());
+        assert!(select(720).unwrap().uri.ends_with("/prior.m3u8"));
+        let mut r = select(1440).unwrap();
+        let cfg = Default::default();
+        assert!(r.uri.ends_with("/hd.m3u8"));
+        let mut tries = 0;
+        let result = r.poll_with(&cfg, 180_000, |url| {
+            tries += 1;
+            if url.ends_with("/hd.m3u8") { anyhow::bail!("expired variant"); }
+            Ok(RAW.into())
+        }).unwrap();
+        assert!(result.is_some() && r.uri.ends_with("/prior.m3u8"));
+        assert_eq!(tries, 2);
+        let mut hd = select(1080).unwrap();
+        assert!(hd.poll_with(&cfg, 180_000, |_| Ok(RAW.into())).unwrap().is_some());
+        assert!(hd.poll_with(&cfg, 180_000, |_| anyhow::bail!("temporary")).is_err());
+        assert!(hd.uri.ends_with("/hd.m3u8") && hd.lower.is_none());
     }
 
     #[test]

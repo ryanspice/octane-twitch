@@ -25,6 +25,9 @@ pub struct Cursor {
     pub rejoin: bool,
     pub resets: u32,
     cue_remaining: f64,
+    /// Follows the signed playlist through a pooled decoder restart. The
+    /// source name "chunked" alone cannot distinguish a preview from HD.
+    rendition_height: u32,
 }
 
 impl Cursor {
@@ -76,7 +79,7 @@ pub struct Upstream {
     pub max_height: u32,
     url: Option<String>,
     pub quality: String,
-    /// The master's qualities (Twitch's name, height), best first: the player's quality menu.
+    /// The main master's qualities (Twitch's name, height), best first: the player's quality menu.
     pub variants: Vec<(String, u32)>,
     pub cursor: Cursor,
     /// When the last new segment arrived (a playlist that stops moving is resolved again).
@@ -163,7 +166,9 @@ impl Upstream {
             let account = account.and_then(|h| h.join().ok()).and_then(|r| r.ok()).unwrap_or_default();
             guest.map(|vs| {
                 let extra = hls::extra_variants(&vs, &account);
-                (hls::merged(&vs, &extra), extra.len())
+                // The guest list is already sorted. Most resolves, including
+                // every backup, can reuse it without copying the signed URLs.
+                if extra.is_empty() { (vs, 0) } else { (hls::merged(&vs, &extra), extra.len()) }
             })
         })?;
         self.apply_master(&vs, extra, decoder_active)
@@ -190,9 +195,14 @@ impl Upstream {
         }
         self.playing_high = hevc(v);
         self.extra = extra;
-        self.inf = format!("BANDWIDTH={},RESOLUTION={}x{},CODECS=\"{}\",FRAME-RATE={:.3}", v.bandwidth.max(1), v.width, v.height, v.codecs, v.fps);
+        self.cursor.rendition_height = v.height;
         self.quality = v.name.clone();
-        self.variants = vs.iter().filter(|v| v.height > 0).map(|v| (v.name.clone(), v.height)).collect();
+        // Only main supplies the decoder envelope and quality menu. A warm
+        // backup needs its selected rendition, not a copy of every label.
+        if self.high {
+            self.inf = format!("BANDWIDTH={},RESOLUTION={}x{},CODECS=\"{}\",FRAME-RATE={:.3}", v.bandwidth.max(1), v.width, v.height, v.codecs, v.fps);
+            self.variants = vs.iter().filter(|v| v.height > 0).map(|v| (v.name.clone(), v.height)).collect();
+        }
         self.url = Some(v.uri.clone());
         // A new usher session numbers its own segments.
         self.cursor.drop_cursor();
@@ -420,16 +430,28 @@ impl LiveSession {
 
     /// Pick one rendition per refresh. Mixing maps from several ways forces
     /// decoder resets. Remember a warm batch only until the first break poll.
-    fn select_supply(&mut self, active: Option<(usize, Vec<Segment>)>, mut pooled: Vec<(usize, Vec<Segment>)>,
+    fn select_supply(&mut self, active: Option<(usize, Vec<Segment>)>, pooled: Vec<(usize, Vec<Segment>)>,
                      live_title: &str, breaking: bool) -> Option<(usize, Vec<Segment>)> {
-        pooled.sort_unstable_by_key(|(i, _)| *i);
-        let mut fresh = None;
+        let primary = active.as_ref().map(|(i, _)| *i);
+        let mut best = None;
+        let mut fresh: Option<(usize, Vec<Segment>)> = None;
         for (i, mut batch) in active.into_iter().chain(pooled) {
             if batch.is_empty() { continue; }
+            // The rotation slot can be a small preview even after an HD feed
+            // recovers. Prefer a full picture, then the highest selected height.
+            // Keep the feed already on screen on ties to avoid decoder resets.
+            // Outside breaks retain the usual active-first warming order.
+            let rank = (
+                breaking && !self.small_rendition(i),
+                if breaking { self.backups[i].cursor.rendition_height } else { 0 },
+                breaking && self.last_backup == Some(i),
+                primary == Some(i),
+                std::cmp::Reverse(i),
+            );
             // Any skipped media on this rendition breaks continuity, including
             // a trailing ad or an unused runner-up batch in the previous poll.
             let gap = &mut self.backup_gap[i];
-            if fresh.is_some() {
+            if best.is_some_and(|prev| prev >= rank) {
                 *gap = true;
                 continue;
             }
@@ -448,7 +470,10 @@ impl LiveSession {
                 *gap = true;
                 continue;
             }
-            fresh = Some((i, batch));
+            if let Some((skipped, _)) = fresh.replace((i, batch)) {
+                self.backup_gap[skipped] = true;
+            }
+            best = Some(rank);
         }
         if breaking {
             fresh.or(self.warm_backup.take())
@@ -460,8 +485,7 @@ impl LiveSession {
 
     fn small_rendition(&self, index: usize) -> bool {
         let b = &self.backups[index];
-        b.way.player_type == "picture-by-picture" ||
-            b.variants.iter().any(|(name, height)| name == &b.quality && (1..=480).contains(height))
+        b.way.player_type == "picture-by-picture" || (1..=480).contains(&b.cursor.rendition_height)
     }
 
     fn rotate_backup(&mut self) {
@@ -790,6 +814,9 @@ impl LiveSession {
     pub fn restore_backup_pool(&mut self, pool: Vec<(Way, Option<String>, Cursor)>) {
         for (way, url, cursor) in pool {
             if let Some(b) = self.backups.iter_mut().find(|b| b.way == way) {
+                // A quality change can lower the cap. Resolve that slot under
+                // the new ceiling rather than replaying the old rendition.
+                if cursor.rendition_height > b.max_height { continue; }
                 // The pool is the pre-break snapshot (it is never replaced
                 // by a restarted session's mid-break resolves): a restored
                 // way keeps the whole-break policy instead of being
@@ -797,6 +824,10 @@ impl LiveSession {
                 b.resolved_before_break = url.is_some();
                 b.url = url;
                 b.cursor = cursor;
+                b.quality.clear();
+                if b.cursor.rendition_height != 0 {
+                    b.quality = format!("{}p", b.cursor.rendition_height);
+                }
                 b.last_new = None;
                 b.fetch_failures = 0;
             }
@@ -840,14 +871,14 @@ impl LiveSession {
         if self.backups.is_empty() {
             return "";
         }
-        &self.backups[self.backup_at % self.backups.len()].quality
+        &self.backups[self.last_backup.unwrap_or(self.backup_at) % self.backups.len()].quality
     }
 
     pub fn backup_way(&self) -> String {
         if self.backups.is_empty() {
             return String::new();
         }
-        let w = &self.backups[self.backup_at % self.backups.len()].way;
+        let w = &self.backups[self.last_backup.unwrap_or(self.backup_at) % self.backups.len()].way;
         format!("{}/{}", w.player_type, w.platform)
     }
 }
@@ -1124,6 +1155,69 @@ mod tests {
             assert_eq!(s.timeline.segments().last().unwrap().uri, "u12");
             assert!(s.backup_gap[0]);
         }
+    }
+
+    #[test]
+    fn break_upgrades_to_advancing_hd_and_stays_on_equal_quality() {
+        let tw = crate::twitch::Twitch::new(Default::default(), None);
+        let mut s = super::LiveSession::new(&tw, "ch", 1080);
+        for (i, height) in [360, 720, 1080, 1080].into_iter().enumerate() {
+            let master = format!("#EXT-X-STREAM-INF:VIDEO=\"chunked\",RESOLUTION=1920x{height}\n{i}.m3u8\n");
+            let variants = crate::hls::parse_master(&master, "https://example.test/master.m3u8");
+            s.backups[i].apply_master(&variants, 0, false).unwrap();
+            assert!(s.backups[i].variants.is_empty() && s.backups[i].inf.is_empty());
+        }
+        let mut ad = segs(0, 1);
+        ad[0].ad_marker = true;
+        s.push_clean(&ad, Some((0, segs(1, 1))), "live");
+        assert!(s.small_backup);
+
+        // The active 360p session and both higher renditions have a new picture.
+        let supply = s.select_supply(Some((0, segs(2, 1))), vec![(1, segs(2, 1)), (2, segs(2, 1))], "live", true);
+        s.push_clean(&[], supply, "live");
+        assert_eq!(s.last_backup, Some(2));
+        assert!(s.backup_gap[0] && s.backup_gap[1] && !s.small_backup);
+        assert_eq!(s.backup_way(), "frontpage/lg_web_tv");
+        assert_eq!(s.backup_quality(), "chunked");
+
+        // An equivalent new rotation slot must not bounce the decoder back.
+        let supply = s.select_supply(Some((3, segs(3, 1))), vec![(2, segs(3, 1))], "live", true);
+        s.push_clean(&[], supply, "live");
+        assert_eq!(s.last_backup, Some(2));
+        assert_eq!(s.timeline.sketch(), "b|bb");
+
+        // A high-ranked batch containing ads or old footage cannot hide a fresh preview.
+        let supply = s.select_supply(Some((0, segs(4, 1))), vec![(2, segs(3, 1)), (3, ad)], "live", true);
+        s.push_clean(&[], supply, "live");
+        assert_eq!(s.last_backup, Some(0));
+        assert!(s.small_backup);
+        assert_eq!(s.timeline.sketch(), "b|bb|b");
+        assert_eq!(s.timeline.stats.ads_played, 0);
+    }
+
+    #[test]
+    fn backup_selection_keeps_the_height_cap_and_normal_warm_order() {
+        let tw = crate::twitch::Twitch::new(Default::default(), None);
+        let mut s = super::LiveSession::new(&tw, "ch", 720);
+        let master = format!("{AVC}#EXT-X-STREAM-INF:RESOLUTION=1280x720\nmid.m3u8\n");
+        let variants = crate::hls::parse_master(&master, "https://example.test/master.m3u8");
+        s.backups[1].apply_master(&variants, 0, false).unwrap();
+        assert_eq!(s.backups[1].cursor.rendition_height, 720);
+        assert_eq!(s.backups[1].quality, "720p");
+        let supply = s.select_supply(Some((0, segs(1, 1))), vec![(1, segs(2, 1))], "live", false);
+        assert!(supply.is_none());
+        assert_eq!(s.select_supply(None, vec![], "live", true).unwrap().0, 0);
+
+        // A same-channel decoder restart uses a URL and cursor without
+        // downloading another master. Its HD ranking must survive that hop.
+        let mut next = super::LiveSession::new(&tw, "ch", 720);
+        next.restore_backup_pool(s.take_backup_pool());
+        assert_eq!(next.backups[1].quality, "720p");
+        let supply = next.select_supply(Some((0, segs(3, 1))), vec![(1, segs(3, 1))], "live", true);
+        assert_eq!(supply.unwrap().0, 1);
+        let mut lower = super::LiveSession::new(&tw, "ch", 480);
+        lower.restore_backup_pool(s.take_backup_pool());
+        assert!(lower.backups[1].url.is_none());
     }
 
     #[test]

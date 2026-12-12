@@ -172,6 +172,9 @@ impl Replay {
 /// The watchdog's per-tick snapshot of the proxy (see `Proxy::playback_state`).
 pub struct PlaybackState {
     pub replay: ReplayStatus,
+    /// Clean supply has been silent long enough to prepare the recording
+    /// in parallel with the decoder's remaining live buffer.
+    pub prepare_replay: bool,
     pub replay_issue: Option<&'static str>,
     pub network_down: bool,
     pub progress: (u64, u64),
@@ -376,6 +379,11 @@ impl State {
 
     fn publish_envelope(&mut self, main: &crate::live::Upstream) {
         self.codec_flipped = main.codec_flipped;
+        // Live polling parks until the decoder restarts. A growing replay
+        // cannot observe the end of a break while the live side is parked.
+        if self.codec_flipped {
+            self.replay = None;
+        }
         if self.qualities != main.variants {
             self.qualities.clone_from(&main.variants);
         }
@@ -517,6 +525,7 @@ impl Proxy {
         let now = Instant::now();
         PlaybackState {
             replay: g.replay.as_ref().map_or(ReplayStatus::Idle, |r| r.status),
+            prepare_replay: g.in_break && g.last_publish.is_some_and(|at| now.saturating_duration_since(at) >= Duration::from_secs(4)),
             replay_issue: g.replay.as_ref().and_then(|r| r.issue),
             network_down: g.network_down,
             progress: (g.generation, g.playlist_seq),
@@ -530,13 +539,13 @@ impl Proxy {
         }
     }
 
-    /// Only the foreground player asks, after the decoder's clean buffer drains.
+    /// Only the foreground player asks. Prepare while the last clean frames play.
     /// Even a slow or refused recording lookup never blocks live polling.
     pub fn request_replay(&self, login: &str) {
         let (key, tw, height) = {
             let mut g = self.state.lock().unwrap();
             let now = Instant::now();
-            if g.replay.is_some() || g.network_down || !g.break_advancing(now)
+            if g.replay.is_some() || g.codec_flipped || g.network_down || !g.break_advancing(now)
                 || g.picture_at(now) != BreakPicture::Waiting || g.offline || g.error.is_some() {
                 return;
             }
@@ -561,7 +570,7 @@ impl Proxy {
                 if !update_replay(&st, &worker_key, |_| {}) { return; }
                 opened = crate::break_vod::Recording::open(&tw, &login, height);
             }
-            let recording = match opened {
+            let mut recording = match opened {
                 Ok(recording) => recording,
                 Err(issue) => {
                     update_replay(&st, &worker_key, |r| r.disable(issue));
@@ -1310,6 +1319,29 @@ mod tests {
         let code = resp.lines().next().and_then(|l| l.split_whitespace().nth(1)).and_then(|c| c.parse().ok()).unwrap_or(0);
         let body = resp.split_once("\r\n\r\n").map(|(_, b)| b.to_string()).unwrap_or_default();
         (code, body)
+    }
+
+    #[test]
+    fn codec_restart_retires_advancing_replay_and_rejects_its_late_writer() {
+        use super::{Instant, Mutex, Replay, ReplayStatus, update_replay};
+        let tw = crate::twitch::Twitch::new(Default::default(), None);
+        let mut s = crate::live::LiveSession::new(&tw, "test", 1440);
+        let mut state = State::new(1440);
+        state.in_break = true;
+        state.last_ad_at = Some(Instant::now());
+        state.replay = Some(Replay { key: "old".into(), status: ReplayStatus::Ready, live_polls: 0,
+            body: Some("playing".into()), edge: Some((12, Instant::now())), issue: None });
+        state.publish_envelope(&s.main);
+        assert!(state.replay.is_some());
+        s.main.codec_flipped = true;
+        state.publish_envelope(&s.main);
+        assert!(state.codec_flipped && state.replay.is_none());
+        let st = Mutex::new(state);
+        assert!(!update_replay(&st, "old", |_| panic!("stale recording")));
+        let mut g = st.lock().unwrap();
+        g.reset_live(Some("test".into()));
+        g.publish_playlist(1, "new video".into());
+        assert!(!g.codec_flipped && !g.in_break && g.playlist_seq == 1);
     }
 
     #[test]

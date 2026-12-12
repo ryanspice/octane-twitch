@@ -11,6 +11,28 @@ const STALL_WINDOW: Duration = Duration::from_secs(30);
 /// A wait this soon after a load or a seek is the start filling up, not a stall.
 const SETTLE: Duration = Duration::from_secs(3);
 
+/// Count observed decoder clock movement, excluding proxy startup and
+/// time spent paused, stalled, or waiting for a network response.
+#[derive(Default)]
+struct StablePicture {
+    span: Option<(Instant, Instant, u32)>,
+}
+
+impl StablePicture {
+    fn observe(&mut self, position_at: Option<Instant>, buffering: u32) -> bool {
+        let Some(at) = position_at else {
+            self.span = None;
+            return false;
+        };
+        let start = match self.span {
+            Some((start, last, count)) if count == buffering && at >= last && at.duration_since(last) < SETTLE => start,
+            _ => at,
+        };
+        self.span = Some((start, at, buffering));
+        at.duration_since(start) >= Duration::from_secs(10)
+    }
+}
+
 #[derive(Default)]
 pub(super) struct OutageNotice {
     since: Option<Instant>,
@@ -34,6 +56,22 @@ impl OutageNotice {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hd_restore_needs_ten_seconds_of_moving_video_after_startup_or_stall() {
+        let mut s = StablePicture::default();
+        let start = Instant::now();
+        let at = |t| Some(start + Duration::from_secs(t));
+        assert!(!s.observe(None, 0));
+        for t in 15..25 { assert!(!s.observe(at(t), 0)); }
+        assert!(s.observe(at(25), 0));
+        assert!(!s.observe(at(26), 1));
+        for t in 27..36 { assert!(!s.observe(at(t), 1)); }
+        assert!(!s.observe(at(39), 1));
+        assert!(!s.observe(None, 1));
+        for t in 40..50 { assert!(!s.observe(at(t), 1)); }
+        assert!(s.observe(at(50), 1));
+    }
 
     #[test]
     fn notice_waits_for_sustained_outage_and_rearms_after_recovery() {
@@ -64,6 +102,7 @@ pub(super) struct Stalls {
     /// The account's 1440p was left for a commercial break: when, and whether the guest's playback saw the break.
     pub(super) high_off: Option<Instant>,
     saw_break: bool,
+    stable_picture: StablePicture,
     /// When the 1440p came back after a break; a break again soon after: this stream stays at the guest's qualities.
     high_back: Option<Instant>,
     pub(super) high_stay: bool,
@@ -83,6 +122,7 @@ impl Default for Stalls {
             fake: 0,
             high_off: None,
             saw_break: false,
+            stable_picture: StablePicture::default(),
             high_back: None,
             high_stay: false,
             wd: ot_core::watchdog::LiveWatchdog::new(),
@@ -97,6 +137,7 @@ impl Stalls {
     pub(super) fn reset_high(&mut self) {
         self.high_off = None;
         self.saw_break = false;
+        self.stable_picture = StablePicture::default();
         self.high_back = None;
         self.high_stay = false;
     }
@@ -158,8 +199,8 @@ impl App {
             let waiting = state.break_picture == ot_core::server::BreakPicture::Waiting;
             if waiting && state.break_advancing {
                 self.stalls.wd.wait_for_clean_video(now_ms, state.progress);
-                if !network_down && self.break_picture(player) == BreakPicture::Waiting {
-                    player.try_break_replay(state.replay);
+                if !network_down && self.playing.as_ref().is_some_and(|c| c.id.eq_ignore_ascii_case(&player.login)) {
+                    player.try_break_replay(state.replay, state.prepare_replay);
                 }
                 return;
             }
@@ -238,6 +279,7 @@ impl App {
     pub(super) fn high_tick(&mut self, player: &mut Player) {
         if self.screen != Screen::Player || player.replaying() || self.stalls.high_stay || self.gating != Gating::Open
             || !matches!(player.phase, Phase::Loading | Phase::Playing) || player.paused {
+            self.stalls.stable_picture.span = None;
             return;
         }
         // (a live stream rewound plays its recording: no live session to start again)
@@ -260,6 +302,7 @@ impl App {
                 }
                 self.stalls.high_off = Some(Instant::now());
                 self.stalls.saw_break = false;
+                self.stalls.stable_picture.span = None;
                 player.proxy.set_max_height(1080);
                 player.restart_live();
             }
@@ -275,17 +318,17 @@ impl App {
                 // advancing (seen_time + a fresh position), not merely the
                 // Playing phase label (Neon #8): a stalled 1080p session
                 // must not blind-restart into the same break.
-                let advancing = player.seen_time
-                    && player.last_pos_at.is_some_and(|p| p.elapsed() < Duration::from_secs(3));
+                let advancing = player.phase == Phase::Playing && player.seen_time
+                    && player.last_pos_at.is_some_and(|p| p.elapsed() < SETTLE);
+                let healthy = player.last_pos_at.filter(|_| advancing && !state.in_break && !state.network_down);
+                let stable = self.stalls.stable_picture.observe(healthy, player.buffering);
                 let over = if self.stalls.saw_break {
                     // Bounded: an empty-batch in_break latch cannot pin
                     // 1080p forever (240s cap — normal pods run 2-3 min), and
                     // restore needs the picture actually moving.
                     (!state.in_break && advancing) || (!state.break_advancing && t.elapsed() >= Duration::from_secs(240))
                 } else {
-                    t.elapsed() >= Duration::from_secs(10)
-                        && !state.in_break
-                        && advancing
+                    stable
                 };
                 if over {
                     if self.stalls.saw_break {
