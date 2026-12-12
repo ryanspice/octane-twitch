@@ -4,6 +4,10 @@ Each release's ipk is attached to its GitHub Release. Versions follow [Semantic 
 
 ## [Unreleased]
 
+## [0.4.9]
+
+- Start the returning HEVC decoder on fresh live segments after a recording fallback. Exclude the older video even when no backup was published and the initialization map stayed the same.
+
 ## [0.4.8]
 
 - Keep H.264 backup segments out of the 1440p HEVC playlist while the TV changes decoders. Preserve media and discontinuity sequence numbers when main video returns.

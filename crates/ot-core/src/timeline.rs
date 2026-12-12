@@ -52,6 +52,9 @@ pub struct Timeline {
     window: usize,
     segs: Vec<OutSeg>,
     first_seq: u64,
+    /// First clean main sequence after the latest break. A restarted HEVC
+    /// decoder must not seek into the previous broadcast clock.
+    resume_seq: u64,
     disc_seq: u64,
     target_duration: u64,
     in_break: bool,
@@ -82,6 +85,7 @@ impl Timeline {
             window: window.max(3),
             segs: Vec::new(),
             first_seq: 0,
+            resume_seq: 0,
             disc_seq: 0,
             target_duration: 3,
             in_break: false,
@@ -159,6 +163,9 @@ impl Timeline {
         // Even when the map stays the same, a gap in the main media clock
         // needs a decoder boundary.
         let resumed = src == Source::Main && std::mem::take(&mut self.in_break);
+        if resumed {
+            self.resume_seq = self.first_seq + self.segs.len() as u64;
+        }
         let pending = std::mem::take(&mut self.disc_pending);
         let disc = self.segs.last().is_some_and(|prev| {
             prev.source != src || prev.map != s.map || s.discontinuity || pending || resumed || reset
@@ -242,7 +249,8 @@ impl Timeline {
     /// sequence numbers of the main-only suffix, including its first splice.
     pub(crate) fn render_for_decoder(&self, high: bool) -> String {
         let skip = if high {
-            self.segs.iter().rposition(|s| s.source == Source::Backup).map_or(0, |i| i + 1)
+            let after_backup = self.segs.iter().rposition(|s| s.source == Source::Backup).map_or(0, |i| i + 1);
+            after_backup.max(self.resume_seq.saturating_sub(self.first_seq) as usize)
         } else { 0 };
         if skip > 0 && skip == self.segs.len() { return String::new(); }
         let removed = if skip == 0 { 0 } else {
@@ -294,6 +302,26 @@ mod tests {
             discontinuity: false,
             ad_marker: false,
         }
+    }
+
+    #[test]
+    fn hevc_recording_return_starts_at_fresh_main_even_without_a_backup() {
+        let mut t = Timeline::new(8);
+        for i in 0..11 { t.push(&[seg(i, "live", "same")], &[], "live"); }
+        let before = t.render_for_decoder(true);
+        t.push(&[seg(11, "Amazon", "ad")], &[], "live");
+        assert_eq!(t.render_for_decoder(true), before);
+        for i in 30..38 {
+            t.push(&[seg(i, "live", "same")], &[], "live");
+            let fresh = t.render_for_decoder(true);
+            assert!(fresh.contains("#EXT-X-MEDIA-SEQUENCE:11\n"));
+            assert!(fresh.contains("#EXT-X-DISCONTINUITY-SEQUENCE:1\n"));
+            assert_eq!(fresh.matches("#EXTINF:").count(), (i - 29) as usize);
+            assert!(!fresh.contains("#EXT-X-DISCONTINUITY\n"));
+            assert_eq!(fresh.matches("#EXT-X-MAP:").count(), 1);
+            if i == 32 { assert_eq!(t.render().matches("#EXTINF:").count(), 8); }
+        }
+        assert_eq!(t.render_for_decoder(true), t.render());
     }
 
     #[test]
