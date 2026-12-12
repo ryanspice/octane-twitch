@@ -34,7 +34,7 @@ of this updated handoff during a natural break is still open.
 
 | webOS | Expected state | Known gaps |
 |---|---|---|
-| 10.x | Works (tested on 10.3). | Switching away releases the media pipeline. On return, live playback reconnects and videos resume from the saved position. This lifecycle change still needs a physical TV playback test. |
+| 10.x | Works (tested on 10.3). | Background Keep retains an actively playing stream or video for up to 120 seconds by default. Paused, loading and temporary replay sessions disconnect immediately. After expiry or when retention is disabled, live playback reconnects and videos resume from the saved position. Verify background transitions on your TV. |
 | 22–24 (7–9) | Close to 10.x: same SDL exported window and `com.webos.media` HLS. | Same as 10.x. |
 | 5–6 | Should play: exported windows exist since webOS 5. | Same as 10.x. Developer Mode TVs may need `requiredPermissions` in `appinfo.json` to call services other than `com.webos.media`. Slow GPUs may drop frames with the blur and glass effects. |
 | 4.x | **Video is not expected to work.** | No `SDL_webOS*` exported windows: the video plane needs `libAcbAPI`, and `com.webos.media/load` needs other parameters (`"mediaTransportType":"HLS"` fails with error 601). On 4.0–4.4, a fullscreen SDL window may get a 1280×720 surface while the UI draws at 1920×1080. |

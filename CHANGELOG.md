@@ -6,6 +6,10 @@ Each release's ipk is attached to its GitHub Release. Versions follow [Semantic 
 
 ## [0.4.2]
 
+- If webOS loses a load reply when replay ends, Octane retries once live video is advancing again.
+  Switching from 1440p to 1080p during a break now keeps the confirmed guest feed and its position.
+- A failed preview can no longer interrupt opening the same recording or hide its Watch Live option.
+- Larger viewer counts and more space between captions and metadata make cards easier to read.
 - When the existing feeds all show ads, Octane checks one fresh live session in the background. A single
   cached playlist can no longer interrupt delayed replay. If a returning backup stalls, replay can start
   again. Playback diagnostics now distinguish recording availability, network and decoder failures.
