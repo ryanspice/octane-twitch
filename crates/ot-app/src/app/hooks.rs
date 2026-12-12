@@ -34,6 +34,9 @@ impl App {
     /// Launch parameter: opens a top-level tab (or Settings).
     pub fn open_tab(&mut self, name: &str, catalog: &Catalog) {
         if let Some(i) = self.menu_items().iter().position(|m| m.eq_ignore_ascii_case(name)) {
+            // Home is also the implicit launch screen. Honor an explicit
+            // destination before first-tick resume and start-page selection.
+            self.started = true;
             self.go(i, catalog);
         } else if name.eq_ignore_ascii_case("settings") {
             // (the account item, after the tabs, opens Settings)
@@ -66,6 +69,7 @@ impl App {
             ..Default::default()
         };
         self.back_to = Screen::Home;
+        self.record_last_stream(&card);
         self.play_live(login, player, catalog);
         self.playing = Some(card);
         self.screen = Screen::Player;

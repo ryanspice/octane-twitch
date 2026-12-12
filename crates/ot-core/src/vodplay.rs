@@ -90,7 +90,7 @@ pub fn vod_token(tw: &Twitch, video_id: &str, player_type: &str, platform: &str,
     let q = "query($id: ID!, $platform: String!, $playerType: String!) { \
              videoPlaybackAccessToken(id: $id, params: {platform: $platform, playerType: $playerType}) { \
              value signature authorization { isForbidden } } }";
-    let d = tw.gql(q, json!({ "id": video_id, "platform": platform, "playerType": player_type }), as_guest)?;
+    let d = tw.playback_gql(q, json!({ "id": video_id, "platform": platform, "playerType": player_type }), as_guest)?;
     let t = &d["videoPlaybackAccessToken"];
     let (Some(v), Some(s)) = (t["value"].as_str(), t["signature"].as_str()) else {
         bail!("no VOD token for {video_id} ({player_type}/{platform})");
@@ -213,7 +213,7 @@ pub fn clip_playback(tw: &Twitch, slug: &str) -> anyhow::Result<ClipPlayback> {
                playbackAccessToken(params: { platform: $platform, playerType: $playerType }) { signature value } \
                videoQualities { quality frameRate sourceURL } \
              } }";
-    let d = tw.gql(q, json!({ "slug": slug, "platform": tw.cfg.platform, "playerType": CLIP_PLAYER_TYPE }), true)?;
+    let d = tw.playback_gql(q, json!({ "slug": slug, "platform": tw.cfg.platform, "playerType": CLIP_PLAYER_TYPE }), true)?;
     parse_clip_playback(&d)
 }
 

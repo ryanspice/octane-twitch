@@ -27,6 +27,7 @@ low memory use (about 50 MB while browsing).
 
 - **Live streams, VODs, and clips**: ad-free live playback via a local HLS proxy (with optional "Ad break skipped" notice), VOD playback with seek bar, resume position, muted-segment indicators and a "Skip Muted Part" shortcut, and clips with "Watch Full Video".
 - **Live rewind**: press Left on a live stream to go back into the broadcast's recording, with its own seek bar and chat replay; moving to the end returns to live. Broadcasts that are still live can also be opened from their channel page at any point.
+- **Stream continuity** keeps live playback connected in the background for a configurable time. Resume Last Stream can reopen the last stream on launch, Auto-Next follows raids or advances through live followed channels when a stream ends, and the experimental Channel Switcher uses Channel Up/Down to step through those channels.
 - **Chat**: live chat and synchronized VOD chat replay, Twitch/7TV/BTTV/FFZ static and animated emotes, badges, Twemoji, and sending chat messages via the TV system keyboard.
 - **Live Chat settings**: side-by-side or overlay layout, position and height, bottom styles (Ticker, Band, One at a time), interactive move and resize, background styles, timestamps, avatars, message fade, and per-kind emote filtering.
 - **Quality**: stream and VOD quality selector (Auto and individual variants) with remembered preference, Twitch's 1440p when signed in, and Auto stepping down a quality when the picture keeps stalling.
@@ -65,10 +66,25 @@ I would like to, and I might if I get enough requests.
 That's the idea behind Octane: one interface, one app per service. If enough people ask, I'll gladly do it.
 
 ### How are ads skipped?
-A small proxy inside the app reads the stream before the TV plays it. During an ad break it switches to a lower-quality
-copy of the stream that has no ads, then back to full quality when the break ends. That is why the picture can look
-softer for a minute or two. Past broadcasts and clips have no ads to skip. This method is not guaranteed to keep
-working forever, and you may see ads at some point: Twitch's developers are really good at this.
+Octane drops live segments it identifies as ads, including their audio. It tries to continue from a clean
+backup stream. A low-resolution or picture-by-picture feed appears in a smaller window on supported TVs.
+
+If the warmed feeds all run out, Octane checks one new guest session during the break. The first playlist
+only establishes its starting point. Two more polls have to show clean video with advancing timestamps
+before Octane can use it. The check runs in parallel with normal playback and stops when live video returns.
+
+When every feed carries ads, Octane holds the last clean frame where possible and checks for a new channel
+thumbnail every five seconds. If the clean feeds stop advancing, it checks for a recording while the
+last buffered frames play. **Delayed replay** can show the current broadcast at up to 1080p. If the HD
+playlist fails its initial check, Octane tries an available rendition at 720p or below. You may see
+something twice or see chat reactions ahead of the video. Chat stays live. Octane keeps checking the live
+feeds and switches back automatically when clean video returns.
+
+If the recording is unavailable, too old or stops advancing, the preview and elapsed timer remain available.
+The thumbnail can lag behind the broadcast or stay unchanged until Twitch updates it.
+
+Detection relies on the stream's segment titles and ad markers. An unmarked ad or a sponsorship within the
+broadcast can still appear. The Ads Skipped Notice setting controls the notification only.
 
 ### Can my account get banned for using this?
 I don't know of any case, but this is an unofficial client and it may go against Twitch's Terms of Service. Use it at
@@ -82,10 +98,13 @@ token is kept only on your TV.
 It was tested on a rooted TV with the Homebrew Channel. Developer Mode should work too, but it hasn't been verified.
 
 ### How do I update?
-On a TV with the Homebrew Channel, open **Settings › Updates**: it finds the newest release and, after asking,
-installs it (the app closes while it installs; open it again). Otherwise, download the new `.ipk` from
-[Releases](../../releases) and install it over the old one. If you add this repository as a source in the Homebrew
-Channel, you can also update from there.
+To keep the fork's features, install the newer fork `.ipk` over the existing app. Local builds can be ahead
+of [published fork releases](https://github.com/ryanspice/octane-twitch/releases).
+
+**Settings › Updates** checks [this fork's releases](https://github.com/ryanspice/octane-twitch/releases).
+Only a newer release with a matching package address can be installed. Until a manifest is published,
+use the local IPK. Installing an original Octane IPK manually replaces this fork because both builds
+use the same webOS app ID.
 
 ## I want to see what it looks like!
 
@@ -133,9 +152,15 @@ Download the `.ipk` package from Releases and install it with one of the followi
 ```sh
 sh tools/build-tv.sh
 cargo test -p ot-core
+cargo test -p ot-app
 ```
 
-`tools/build-tv.sh` builds `out/octane-twitch-arm`, `out/otctl-arm`, and the `.ipk` package in `out/ipk/`. `CARGO_TARGET_DIR` is optional; on Windows, setting it to an ASCII-only path helps if the user directory contains accented or non-ASCII characters.
+For the smaller release download, install `zopfli==0.4.3` with pip and run
+`OT_COMPACT_IPK=1 sh tools/build-tv.sh`. The extra compression runs on the build machine.
+Both packages use the same gzip format on webOS. The bundled Inter font contains the default
+face and all glyphs. To reproduce it from the original variable font, see `tools/compact-inter.py`.
+
+`tools/build-tv.sh` builds `out/octane-twitch-arm`, `out/otctl-arm`, and the `.ipk` package in `out/ipk/`. `CARGO_TARGET_DIR` is optional; on Windows, setting it to an ASCII-only path helps if the user directory contains accented or non-ASCII characters. On Windows the desktop `ot-app` test binary links against `opengl32.lib`, so run its tests with `RUSTFLAGS='-C link-arg=opengl32.lib'`.
 
 ### Project layout
 
@@ -165,6 +190,7 @@ Useful launch parameters:
 - `{"tab":"favorites"}` — open a top-level tab directly
 - `{"mute":true}` — mute the app's own media pipeline
 - `{"keys":"down,right,ok"}` — replay remote key presses in sequence (requires a test build: `OT_FEATURES=ot-app/test-hooks`)
+- `{"shot":"name.png","shot_after_s":12}` — save one UI framebuffer capture to the app's data directory after the delay and any scripted keys finish. The delay defaults to 12 seconds. Requires a test build with `OT_FEATURES=ot-app/test-hooks`.
 
 Runtime status and logs are written on the TV to `/tmp/octane-twitch/status.json` and `/tmp/octane-twitch/app.log`.
 

@@ -22,7 +22,7 @@ impl App {
         }
         match k {
             Key::Up | Key::Down if !shown => self.show_overlay(),
-            Key::Up | Key::Down if self.seek.pending.is_none() => self.pl_key(k, player, catalog),
+            Key::Up | Key::Down => self.pl_key(k, player, catalog),
             Key::Left | Key::Right | Key::Rewind | Key::FastForward => {
                 self.pl_focus = PlFocus::Knob;
                 if player.duration > 0.0 {
@@ -84,7 +84,8 @@ impl App {
             }
             Key::Back if shown && !player.paused => self.overlay_until = Instant::now(),
             Key::Back => self.leave_player(player),
-            _ => self.show_overlay(),
+            // The Channel Switcher (Settings) cycles live followed channels; a past broadcast or clip has none to cycle to.
+            Key::ChannelUp | Key::ChannelDown => {}
         }
     }
 
@@ -106,6 +107,19 @@ impl App {
     /// The player's keys for a live stream (and the chat line being written).
     pub(super) fn live_key(&mut self, k: Key, player: &mut Player, catalog: &Catalog) {
         let shown = Instant::now() < self.overlay_until;
+        if self.prefs.channel_switcher && matches!(k, Key::ChannelUp | Key::ChannelDown) && self.compose.is_none() {
+            let delta = if k == Key::ChannelUp { 1 } else { -1 };
+            let cur = self.play_login();
+            if let Some(next) = self.next_followed_card(&cur, delta) {
+                crate::log(&format!("channel-switch: {cur} -> {} (delta {delta})", next.id));
+                self.toast(&next.id);
+                self.switch_live_card(next, player, catalog);
+            } else if self.followed_live_cards().is_empty() && self.account.is_some() {
+                self.ask_home(catalog);
+                self.toast(tr("Loading followed channels…"));
+            }
+            return;
+        }
         if k == Key::Back && !shown {
             self.leave_player(player);
             return;
@@ -165,9 +179,31 @@ impl App {
     }
 
     pub(super) fn open(&mut self, card: Card, player: &mut Player, catalog: &Catalog) {
-        self.orbs.push(OrbPush::Ok, 1.0);
+        if self.background_animation() {
+            self.orbs.push(OrbPush::Ok, 1.0);
+        }
+        let resumed = self.preserved.as_ref().is_some_and(|p| p.matches(&card, Instant::now()));
+        if resumed && player.phase == Phase::Playing && player.media_id_present() {
+            self.preserved = None;
+            // Still loaded from backing out moments ago: resume it as it is, no reload (no fresh ad).
+            let id = card.id.clone();
+            let live = card.kind == Kind::Stream;
+            self.record_last_stream(&card);
+            self.back_to = self.screen;
+            self.playing = Some(card);
+            self.screen = Screen::Player;
+            self.playing_kind_live = live;
+            self.start_overlay();
+            player.resume();
+            if live {
+                self.rewind_open(&id, catalog);
+            }
+            self.lift = 0.0;
+            return;
+        }
         match card.kind {
             Kind::Stream => {
+                self.record_last_stream(&card);
                 self.back_to = self.screen;
                 self.play_live(&card.id, player, catalog);
                 self.playing = Some(card);
@@ -179,6 +215,7 @@ impl App {
                 self.cat_name = card.id.clone();
                 self.cat_cards.clear();
                 self.cat_focus = 0;
+                self.cat_back_focus = false;
                 self.cat_scroll = 0.0;
                 self.loading = true;
                 catalog.ask(Ask::Category(card.id));
@@ -197,7 +234,9 @@ impl App {
         if self.screen != Screen::Player && self.screen != Screen::Ended {
             self.back_to = self.screen;
         }
+        self.preserved = None;
         player.prepare(&card.id);
+        self.failed = None;
         self.noted = None;
         self.vod_q.clear();
         self.vod_rec = false;
@@ -209,7 +248,11 @@ impl App {
         // The gate is asked first (the worker answers in order), the address meanwhile; it plays once the gate is passed.
         self.gating = Gating::Waiting(card.id.clone());
         catalog.ask(Ask::Gate(if card.kind == Kind::Clip { gate::Kind::Clip } else { gate::Kind::Vod }, card.id.clone()));
-        catalog.ask(if card.kind == Kind::Clip { Ask::PlayClip(card.id.clone()) } else { Ask::PlayVideo(card.id.clone()) });
+        catalog.ask(if card.kind == Kind::Clip {
+            Ask::PlayClip(card.id.clone())
+        } else {
+            Ask::PlayVideo(card.id.clone(), catalog::VideoRequest::Watch(card.login.clone()))
+        });
         self.seek = SeekTrack::new(card.length as f64);
         self.muted.clear();
         self.in_muted = false;
@@ -217,6 +260,7 @@ impl App {
         self.seek_at = None;
         self.play_ready = None;
         self.kept_at = Instant::now();
+        self.record_last_stream(&card);
         self.playing = Some(card);
         self.screen = Screen::Player;
         self.start_overlay();
@@ -242,14 +286,62 @@ impl App {
         let _ = favcore::atomic_write_json(&self.data_dir, "resume.json", &self.resume);
     }
 
+    /// Remembers what plays, so the next launch can return to it if Octane closes (Settings ›
+    /// Resume Last Stream). Categories and channel pages have nothing to return to.
+    pub(super) fn record_last_stream(&mut self, card: &Card) {
+        if !self.prefs.resume_last_stream {
+            return;
+        }
+        let rec = match card.kind {
+            Kind::Stream => ot_core::laststream::LastStream::live(&card.id, &card.title, &card.image),
+            Kind::Video => ot_core::laststream::LastStream {
+                kind: ot_core::laststream::LastKind::Video,
+                id: card.id.clone(),
+                login: card.login.clone(),
+                title: card.title.clone(),
+                image: card.image.clone(),
+            },
+            Kind::Clip => ot_core::laststream::LastStream {
+                kind: ot_core::laststream::LastKind::Clip,
+                id: card.id.clone(),
+                login: card.login.clone(),
+                title: card.title.clone(),
+                image: card.image.clone(),
+            },
+            _ => return,
+        };
+        if rec.save(&self.data_dir).is_ok() {
+            self.last_stream = Some(rec);
+        }
+    }
+
+    /// Forgets what plays: the viewer left the player, the stream ended or failed, or the
+    /// account changed. The next launch then starts on the Start Page, as before.
+    pub(super) fn clear_last_stream(&mut self) {
+        if self.last_stream.take().is_some() {
+            let _ = ot_core::laststream::LastStream::clear(&self.data_dir);
+        }
+    }
+
     /// A live channel: its session is built at once and the picture waits for Twitch's content gate (bolli player.ts
     /// prefetches the session while the gate shows).
     pub(super) fn play_live(&mut self, login: &str, player: &mut Player, catalog: &Catalog) {
-        // (a stream left at 1080p for a 1440p's break: the next one starts at the quality chosen)
-        if self.stalls.high_off.take().is_some() || self.stalls.high_stay {
-            self.stalls.high_stay = false;
-            player.proxy.set_max_height(self.qpick.or(self.stalls.cap).unwrap_or(1080));
-        }
+        self.muted.clear();
+        self.in_muted = false;
+        self.skip_muted = None;
+        self.preserved = None;
+        self.auto_next_from = None;
+        self.end_advance_for = None;
+        self.end_advance_at = None;
+        self.end_retried = false;
+        self.raid_answer = None;
+        self.play_ready = None;
+        self.failed = None;
+        // The chosen quality applies to every new stream (a stream left at 1080p for a 1440p's
+        // break, or a Settings change since the last stream, must not leave the old ceiling).
+        self.stalls.reset_high();
+        self.stalls.outage_notice = Default::default();
+        player.proxy.set_max_height(self.effective_max_height());
         self.stalls.wd.reset_for_channel();
         player.play(login);
         player.hold = true;
@@ -286,44 +378,18 @@ impl App {
         }
     }
 
-    /// The overlay's buttons for what plays (bolli player.ts LINKS): Follow (signed in, once known), then for a live
-    /// stream quality, the chat button and Chat (writing), for a past broadcast quality and the chat button.
-    pub(super) fn ov_buttons(&self) -> Vec<OvBtn> {
-        let Some(c) = self.playing.as_ref() else { return Vec::new() };
-        let mut v = Vec::new();
-        let follow = self.account.is_some() && self.pl_follow.as_ref().is_some_and(|(l, _)| l.eq_ignore_ascii_case(&self.play_login()));
-        if c.kind == Kind::Clip {
-            // bolli LINKS.clip: Watch Full Video (when the clip has its broadcast), the options, Follow.
-            if self.clip_video.is_some() {
-                v.push(OvBtn::Full);
-            }
-            v.push(OvBtn::Options);
-            if follow {
-                v.push(OvBtn::Follow);
-            }
-            return v;
-        }
-        if follow {
-            v.push(OvBtn::Follow);
-        }
-        v.push(OvBtn::Options);
-        match c.kind {
-            Kind::Stream => {
-                v.push(OvBtn::Quality);
-                v.push(OvBtn::Chat);
-                if self.chat.is_some() {
-                    v.push(OvBtn::Say);
-                }
-            }
-            Kind::Video => {
-                if !self.vod_q.is_empty() {
-                    v.push(OvBtn::Quality);
-                }
-                v.push(OvBtn::Chat);
-            }
-            _ => {}
-        }
-        v
+    pub(super) fn auto_max(&self) -> bool {
+        self.prefs.remembered_quality.is_some_and(|q| q.is_auto_max())
+    }
+
+    pub(super) fn fixed_quality(&self) -> Option<u32> {
+        self.prefs.remembered_quality.filter(|q| !q.is_auto_max()).map(|q| q.height)
+    }
+
+    /// A channel launch can start the proxy before the first tick. Read the saved
+    /// choice directly, including Auto (max)'s u32::MAX ceiling. Only Auto adapts.
+    pub(super) fn effective_max_height(&self) -> u32 {
+        self.prefs.remembered_quality.map(|q| q.height).or(self.stalls.cap).unwrap_or(1080)
     }
 
     /// The qualities of what plays, best first (name, height), and the name of the one playing.
@@ -332,16 +398,30 @@ impl App {
             return player.proxy.qualities();
         }
         let qs: Vec<(String, u32)> = self.vod_q.iter().map(|q| (q.0.clone(), q.1)).collect();
-        let now = self.qpick.and_then(|h| self.vod_q.iter().find(|q| q.1 <= h)).map(|q| q.0.clone()).unwrap_or_else(|| "Auto".into());
-        (qs, now)
+        (qs, self.playing_quality(player))
+    }
+
+    pub(super) fn playing_quality(&self, player: &Player) -> String {
+        if self.playing.as_ref().is_some_and(|c| c.kind == Kind::Stream) {
+            return player.proxy.current_quality();
+        }
+        if self.auto_max() {
+            self.vod_q.first().map(|q| q.0.clone()).unwrap_or_else(|| "Auto".into())
+        } else {
+            self.fixed_quality().and_then(|h| self.vod_q.iter().find(|q| q.1 <= h)).map(|q| q.0.clone()).unwrap_or_else(|| "Auto".into())
+        }
     }
 
     /// A past broadcast's address for the quality chosen: the best not above it, else its master playlist (Auto).
     /// One still recording plays a quality's own playlist through the local proxy, which adds its end (Auto: the
     /// best).
     pub(super) fn vod_url(&self, player: &Player) -> String {
-        // (Auto: the best, or under the run's ceiling after stalls)
-        let pick = self.qpick.or(self.stalls.cap).and_then(|h| self.vod_q.iter().find(|q| q.1 <= h));
+        // (Auto: the best, or under the run's ceiling after stalls; Auto (max): always the best)
+        let pick = if self.auto_max() {
+            self.vod_q.first()
+        } else {
+            self.fixed_quality().or(self.stalls.cap).and_then(|h| self.vod_q.iter().find(|q| q.1 <= h))
+        };
         if self.vod_rec {
             if let Some(q) = pick.or(self.vod_q.first()) {
                 return player.proxy.vod_url(&q.2);
@@ -350,99 +430,6 @@ impl App {
         match pick {
             Some(q) => q.2.clone(),
             None => self.vod_master.clone(),
-        }
-    }
-
-    /// OK on one of the overlay's buttons.
-    pub(super) fn press_ov(&mut self, b: OvBtn, player: &mut Player) {
-        self.show_overlay();
-        match b {
-            OvBtn::Full => self.want_full = true,
-            OvBtn::Options => {
-                // bolli options.ts: the player stays under it; a video waits paused.
-                if self.playing.as_ref().is_some_and(|c| c.kind != Kind::Stream) && !player.paused {
-                    player.pause();
-                    self.opt_paused = true;
-                }
-                self.opt_focus = Some(0);
-                self.screen = Screen::Options;
-            }
-            OvBtn::Say => match self.chat.as_ref().and_then(|c| c.can_send) {
-                Some(true) => {
-                    self.compose = Some((String::new(), (0, 0)));
-                    unsafe { crate::ffi::SDL_StartTextInput() };
-                }
-                Some(false) if self.account.is_some() => self.toast("Sign out and in again on this TV to chat from it"),
-                Some(false) => self.toast("Sign in to chat"),
-                None => self.toast("Joining the chat…"),
-            },
-            OvBtn::Quality => {
-                let (qs, _) = self.quality_list(player);
-                crate::log(&format!("quality menu: {} qualities", qs.len()));
-                if !qs.is_empty() {
-                    let at = self.qpick.and_then(|h| qs.iter().position(|q| q.1 == h)).map(|i| i + 1).unwrap_or(0);
-                    self.qmenu = Some(at);
-                }
-            }
-            OvBtn::Chat => {
-                // The chat button (bolli chat-choice.ts): shows or hides the chat, kept for every player.
-                self.chat_on = !self.chat_on;
-                self.prefs.chat_shown = self.chat_on;
-                let _ = self.prefs.save(&self.data_dir);
-            }
-            OvBtn::Follow => {
-                // bolli follow.ts: Follow at once, Unfollow asks first.
-                match self.pl_follow.as_ref() {
-                    Some((_, true)) => self.unf_box = Some(0),
-                    Some((login, false)) => self.follow_ask = Some((login.clone(), true)),
-                    None => {}
-                }
-            }
-        }
-    }
-
-    /// An arrow or OK with the overlay shown and focus off a video's track (bolli player.ts LINKS, as Twitch's TV app
-    /// moves it): Go Back above, the track under it, the avatar at the bottom left, the buttons at its right.
-    pub(super) fn pl_key(&mut self, k: Key, player: &mut Player, catalog: &Catalog) {
-        self.show_overlay();
-        let btns = self.ov_buttons();
-        if !self.ov_btn_set || !btns.contains(&self.ov_btn) {
-            self.ov_btn = btns.first().copied().unwrap_or(OvBtn::Chat);
-            self.ov_btn_set = true;
-        }
-        let at = btns.iter().position(|b| *b == self.ov_btn).unwrap_or(0);
-        match (self.pl_focus, k) {
-            (PlFocus::Back, Key::Down) => self.pl_focus = PlFocus::Knob,
-            (PlFocus::Back, Key::Ok) => self.leave_player(player),
-            (PlFocus::Knob, Key::Up) => self.pl_focus = PlFocus::Back,
-            (PlFocus::Knob, Key::Down) => self.pl_focus = PlFocus::Avatar,
-            (PlFocus::Avatar, Key::Up) => self.pl_focus = PlFocus::Knob,
-            (PlFocus::Avatar, Key::Right) if !btns.is_empty() => self.pl_focus = PlFocus::Btn,
-            (PlFocus::Avatar, Key::Ok) => {
-                // bolli: the avatar opens the channel's page.
-                let login = self.play_login();
-                self.keep_position(player);
-                self.rw.behind = None;
-                player.stop();
-                self.playing = None;
-                self.open_profile(&login, catalog);
-            }
-            (PlFocus::Btn, Key::Up) => self.pl_focus = PlFocus::Knob,
-            (PlFocus::Btn, Key::Left) if at == 0 => self.pl_focus = PlFocus::Avatar,
-            (PlFocus::Btn, Key::Left) => self.ov_btn = btns[at - 1],
-            (PlFocus::Btn, Key::Right) if at + 1 < btns.len() => self.ov_btn = btns[at + 1],
-            (PlFocus::Btn, Key::Ok) if !btns.is_empty() => self.press_ov(btns[at], player),
-            _ => {}
-        }
-        self.send_follow(catalog);
-        if std::mem::take(&mut self.want_full) {
-            if let (Some((id, at)), Some(c)) = (self.clip_video.clone(), self.playing.clone()) {
-                // bolli watchFull: the clip's broadcast from where the clip starts.
-                let login = self.pl_channel.as_ref().map(|p| p.login.clone()).filter(|l| !l.is_empty()).unwrap_or(c.login.clone());
-                let card = Card { kind: Kind::Video, id, login, position: Some(at), ..Default::default() };
-                player.stop();
-                self.play_card(card, player, catalog);
-            }
         }
     }
 
@@ -464,10 +451,10 @@ impl App {
 
     pub(super) fn opt_text(o: Opt) -> (&'static str, &'static str) {
         match o {
-            Opt::ChatSettings => ("Chat Settings", "Where the chat shows and how it looks"),
-            Opt::ReportVideo => ("Report Video", "Is this video violating ToS? Tell us about it!"),
-            Opt::ReportChannel => ("Report Channel", "Is this channel violating ToS? Tell us about it!"),
-            Opt::NotInterested => ("Not interested in this channel?", "We won't recommend it to you anymore"),
+            Opt::ChatSettings => (tr("Chat Settings"), tr("Where the chat shows and how it looks")),
+            Opt::ReportVideo => (tr("Report Video"), tr("Is this video violating ToS? Tell us about it!")),
+            Opt::ReportChannel => (tr("Report Channel"), tr("Is this channel violating ToS? Tell us about it!")),
+            Opt::NotInterested => (tr("Not interested in this channel?"), tr("We won't recommend it to you anymore")),
         }
     }
 
@@ -491,16 +478,17 @@ impl App {
                 }
                 Some(Opt::ReportVideo) => {
                     let id = self.playing.as_ref().map(|c| c.id.clone()).unwrap_or_default();
-                    self.open_qr("Report Video?", "Scan the QR code to report this video using the Twitch mobile app, or visit the URL in your desktop browser", &format!("https://www.twitch.tv/videos/{id}"));
+                    self.open_qr(tr("Report Video?"), tr("Scan the QR code to report this video using the Twitch mobile app, or visit the URL in your desktop browser"), &format!("https://www.twitch.tv/videos/{id}"));
                 }
                 Some(Opt::ReportChannel) => {
                     let login = self.play_login();
-                    self.open_qr("Report Channel?", "Scan the QR code to open the reporting flow on your mobile device", &format!("https://www.twitch.tv/{login}/report"));
+                    self.open_qr(tr("Report Channel?"), tr("Scan the QR code to open the reporting flow on your mobile device"), &format!("https://www.twitch.tv/{login}/report"));
                 }
                 Some(Opt::NotInterested) => {
                     if self.account.is_none() {
                         // bolli askNotInterested: a guest signs in first.
                         self.keep_position(player);
+                        self.clear_last_stream();
                         player.stop();
                         self.playing = None;
                         self.opt_paused = false;
@@ -533,55 +521,6 @@ impl App {
         }
     }
 
-    /// Keys while the quality menu or the Unfollow box is open (bolli quality.ts, follow.ts); true when one was.
-    pub(super) fn menu_key(&mut self, k: Key, player: &mut Player) -> bool {
-        if let Some(f) = self.unf_box {
-            match k {
-                Key::Left => self.unf_box = Some(0),
-                Key::Right => self.unf_box = Some(1),
-                Key::Ok if f == 1 => {
-                    if let Some((login, _)) = self.pl_follow.clone() {
-                        self.follow_ask = Some((login, false));
-                    }
-                    self.unf_box = None;
-                }
-                Key::Ok | Key::Back => self.unf_box = None,
-                _ => {}
-            }
-            self.show_overlay();
-            return true;
-        }
-        let Some(f) = self.qmenu else { return false };
-        // bolli quality.ts: Up/Down move, OK picks (the video starts again at it), Back, Left and Right close.
-        let (qs, _) = self.quality_list(player);
-        match k {
-            Key::Up => self.qmenu = Some(f.saturating_sub(1)),
-            Key::Down => self.qmenu = Some((f + 1).min(qs.len())),
-            Key::Ok => {
-                self.qpick = if f == 0 { None } else { qs.get(f - 1).map(|q| q.1) };
-                // bolli session.ts: the choice is remembered for the next streams (Settings forgets it).
-                self.prefs.remembered_quality = self.qpick.map(|h| QualityPref { height: h, fps: 0 });
-                let _ = self.prefs.save(&self.data_dir);
-                if let Some(c) = self.playing.clone() {
-                    if c.kind == Kind::Stream {
-                        self.stalls.high_off = None;
-                        self.stalls.high_stay = false;
-                        player.proxy.set_max_height(self.qpick.or(self.stalls.cap).unwrap_or(1080));
-                        player.play(&c.id);
-                    } else {
-                        let url = self.vod_url(player);
-                        let at = player.position;
-                        player.play_url(&url, true, at);
-                    }
-                }
-                self.qmenu = None;
-            }
-            _ => self.qmenu = None,
-        }
-        self.show_overlay();
-        true
-    }
-
     /// A Follow or Unfollow pressed in the player goes to Twitch (its answer updates the button and says so).
     pub(super) fn send_follow(&mut self, catalog: &Catalog) {
         if let Some((login, on)) = self.follow_ask.take() {
@@ -598,9 +537,13 @@ impl App {
     /// Where the picture goes with the chat shown: in the room the chat leaves it, 16:9 in its middle (bolli
     /// chat-choice.ts `video`); over the video, or zoomed past the screen (a strip's Fill), the whole screen.
     pub(super) fn video_rect(&self) -> Rect {
-        let look = self.chat_look();
+        self.video_rect_for(self.chat.is_some().then(|| self.chat_look()).as_ref())
+    }
+
+    pub(super) fn video_rect_for(&self, look: Option<&Look>) -> Rect {
+        let Some(look) = look else { return Rect::new(0.0, 0.0, W, H) };
         let v = look.layout.video;
-        if self.chat.is_none() || look.over || v.y < 0.0 || v.y + v.h > H {
+        if look.over || v.y < 0.0 || v.y + v.h > H {
             return Rect::new(0.0, 0.0, W, H);
         }
         let w = v.w.min(v.h * 16.0 / 9.0);
@@ -608,20 +551,49 @@ impl App {
         Rect::new((v.x + (v.w - w) / 2.0).round(), (v.y + (v.h - h) / 2.0).round(), w.round(), h.round())
     }
 
-    pub(super) fn place_video(&self) {
-        let v = self.video_rect();
+    pub(super) fn break_picture(&self, player: &Player) -> BreakPicture {
+        if self.screen != Screen::Player || self.gating != Gating::Open ||
+            !self.playing.as_ref().is_some_and(|c| c.kind == Kind::Stream && c.id.eq_ignore_ascii_case(&player.login)) {
+            return BreakPicture::Off;
+        }
+        match player.break_picture() {
+            // Never mask a full-screen source if the TV cannot move its video plane.
+            BreakPicture::Small if !crate::plane::can_position() => BreakPicture::Backup,
+            picture => picture,
+        }
+    }
+
+    /// Both the native plane and the transparent cutout use this same rectangle.
+    pub(super) fn small_video(v: Rect) -> Rect {
+        let units = (v.w * 0.55 / 16.0).min(v.h * 0.55 / 9.0).min(48.0).floor();
+        let (w, h) = (16.0 * units, 9.0 * units);
+        Rect::new((v.x + (v.w - w) * 0.5).round(), (v.y + (v.h - h) * 0.45).round(), w, h)
+    }
+
+    pub(super) fn place_video(&self, player: &Player) {
+        let mut v = self.video_rect();
+        if self.break_picture(player) == BreakPicture::Small {
+            v = Self::small_video(v);
+        }
         crate::plane::set(v.x as i32, v.y as i32, v.w as i32, v.h as i32);
     }
 
     /// The gate's answer for what plays: it plays, or Twitch's gate shows (bolli player.ts decideGate, gateModel).
     pub(super) fn decide_gate(&mut self, id: String, g: Option<GateInfo>, player: &mut Player) {
         if self.gating != Gating::Waiting(id.clone()) || !self.playing.as_ref().is_some_and(|c| c.id == id) {
+            crate::log(&format!("gate: answer for {id} ignored (gating open={} playing={})", self.gating == Gating::Open, self.playing.as_ref().map(|c| c.id.as_str()).unwrap_or("none")));
+            return;
+        }
+        if self.playing_kind_live && matches!(player.phase, Phase::Ended | Phase::Failed) {
+            // Terminal live state belongs to Auto-Next or the playback failure prompt.
+            self.gating = Gating::Open;
             return;
         }
         // Not asked (the network): it plays, and Twitch's refusal, if any, comes from the playback.
         let g = g.unwrap_or_default();
         let login = self.play_login();
         if gate::passes(&g, self.prefs.mature_warning, self.gate_ok.contains(&login.to_lowercase())) {
+            crate::log(&format!("gate: {login} passed"));
             self.gating = Gating::Open;
             player.hold = false;
             return;
@@ -642,44 +614,66 @@ impl App {
             })
             .collect();
         self.gating = Gating::Shown(login);
-        self.prompt = Prompt { title: m.title, lines, buttons, focus: 0, no_art: true };
-        self.screen = Screen::Ended;
+        self.enter_prompt(Prompt { title: m.title, lines, buttons, focus: 0, no_art: true });
     }
 
     /// What plays cannot play: Twitch's words for why (bolli player.ts failed).
-    pub(super) fn show_failure(&mut self, f: Failure, player: &mut Player) {
+    pub(super) fn show_failure(&mut self, f: Failure, watch_live: bool, player: &mut Player) {
         if self.recording_failed(player) {
             return;
         }
+        self.clear_last_stream();
         player.stop();
         let live = self.playing.as_ref().is_some_and(|c| c.kind == Kind::Stream);
         let name = self.play_login();
         if live && f == Failure::Offline {
-            self.show_prompt("This stream has ended.", &format!("{name} is offline now."), vec![(format!("Go to {name}'s profile"), Act::Profile), ("Go to home".into(), Act::Home)]);
+            self.show_stream_ended_prompt(&name);
             return;
         }
-        let (title, lines, reload) = gate::failure_prompt(f, live, &name);
+        let (mut title, mut lines, reload) = gate::failure_prompt(f, live, &name);
         let mut buttons = Vec::new();
-        if reload {
-            buttons.push(("Reload".to_string(), Act::Reload));
+        if watch_live {
+            if f == Failure::SubOnly {
+                lines.push("You can also try watching the live stream.".into());
+            } else {
+                title = "This broadcast is still live";
+                lines = vec!["The recording could not be played. You can watch the live stream now.".into()];
+            }
+            buttons.push(("Watch Live".into(), Act::WatchLive));
         }
-        buttons.push(("Go Back".to_string(), Act::Back));
-        self.prompt = Prompt { title: title.into(), lines: lines.into_iter().map(|l| (l, false)).collect(), buttons, focus: 0, no_art: false };
-        self.screen = Screen::Ended;
+        if f == Failure::SignInRequired || (live && f == Failure::SubOnly && self.account.is_none()) {
+            buttons.push((tr("Sign In").to_string(), Act::SignIn));
+        }
+        if reload {
+            buttons.push((tr("Reload").to_string(), Act::Reload));
+        }
+        buttons.push((tr("Go Back").to_string(), Act::Back));
+        self.enter_prompt(Prompt { title: title.into(), lines: lines.into_iter().map(|l| (l, false)).collect(), buttons, focus: 0, no_art: false });
     }
 
-    pub(super) fn leave_player(&mut self, player: &mut Player) {
+    pub(super) fn close_chat_input(&mut self) {
         if self.compose.take().is_some() {
             unsafe { crate::ffi::SDL_StopTextInput() };
         }
+    }
+
+    pub(super) fn leave_player(&mut self, player: &mut Player) {
+        self.close_chat_input();
         self.keep_position(player);
         self.stalls.wd.reset_for_channel();
+        // Leaving while a raid check for the stream that just ended is pending: never switch back in.
+        self.end_advance_for = None;
+        self.end_advance_at = None;
+        self.end_retried = false;
+        self.auto_next_from = None;
         self.rw.behind = None;
         if !self.give_back_preview(player) {
-            player.stop();
+            self.stop_or_preserve(player);
         }
         self.screen = self.back_to;
         self.playing = None;
-        self.orbs.push(OrbPush::Back, 1.0);
+        if self.background_animation() {
+            self.orbs.push(OrbPush::Back, 1.0);
+        }
     }
 }

@@ -8,6 +8,7 @@ use crate::catalog::ListKey;
 
 pub(super) const RETRY_FIRST_MS: u64 = 5000;
 const RETRY_MAX_MS: u64 = 60000;
+const HOME_TIMEOUT: Duration = Duration::from_secs(20);
 
 impl App {
     /// The list the screen shows now.
@@ -15,7 +16,7 @@ impl App {
         Some(match self.screen {
             Screen::Home => ListKey::Home,
             Screen::Browse => ListKey::Browse,
-            Screen::Following => ListKey::Following,
+            Screen::Following => ListKey::Following(self.following_refresh.session()),
             Screen::Category => ListKey::Category(self.cat_name.clone()),
             Screen::Channel => ListKey::Channel(self.ch_login.clone()),
             Screen::Search if !self.results_for.is_empty() => ListKey::Search(self.results_for.clone()),
@@ -41,11 +42,16 @@ impl App {
     }
 
     pub(super) fn list_failed(&mut self, key: ListKey, refused: bool) {
-        self.loading = false;
-        self.searching = false;
+        if let ListKey::Following(session) = key {
+            if !self.following_refresh.finish(session) || self.screen != Screen::Following {
+                return;
+            }
+        }
         if self.current_list().as_ref() != Some(&key) {
             return;
         }
+        self.loading = false;
+        self.searching = false;
         // (a page asked in two parts fails twice in one round: the wait is set once)
         if self.list_fail.as_ref().is_some_and(|(k, r)| *k == key && *r == refused) && (refused || self.retry_due.is_some()) {
             return;
@@ -66,8 +72,16 @@ impl App {
     }
 
     fn ask_list(&mut self, key: &ListKey, catalog: &Catalog) {
+        if matches!(key, ListKey::Following(_)) {
+            self.refresh_following(catalog, true);
+            return;
+        }
         self.retry_due = None;
         self.loading = true;
+        if *key == ListKey::Home {
+            self.ask_home(catalog);
+            return;
+        }
         for a in key.asks() {
             catalog.ask(a);
         }
@@ -75,6 +89,25 @@ impl App {
 
     /// Each frame: the waited-for ask, or nothing to wait for once the screen shows another list.
     pub(super) fn tick_retry(&mut self, catalog: &Catalog) {
+        if matches!(self.home_load, HomeLoad::Enriching(at) if at.elapsed() >= HOME_TIMEOUT) {
+            // Missing optional recommendations must not invalidate usable rows.
+            self.home_load = HomeLoad::Ready;
+        }
+        if let HomeLoad::Pending(at) = self.home_load {
+            if at.elapsed() >= HOME_TIMEOUT {
+                crate::log(&format!("home: request timed out (epoch {})", self.following_refresh.session()));
+                self.home_load = HomeLoad::Failed(false);
+            }
+        }
+        if self.screen == Screen::Home {
+            match self.home_load {
+                // A retry keeps list_fail while in flight but consumes retry_due. Let
+                // list_failed rearm it on timeout, keeping any existing deadline.
+                HomeLoad::Failed(refused) => self.list_failed(ListKey::Home, refused),
+                HomeLoad::Pending(_) => self.loading = true,
+                HomeLoad::Ready | HomeLoad::Enriching(_) => self.loading = false,
+            }
+        }
         let Some((key, _)) = self.list_fail.clone() else { return };
         if self.current_list().as_ref() != Some(&key) {
             self.list_answered();
@@ -98,19 +131,23 @@ impl App {
     pub(super) fn draw_failed(&self, g: &mut Gfx, t: &mut Text, y: f32) {
         let acc = self.accent.cur;
         if self.loading {
-            t.draw_centered(g, "Loading…", W / 2.0, y + 20.0, 32, Weight::Regular, MUTED);
+            t.draw_centered(g, tr("Loading…"), W / 2.0, y + 20.0, 32, Weight::Regular, MUTED);
             return;
         }
-        t.draw_centered(g, "Something went wrong", W / 2.0, y, 44, Weight::Bold, TEXT);
-        let label = "Try Again";
+        t.draw_centered(g, tr("Something went wrong"), W / 2.0, y, 44, Weight::Bold, TEXT);
+        let label = tr("Try Again");
         let w = t.measure(label, 27, Weight::Bold) + 72.0;
         let (bx, by) = (W / 2.0 - w / 2.0, y + 84.0);
         self.hit(bx, by, w, 66.0, Hit::Retry);
         if !self.in_menu {
-            glass::lglass_accent(g, bx, by, w, 66.0, 33.0, 1.0, &acc);
+            theme::accent_fill(g, bx, by, w, 66.0, theme::RADIUS, &acc);
             t.draw_centered(g, label, W / 2.0, by + 17.0, 27, Weight::Bold, acc.fg);
         } else {
-            glass::lglass_shell(g, bx, by, w, 66.0, 33.0, rgba(18, 17, 28, 175), 1.0, &acc, 0.15);
+            if self.lg_plus() {
+                g.ring(bx, by, w, 66.0, theme::RADIUS, 1.0, theme::BORDER);
+            } else {
+                theme::panel_color(g, bx, by, w, 66.0, theme::RADIUS, theme::OVERLAY);
+            }
             t.draw_centered(g, label, W / 2.0, by + 17.0, 27, Weight::Bold, TEXT);
         }
     }

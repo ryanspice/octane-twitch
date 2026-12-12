@@ -8,6 +8,7 @@
 //! - [`live`]: the upstream pollers that feed the timeline.
 
 pub mod auth;
+mod break_vod;
 pub mod browse;
 pub mod chat;
 pub mod chatlayout;
@@ -22,9 +23,13 @@ pub mod heldok;
 pub mod history;
 pub mod hls;
 pub mod http;
+pub mod i18n;
+pub mod laststream;
 pub mod live;
 pub mod points;
+pub mod pointer;
 pub mod prefs;
+pub mod profile;
 pub mod server;
 pub mod screensaver;
 pub mod timeline;

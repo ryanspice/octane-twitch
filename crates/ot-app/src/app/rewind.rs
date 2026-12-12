@@ -32,6 +32,8 @@ pub(super) struct Rewind {
     asking: bool,
     /// A Left waits for the recording to be known.
     want: bool,
+    retry_at: Option<Instant>,
+    retried: bool,
     no_archive_at: Option<Instant>,
     /// Rewound: the live stream's card, to come back to (what plays is then the recording's).
     pub(super) behind: Option<Card>,
@@ -62,6 +64,7 @@ impl App {
     }
 
     fn ask_live_info(&mut self, catalog: &Catalog) {
+        self.rw.retry_at = None;
         self.rw.asking = true;
         self.rw.asked = Some(Instant::now());
         catalog.ask(Ask::LiveInfo(self.rw.login.clone()));
@@ -73,7 +76,11 @@ impl App {
             self.on_live_info(login, u, player, catalog);
         }
         let live = self.screen == Screen::Player && self.playing.as_ref().is_some_and(|c| c.kind == Kind::Stream);
-        if live && !self.rw.asking && !self.rw.login.is_empty() && self.rw.asked.is_none_or(|t| t.elapsed() >= LIVE_INFO_EVERY) {
+        let due = self.rw.retry_at.map_or_else(
+            || self.rw.asked.is_none_or(|t| t.elapsed() >= LIVE_INFO_EVERY),
+            |at| Instant::now() >= at,
+        );
+        if live && !self.rw.asking && !self.rw.login.is_empty() && due {
             self.ask_live_info(catalog);
         }
     }
@@ -85,8 +92,18 @@ impl App {
         }
         self.rw.asking = false;
         let want = std::mem::take(&mut self.rw.want);
-        // (the ask failed: nothing known changes)
-        let Some(u) = u else { return };
+        // The ask itself failed (distinct from "no archive"): keep the pending Left for the next
+        // answer and say so, instead of swallowing the keypress in silence.
+        let Some(u) = u else {
+            self.rw.want = want;
+            if want && !self.rw.retried {
+                self.rw.retried = true;
+                self.rw.retry_at = Some(Instant::now() + Duration::from_secs(2));
+            }
+            self.toast(&tr("Couldn't check the broadcast"));
+            return;
+        };
+        self.rw.retried = false;
         if u.as_ref().is_none_or(|u| u.archive.is_none()) {
             self.rw.no_archive_at = Some(Instant::now());
         }
@@ -104,7 +121,7 @@ impl App {
         if want && self.screen == Screen::Player && self.rw.behind.is_none() {
             match self.rw.info.as_ref().and_then(|i| i.archive.clone()) {
                 Some(a) => self.go_behind(a, player, catalog),
-                None => self.toast(NO_REWIND),
+                None => self.toast(tr(NO_REWIND)),
             }
         }
     }
@@ -124,9 +141,10 @@ impl App {
         } else if self.rw.asking {
             self.rw.want = true;
         } else if self.rw.no_archive_at.is_some_and(|t| t.elapsed() < NO_ARCHIVE) {
-            self.toast(NO_REWIND);
+            self.toast(tr(NO_REWIND));
         } else {
             self.rw.want = true;
+            self.rw.retried = false;
             self.ask_live_info(catalog);
         }
     }
@@ -156,7 +174,7 @@ impl App {
         self.playing_kind_live = false;
         // (the live stream passed the gate: its recording plays without asking again, as bolli's)
         self.gating = Gating::Open;
-        catalog.ask(Ask::PlayVideo(card.id.clone()));
+        catalog.ask(Ask::PlayVideo(card.id.clone(), catalog::VideoRequest::Rewind));
         self.seek = SeekTrack::new(recorded);
         self.muted.clear();
         self.in_muted = false;
@@ -228,7 +246,7 @@ impl App {
         if self.rw.behind.is_none() {
             return false;
         }
-        self.toast(NO_RECORDING);
+        self.toast(tr(NO_RECORDING));
         self.go_live(player);
         true
     }
@@ -236,6 +254,8 @@ impl App {
     /// A live stream's place in its recording, kept as that past broadcast's position, and the recording noted with
     /// the channel's Watch History entry; again only when it moved KEPT_LIVE_S (bolli keepLive).
     pub(super) fn keep_live(&mut self, player: &Player) {
+        // A temporary replay clock has no reliable absolute resume offset.
+        if player.replaying() { return; }
         let Some(archive) = self.rw.info.as_ref().and_then(|i| i.archive.clone()) else { return };
         let into = if self.rw.behind.is_some() {
             player.position

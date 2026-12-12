@@ -26,14 +26,14 @@ pub(super) enum Choice {
 const ORDER: [Choice; 6] = [Choice::Add, Choice::Remove, Choice::Channel, Choice::Move, Choice::Front, Choice::Forget];
 
 fn label(c: Choice) -> &'static str {
-    match c {
+    tr(match c {
         Choice::Add => "Add to Favorites",
         Choice::Remove => "Remove from Favorites",
         Choice::Channel => "Go to channel",
         Choice::Move => "Move",
         Choice::Front => "Move to the front",
         Choice::Forget => "Remove from History",
-    }
+    })
 }
 
 const MOVE_HINT: &str = "Left and Right to move \u{b7} OK to place \u{b7} Back to cancel";
@@ -64,6 +64,12 @@ pub(super) struct Hold {
 }
 
 impl App {
+    /// A physical key release may go to the next foreground app.
+    pub(super) fn clear_held_key(&mut self) {
+        self.hold.ok.up();
+        self.hold.pressed = None;
+    }
+
     /// A keydown from the remote (not the pointer, which presses at once): OK on a channel's tile waits for its
     /// release or the hold time; a latched OK's repeats are ignored.
     pub fn key_down(&mut self, k: Key, player: &mut Player, catalog: &Catalog) {
@@ -99,31 +105,43 @@ impl App {
         }
     }
 
-    /// A keyup: OK released before the hold time opens its tile, when its screen is still on top.
+    pub(super) fn cancel_tile_press(&mut self) {
+        if self.hold.pressed.take().is_some() {
+            self.hold.ok.latch();
+        }
+    }
+
+    /// A pointer or an arriving list can move focus while a physical OK is held.
+    pub(super) fn check_tile_press(&mut self) {
+        if let Some((card, screen, _)) = &self.hold.pressed {
+            if self.screen != *screen || !self.focused_card().is_some_and(|c| c.kind == card.kind && c.id == card.id) {
+                self.cancel_tile_press();
+            }
+        }
+    }
+
+    /// OK released before the hold time opens the tile if it still has focus.
     pub fn key_up(&mut self, k: Key, player: &mut Player, catalog: &Catalog) {
         if k != Key::Ok {
             return;
         }
+        self.check_tile_press();
         self.hold.ok.up();
-        if let Some((card, screen, _)) = self.hold.pressed.take() {
+        if let Some((card, _, _)) = self.hold.pressed.take() {
             crate::log(&format!("hold: OK released on {}: opens", card.login));
-            if screen == self.screen {
-                self.open(card, player, catalog);
-            }
+            self.open(card, player, catalog);
         }
     }
 
     /// Every frame: OK still down after the hold time opens the channel's menu; a menu open over another screen (one
     /// that took the top without a key) closes.
     pub(super) fn hold_tick(&mut self) {
-        if let Some((_, screen, since)) = &self.hold.pressed {
+        self.check_tile_press();
+        if let Some((_, _, since)) = &self.hold.pressed {
             if heldok::is_held(*since, crate::chat::now_ms()) {
-                let screen = *screen;
                 let (card, _, _) = self.hold.pressed.take().unwrap();
                 self.hold.ok.latch();
-                if screen == self.screen {
-                    self.show_menu(card);
-                }
+                self.show_menu(card);
             }
         }
         if self.hold.menu.as_ref().is_some_and(|m| m.over != self.screen) {
@@ -235,11 +253,12 @@ impl App {
     pub(super) fn set_favorite(&mut self, f: favcore::Favorite, on: bool) {
         if !on {
             self.favs.remove(&f.id);
-            self.toast("Removed from Favorites");
+            self.toast(tr("Removed from Favorites"));
         } else if self.favs.add(f) {
-            self.toast("Added to Favorites");
+            self.toast(tr("Added to Favorites"));
         } else {
-            self.toast(&format!("Favorites is full ({}). Remove a channel to add another.", favcore::MAX_FAVORITES));
+            let max = favcore::MAX_FAVORITES.to_string();
+            self.toast(&trf("Favorites is full ({0}). Remove a channel to add another.", &[&max]));
             return;
         }
         let _ = self.favs.save(&self.data_dir);
@@ -319,10 +338,11 @@ impl App {
     pub(super) fn draw_hold(&self, g: &mut Gfx, t: &mut Text) {
         let acc = self.accent.cur;
         if self.hold.moving.is_some() {
-            let w = t.measure(MOVE_HINT, 25, Weight::Bold) + 64.0;
+            let hint = tr(MOVE_HINT);
+            let w = t.measure(hint, 25, Weight::Bold) + 64.0;
             let (x, y) = ((W - w) / 2.0, 118.0);
-            glass::lglass_liquid(g, self.glass_bg.tex_id(), x, y, w, 58.0, 29.0, 1.05, 0.25, 3, self.time_s, &acc);
-            t.draw_centered(g, MOVE_HINT, W / 2.0, y + 14.0, 25, Weight::Bold, TEXT);
+            theme::panel_overlay(g, x, y, w, 58.0, theme::RADIUS);
+            t.draw_centered(g, hint, W / 2.0, y + 14.0, 25, Weight::Bold, TEXT);
             return;
         }
         let Some(m) = &self.hold.menu else { return };
@@ -330,14 +350,14 @@ impl App {
         let (pw, ih) = (640.0, 72.0);
         let ph = 120.0 + m.choices.len() as f32 * (ih + 12.0) + 28.0;
         let (px, py) = ((W - pw) / 2.0, (H - ph) / 2.0);
-        glass::lglass_shell(g, px, py, pw, ph, 28.0, rgba(22, 20, 34, 235), 1.0, &acc, 0.2);
+        theme::panel_color(g, px, py, pw, ph, 16.0, theme::OVERLAY);
         let name = t.fit(&m.name, 40, Weight::Bold, pw - 80.0);
         t.draw_centered(g, &name, W / 2.0, py + 40.0, 40, Weight::Bold, TEXT);
         for (i, c) in m.choices.iter().enumerate() {
             let (x, y, w) = (px + 40.0, py + 120.0 + i as f32 * (ih + 12.0), pw - 80.0);
             self.hit(x, y, w, ih, Hit::Hold(i));
             if i == m.focus {
-                glass::lglass_accent(g, x, y, w, ih, ih / 2.0, 1.0, &acc);
+                theme::accent_fill(g, x, y, w, ih, theme::RADIUS, &acc);
                 t.draw_centered(g, label(*c), W / 2.0, y + 20.0, 27, Weight::Bold, acc.fg);
             } else {
                 t.draw_centered(g, label(*c), W / 2.0, y + 20.0, 27, Weight::Bold, TEXT);

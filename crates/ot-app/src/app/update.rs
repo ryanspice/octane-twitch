@@ -27,12 +27,15 @@ pub(super) struct Upd {
     error: bool,
     /// A check answered (Up to date is said only then).
     checked: bool,
+    no_manifest: bool,
     /// The day of a daily look under way (kept in the state only once it answers).
     day: u64,
     /// The Homebrew Channel's service answered (None: not asked yet, or no answer yet).
     hb: Option<bool>,
     pub(super) installing: bool,
     pub(super) progress: Option<f32>,
+    /// When the install started or last reported progress (a stall with no reply fails the prompt).
+    install_at: Option<Instant>,
     /// What's new: the points, the first one in view, and the screen it covers.
     pub(super) news: Vec<String>,
     pub(super) news_top: usize,
@@ -125,20 +128,27 @@ impl App {
         }
     }
 
-    pub(super) fn on_update(&mut self, r: Result<Release, String>) {
+    pub(super) fn on_update(&mut self, r: Result<Option<Release>, String>) {
         self.upd.checking = false;
+        self.upd.latest = None;
+        self.upd.checked = false;
+        self.upd.no_manifest = false;
         let quiet = std::mem::take(&mut self.upd.quiet);
         match r {
             Ok(rel) => {
-                crate::log(&format!("update: latest {}", rel.version));
-                self.upd.checked = true;
                 if quiet {
                     self.upd.state.checked_day = self.upd.day;
                     let _ = self.upd.state.save(&self.data_dir);
                 }
+                let Some(rel) = rel else {
+                    self.upd.no_manifest = true;
+                    return;
+                };
+                crate::log(&format!("update: latest {}", rel.version));
+                self.upd.checked = true;
                 let newer = upd::is_newer(&rel.version, VERSION);
                 if newer && quiet {
-                    self.toast(&format!("Version {} is available: see Settings › Updates.", rel.version));
+                    self.toast(&trf("Version {0} is available: see Settings › Updates.", &[&rel.version]));
                 }
                 self.upd.latest = newer.then_some(rel);
             }
@@ -151,8 +161,34 @@ impl App {
 
     /// The Homebrew Channel's replies (its configuration, an install's steps), as the player hands them on.
     pub(super) fn update_tick(&mut self, player: &mut Player) {
+        // An install whose service stops reporting must not sit on its button-less prompt
+        // forever: after 90 s without progress, fail it like any other refused install.
+        if self.upd.installing && self.upd.install_at.is_some_and(|t| t.elapsed() >= Duration::from_secs(90)) {
+            self.upd.installing = false;
+            self.upd.install_at = None;
+            self.upd.progress = None;
+            crate::log("update: install stalled (no progress for 90 s)");
+            self.prompt = Prompt {
+                title: tr("Update failed").into(),
+                lines: vec![
+                    (tr("The install seems to have stalled.").into(), false),
+                    (tr("Nothing was changed; the version you have keeps working.").into(), false),
+                ],
+                buttons: vec![(tr("OK").into(), Act::ToSettings)],
+                focus: 0,
+                no_art: true,
+            };
+        }
         for (tag, payload) in std::mem::take(&mut player.hb_replies) {
             let v: serde_json::Value = serde_json::from_str(&payload).unwrap_or_default();
+            if tag == crate::player::TAG_LOCALE {
+                if let Some(loc) = v["settings"]["localeInfo"]["locales"]["UI"].as_str() {
+                    crate::log(&format!("locale: {loc}"));
+                    self.sys_lang = i18n::from_locale(loc);
+                    self.apply_lang();
+                }
+                continue;
+            }
             let ok = v["returnValue"].as_bool() == Some(true);
             if tag == crate::player::TAG_HB {
                 self.upd.hb = Some(ok);
@@ -169,23 +205,25 @@ impl App {
                 self.upd.installing = false;
                 self.upd.progress = None;
                 let why = match v["errorText"].as_str() {
-                    Some(e) if e.starts_with("Invalid file checksum") => "The download did not match the release's checksum.".to_string(),
+                    Some(e) if e.starts_with("Invalid file checksum") => tr("The download did not match the release's checksum.").to_string(),
                     Some(e) if !e.is_empty() => e.chars().take(120).collect(),
-                    _ => "The Homebrew Channel did not install it.".into(),
+                    _ => tr("The Homebrew Channel did not install it.").into(),
                 };
                 self.prompt = Prompt {
-                    title: "Update failed".into(),
-                    lines: vec![(why, false),("Nothing was changed; the version you have keeps working.".into(), false)],
-                    buttons: vec![("OK".into(), Act::ToSettings)],
+                    title: tr("Update failed").into(),
+                    lines: vec![(why, false), (tr("Nothing was changed; the version you have keeps working.").into(), false)],
+                    buttons: vec![(tr("OK").into(), Act::ToSettings)],
                     focus: 0,
                     no_art: true,
                 };
             } else if v["finished"].as_bool() == Some(true) {
                 // (the installer closes the app before this, as a rule)
                 self.upd.installing = false;
+                self.upd.install_at = None;
                 self.upd.progress = Some(1.0);
-                self.prompt.lines = vec![("Installed. Open Octane for Twitch again from your TV's apps.".into(), false)];
+                self.prompt.lines = vec![(tr("Installed. Open Octane for Twitch again from your TV's apps.").into(), false)];
             } else if let Some(s) = v["statusText"].as_str() {
+                self.upd.install_at = Some(Instant::now());
                 if let Some(p) = v["progress"].as_f64() {
                     self.upd.progress = Some((p as f32 / 100.0).clamp(0.0, 1.0));
                 } else if s.starts_with("Verifying") || s.starts_with("Installing") {
@@ -199,6 +237,7 @@ impl App {
     /// Back on an install's steps (one that stalls): Settings again; the Homebrew Channel may still finish it.
     pub(super) fn leave_install(&mut self) {
         self.upd.installing = false;
+        self.upd.install_at = None;
         self.upd.progress = None;
         self.screen = Screen::Settings;
     }
@@ -209,9 +248,9 @@ impl App {
             (Some(rel), Some(true)) => {
                 let v = rel.version.clone();
                 self.show_prompt(
-                    &format!("Update to version {v}?"),
-                    "It downloads from GitHub and installs through the Homebrew Channel. The app closes while it installs: open it again from your TV's apps.",
-                    vec![("Not now".into(), Act::ToSettings), ("Update".into(), Act::Update)],
+                    &trf("Update to version {0}?", &[&v]),
+                    tr("Install this fork's update? Reopen Octane from your TV's apps when installation finishes."),
+                    vec![(tr("Not now").into(), Act::ToSettings), (tr("Update").into(), Act::Update)],
                 );
                 self.prompt.no_art = true;
             }
@@ -223,25 +262,27 @@ impl App {
     pub(super) fn install_update(&mut self, player: &mut Player) {
         let Some(rel) = self.upd.latest.clone() else { return };
         player.stop();
+        // The preserved stream cannot resume after the app restarts into the new version.
+        self.preserved = None;
         let _ = self.prefs.save(&self.data_dir);
         let p = serde_json::json!({ "id": APP_ID, "ipkUrl": rel.ipk_url, "ipkHash": rel.sha256, "subscribe": true }).to_string();
         crate::log(&format!("update: installing {}", rel.version));
         match Luna::helper_call(&format!("{HB}install"), &p, crate::player::TAG_UPDATE, true) {
             Ok(()) => {
                 self.upd.installing = true;
+                self.upd.install_at = Some(Instant::now());
                 self.upd.progress = Some(0.0);
-                self.prompt = Prompt {
-                    title: format!("Updating to version {}", rel.version),
-                    lines: vec![("Starting…".into(), false)],
+                self.enter_prompt(Prompt {
+                    title: trf("Updating to version {0}", &[&rel.version]),
+                    lines: vec![(tr("Starting…").into(), false)],
                     buttons: Vec::new(),
                     focus: 0,
                     no_art: true,
-                };
-                self.screen = Screen::Ended;
+                });
             }
             Err(e) => {
                 crate::log(&format!("update: install call: {e}"));
-                self.show_prompt("Update failed", "The Homebrew Channel could not be reached.", vec![("OK".into(), Act::ToSettings)]);
+                self.show_prompt(tr("Update failed"), tr("The Homebrew Channel could not be reached."), vec![(tr("OK").into(), Act::ToSettings)]);
                 self.prompt.no_art = true;
             }
         }
@@ -250,31 +291,35 @@ impl App {
     pub(super) fn update_text(&self) -> (&'static str, String, String) {
         let u = &self.upd;
         let (value, line) = if u.checking {
-            ("Checking…".to_string(), "Looking for a newer version on GitHub.".to_string())
+            (tr("Checking…").to_string(), tr("Looking for a newer version on GitHub.").to_string())
         } else if let Some(rel) = &u.latest {
             let line = match u.hb {
-                Some(true) => format!("Version {} is out. OK installs it through the Homebrew Channel; it asks first.", rel.version),
-                _ => format!("Version {} is out: install it from the Homebrew Channel or the GitHub Releases page.", rel.version),
+                Some(true) => trf("Version {0} is out. OK installs it through the Homebrew Channel; it asks first.", &[&rel.version]),
+                _ => trf("Version {0} is out: install it from the Homebrew Channel or the GitHub Releases page.", &[&rel.version]),
             };
-            (format!("{} available", rel.version), line)
+            (trf("{0} available", &[&rel.version]), line)
         } else if u.error {
-            (String::new(), "GitHub could not be reached. OK tries again.".into())
+            (String::new(), tr("GitHub could not be reached. OK tries again.").into())
+        } else if u.no_manifest {
+            (tr("No release available").into(), tr("No update package is available from this fork. OK checks again.").into())
         } else if u.checked {
-            ("Up to date".into(), "This is the newest version. OK looks again.".into())
+            (tr("Up to date").into(), tr("This is the newest version. OK looks again.").into())
         } else {
-            (String::new(), "OK looks for a newer version on GitHub.".into())
+            (String::new(), tr("OK looks for a newer version on GitHub.").into())
         };
-        ("Updates", value, line)
+        (tr("Updates"), value, line)
     }
 
     /// What's new: the version's points (Up and Down scroll), the Ko-fi line and its code, Continue.
     pub(super) fn draw_news(&self, g: &mut Gfx, t: &mut Text) {
         let acc = self.accent.cur;
-        self.orbs.draw(g, 0.95, &acc);
+        if self.background_animation() {
+            self.orbs.draw(g, 0.95, &acc);
+        }
         let (px, py, pw, ph) = (150.0, 80.0, W - 300.0, H - 160.0);
-        glass::lglass_shell(g, px, py, pw, ph, 36.0, rgba(18, 17, 28, 215), 1.0, &acc, 0.2);
+        theme::panel_color(g, px, py, pw, ph, 16.0, theme::OVERLAY);
         let tx = px + 80.0;
-        t.draw(g, &format!("What's new in {VERSION}"), tx, py + 60.0, 52, Weight::Bold, TEXT);
+        t.draw(g, &trf("What's new in {0}", &[VERSION]), tx, py + 60.0, 52, Weight::Bold, TEXT);
         let (text_w, bottom) = (1000.0, py + ph - 150.0);
         let mut y = py + 160.0;
         let mut more = false;
@@ -285,7 +330,7 @@ impl App {
                 more = true;
                 break;
             }
-            g.circle(tx + 8.0, y + 18.0, 5.0, acc.acc);
+            g.circle(tx + 8.0, y + 18.0, 5.0, MUTED);
             for l in &lines {
                 t.draw(g, l, tx + 36.0, y, 26, Weight::Regular, TEXT);
                 y += 38.0;
@@ -295,21 +340,22 @@ impl App {
         self.upd.news_more.set(more);
         if more || self.upd.news_top > 0 {
             let hint = match (self.upd.news_top > 0, more) {
-                (true, true) => "▲ ▼  more",
-                (true, false) => "▲  more",
-                _ => "▼  more",
+                (true, true) => tr("▲ ▼  more"),
+                (true, false) => tr("▲  more"),
+                _ => tr("▼  more"),
             };
             t.draw(g, hint, tx + 36.0, bottom + 6.0, 22, Weight::Bold, MUTED);
         }
         // Continue (OK or Back)
-        let (bw, by) = (t.measure("Continue", 27, Weight::Bold) + 64.0, py + ph - 110.0);
+        let cont = tr("Continue");
+        let (bw, by) = (t.measure(cont, 27, Weight::Bold) + 64.0, py + ph - 110.0);
         self.hit(tx, by, bw, 66.0, Hit::Prompt(0));
-        glass::lglass_accent(g, tx, by, bw, 66.0, 33.0, 1.0, &acc);
-        t.draw_centered(g, "Continue", tx + bw / 2.0, by + 17.0, 27, Weight::Bold, acc.fg);
+        theme::accent_fill(g, tx, by, bw, 66.0, theme::RADIUS, &acc);
+        t.draw_centered(g, cont, tx + bw / 2.0, by + 17.0, 27, Weight::Bold, acc.fg);
         // Ko-fi, on the right
         let cx = px + pw - 290.0;
-        t.draw_centered(g, "Enjoying Octane?", cx, py + 170.0, 30, Weight::Bold, TEXT);
-        for (i, l) in t.wrap("Octane is free. If it's useful to you, you can support it with a coffee on Ko-fi.", 23, Weight::Regular, 420.0, 4).iter().enumerate() {
+        t.draw_centered(g, tr("Enjoying Octane?"), cx, py + 170.0, 30, Weight::Bold, TEXT);
+        for (i, l) in t.wrap(tr("Octane is free. If it's useful to you, you can support it with a coffee on Ko-fi."), 23, Weight::Regular, 420.0, 4).iter().enumerate() {
             t.draw_centered(g, l, cx, py + 222.0 + i as f32 * 32.0, 23, Weight::Regular, MUTED);
         }
         if let Some(qr) = &self.upd.kofi_qr {
@@ -319,7 +365,7 @@ impl App {
             let (qx, qy) = (cx - side / 2.0, py + 390.0);
             // (a quiet zone of four modules, as QR readers want)
             let q = 4.0 * m;
-            g.rrect(qx - q, qy - q, side + 2.0 * q, side + 2.0 * q, 20.0, 0xffffffff);
+            g.rrect(qx - q, qy - q, side + 2.0 * q, side + 2.0 * q, 16.0, 0xffffffff);
             for yy in 0..n {
                 for xx in 0..n {
                     if qr.get_module(xx, yy) {
@@ -327,7 +373,7 @@ impl App {
                     }
                 }
             }
-            t.draw_centered(g, "ko-fi.com/andreswhr", cx, qy + side + q + 24.0, 26, Weight::Bold, acc.acc2);
+            t.draw_centered(g, "ko-fi.com/andreswhr", cx, qy + side + q + 24.0, 26, Weight::Bold, acc.acc);
         }
     }
 

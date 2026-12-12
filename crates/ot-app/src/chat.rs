@@ -16,10 +16,11 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::time::Instant;
 use ot_core::emotes::EmoteKind;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
-use std::sync::mpsc::{channel, Receiver, Sender};
+use std::sync::mpsc::{channel, sync_channel, Receiver, Sender, SyncSender};
 use std::sync::Arc;
 use ot_core::chat::{ChatClient, ClientEvent};
 use ot_core::chatmsg::{ChatEvent, ChatMessage, Segment};
+use ot_core::i18n::tr;
 
 const PAD: f32 = 20.0;
 const PX: i32 = 22;
@@ -27,6 +28,10 @@ const LINE_H: f32 = 32.0;
 const EMOTE_H: f32 = 30.0;
 /// bolli types.ts KEPT
 const KEPT: usize = 150;
+// Backpressure applies only to the chat producer. Keep moderation and
+// messages in order without letting a burst monopolize the UI thread.
+const UPDATES_PER_TICK: usize = 32;
+const QUEUED_UPDATES: usize = 4 * UPDATES_PER_TICK;
 const MAX_AVATARS: usize = 2000;
 const MAX_AVATAR_PENDING: usize = 500;
 
@@ -36,8 +41,8 @@ const WELCOME: &str = "Welcome to the chat room!";
 enum Part {
     Text(String),
     /// Always a picture (Twemoji).
-    Emoji(String),
-    Emote { url: String, name: String, kind: EmoteKind },
+    Emoji(Arc<str>),
+    Emote { url: Arc<str>, name: String, kind: EmoteKind },
 }
 
 #[derive(Clone)]
@@ -47,7 +52,7 @@ struct Line {
     name: String,
     color: Color,
     /// The sender's badges' pictures (bolli assets.ts), drawn before the name.
-    badges: Vec<String>,
+    badges: Vec<Arc<str>>,
     parts: Vec<Part>,
     /// A notice of Twitch's (subs, raids, the welcome), drawn muted without a name.
     system: bool,
@@ -91,7 +96,7 @@ enum Up {
 enum Item {
     Text(String, f32, Color, Weight, i32),
     /// An emote, emoji or badge: address, x, width, height.
-    Pic(String, f32, f32, f32),
+    Pic(Arc<str>, f32, f32, f32),
     /// The sender's picture: user id, x, size.
     Avatar(String, f32, f32),
 }
@@ -103,6 +108,54 @@ struct Shown {
     width: f32,
     /// Laid out with emotes not loaded yet (their width guessed): laid out again once they come.
     guessed: bool,
+    measured_at: Option<u64>,
+}
+
+/// Walk only the newest drawable strip messages. A hidden/empty message
+/// consumes no row, and an already ticked message cannot be picked again.
+fn strip_window(shown: &mut VecDeque<Shown>, count: usize, after: Option<usize>, mut measure: impl FnMut(&mut Shown)) -> usize {
+    let mut taken = 0;
+    let mut first = shown.len();
+    for (i, line) in shown.iter_mut().enumerate().rev() {
+        if after.is_some_and(|last| line.line.seq <= last) { break; }
+        measure(line);
+        if line.rows.is_empty() { continue; }
+        first = i;
+        taken += 1;
+        if taken == count { break; }
+    }
+    first
+}
+
+/// Walk back only as far as the panel can show. A side column allows one clipped
+/// message at the top, while an overlay only shows whole messages.
+fn visible_window(
+    shown: &mut VecDeque<Shown>,
+    height: f32,
+    line_height: f32,
+    gap: f32,
+    column: bool,
+    mut measure: impl FnMut(&mut Shown),
+) -> (usize, f32) {
+    let mut need = 0.0;
+    let mut first = shown.len();
+    for (i, line) in shown.iter_mut().enumerate().rev() {
+        measure(line);
+        if line.rows.is_empty() {
+            first = i;
+            continue;
+        }
+        let h = line.rows.len() as f32 * line_height + gap;
+        if !column && need + h > height {
+            break;
+        }
+        need += h;
+        first = i;
+        if need > height {
+            break;
+        }
+    }
+    (first, need)
 }
 
 pub struct ChatPanel {
@@ -125,6 +178,7 @@ pub struct ChatPanel {
     ticked: usize,
     one: Option<(usize, Instant)>,
     last_draw: Instant,
+    static_view: bool,
 }
 
 impl ChatPanel {
@@ -145,6 +199,7 @@ impl ChatPanel {
             ticked: 0,
             one: None,
             last_draw: Instant::now(),
+            static_view: false,
         }
     }
 }
@@ -179,7 +234,7 @@ impl AvatarAsker {
         }
     }
 
-    fn tick(&mut self, tw: &ot_core::twitch::Twitch, tx: &Sender<Up>) {
+    fn tick(&mut self, tw: &ot_core::twitch::Twitch, tx: &SyncSender<Up>) {
         if self.pending.is_empty() || !self.want.load(Relaxed) || self.last.elapsed().as_millis() < 1000 {
             return;
         }
@@ -210,7 +265,8 @@ fn line_of(m: ChatMessage, badges: &HashMap<String, String>, own: Option<&HashSe
         login: m.login,
         name: if m.is_action { m.shown_name } else { format!("{}:", m.shown_name) },
         color: hex(&m.color),
-        badges: m.badges.iter().filter_map(|b| badges.get(&format!("{}/{}", b.set_id, b.version)).cloned()).take(3).collect(),
+        badges: m.badges.iter().filter_map(|b| badges.get(&format!("{}/{}", b.set_id, b.version)))
+            .take(3).map(|url| Arc::from(url.as_str())).collect(),
         parts: parts_of(&m.parts, own),
         system: false,
         user: m.user_id.unwrap_or_default(),
@@ -236,7 +292,7 @@ fn parts_of(segs: &[Segment], own: Option<&HashSet<String>>) -> Vec<Part> {
                     Some(id) => ot_core::emotes::twitch_kind(id, &e.name, own),
                     None => EmoteKind::Word,
                 };
-                out.push(Part::Emote { url: e.url.clone(), name: e.name.clone(), kind });
+                out.push(Part::Emote { url: Arc::from(e.url.as_str()), name: e.name.clone(), kind });
             }
         }
     }
@@ -249,32 +305,46 @@ fn with_emoji(t: &str, out: &mut Vec<Part>) {
         match p {
             crate::ui::emoji::Piece::Text(x) if !x.trim().is_empty() => out.push(Part::Text(x)),
             crate::ui::emoji::Piece::Text(_) => {}
-            crate::ui::emoji::Piece::Emoji(u) => out.push(Part::Emoji(u)),
+            crate::ui::emoji::Piece::Emoji(u) => out.push(Part::Emoji(u.into())),
         }
     }
+}
+
+struct ChatAssets {
+    emotes: HashMap<String, ot_core::emotes::Emote>,
+    badges: HashMap<String, String>,
+    own: Option<HashSet<String>>,
+}
+
+/// The previous channel can still have a request in flight. Stop it between
+/// stages so it cannot launch another round of downloads after a channel hop.
+fn chat_assets(tw: &ot_core::twitch::Twitch, login: &str, stop: &AtomicBool) -> Option<ChatAssets> {
+    if stop.load(Relaxed) { return None; }
+    let id = ot_core::emotes::channel_id(tw, login);
+    if stop.load(Relaxed) { return None; }
+    let emotes = id.map(|id| ot_core::emotes::load(tw, &id)).unwrap_or_default();
+    if stop.load(Relaxed) { return None; }
+    let badges = ot_core::emotes::badges(tw, login);
+    if stop.load(Relaxed) { return None; }
+    let own = ot_core::emotes::own_emotes(tw, login).ok();
+    (!stop.load(Relaxed)).then_some(ChatAssets { emotes, badges, own })
 }
 
 impl ChatPanel {
     /// `account`: (the viewer's login, token) to post as them; read only (a guest) without it.
     pub fn start(login: &str, account: Option<(String, String)>, notices: bool) -> ChatPanel {
         let stop = Arc::new(AtomicBool::new(false));
-        let (tx, rx) = channel();
+        let (tx, rx) = sync_channel(QUEUED_UPDATES);
         let (out, out_rx) = channel::<String>();
         let (st, ch) = (stop.clone(), login.to_string());
         let want = Arc::new(AtomicBool::new(false));
         let mut asker = AvatarAsker::new(want.clone());
-        let _ = tx.send(Up::Line(Line::system(WELCOME)));
+        let _ = tx.send(Up::Line(Line::system(tr(WELCOME))));
         if let Err(e) = std::thread::Builder::new()
             .name("ot-chat".into())
             .spawn(move || {
                 let tw = ot_core::twitch::Twitch::new(Default::default(), None);
-                let emotes = ot_core::emotes::channel_id(&tw, &ch).map(|id| ot_core::emotes::load(&tw, &id)).unwrap_or_default();
-                let badges = ot_core::emotes::badges(&tw, &ch);
-                // The channel's own emotes tell its emotes from other channels' (bolli emotes.ts OWN_QUERY).
-                let own = ot_core::emotes::own_emotes(&tw, &ch).map_err(|e| crate::log(&format!("chat: own emotes: {e:#}"))).ok();
-                if st.load(Relaxed) {
-                    return;
-                }
+                let Some(ChatAssets { emotes, badges, own }) = chat_assets(&tw, &ch, &st) else { return };
                 crate::log(&format!("chat: #{ch}, {} third-party emotes, {} badges, {} own emotes", emotes.len(), badges.len(), own.as_ref().map_or(0, |o| o.len())));
                 // Posting needs the chat:edit scope (a sign-in from before it was asked for has not got it).
                 let account = account.filter(|(_, token)| {
@@ -283,7 +353,7 @@ impl ChatPanel {
                     ot_core::auth::scopes(&tw).map(|s| s.iter().any(|x| x == "chat:edit")).unwrap_or(false)
                 });
                 let me = account.as_ref().map(|a| a.0.clone()).unwrap_or_default();
-                let _ = tx.send(Up::CanSend(account.is_some()));
+                if st.load(Relaxed) || tx.send(Up::CanSend(account.is_some())).is_err() { return; }
                 let mut client = ChatClient::new(&ch, account);
                 // Lines wait until the channel is joined (Twitch drops a PRIVMSG sent before the JOIN is done).
                 let mut joined = false;
@@ -295,7 +365,7 @@ impl ChatPanel {
                             Ok(()) => Line { login: me.clone(), name: format!("{me}:"), color: rgba(191, 148, 255, 255), parts: parts_of(&[Segment::Text(text)], None), system: false, ..Line::system("") },
                             Err(e) => {
                                 crate::log(&format!("chat: send: {e:#}"));
-                                Line::system("Your message could not be sent.")
+                                Line::system(tr("Your message could not be sent."))
                             }
                         };
                         let _ = tx.send(Up::Line(line));
@@ -362,7 +432,7 @@ impl ChatPanel {
     /// every TICK_MS what is due at the video's position goes to the panel, pages asked ahead, a seek starts over.
     pub fn start_replay(video_id: &str, login: &str) -> ChatPanel {
         let stop = Arc::new(AtomicBool::new(false));
-        let (tx, rx) = channel();
+        let (tx, rx) = sync_channel(QUEUED_UPDATES);
         let (out, _out_rx) = channel::<String>();
         let pos = Arc::new(AtomicU64::new(0));
         let playing = Arc::new(AtomicBool::new(false));
@@ -374,9 +444,7 @@ impl ChatPanel {
             .spawn(move || {
                 use ot_core::vodchat::{self, ChatReplay};
                 let tw = ot_core::twitch::Twitch::new(Default::default(), None);
-                let emotes = ot_core::emotes::channel_id(&tw, &ch).map(|id| ot_core::emotes::load(&tw, &id)).unwrap_or_default();
-                let badges = ot_core::emotes::badges(&tw, &ch);
-                let own = ot_core::emotes::own_emotes(&tw, &ch).ok();
+                let Some(ChatAssets { emotes, badges, own }) = chat_assets(&tw, &ch, &st) else { return };
                 let t0 = std::time::Instant::now();
                 let mut r = ChatReplay::new(false);
                 r.open(false);
@@ -384,6 +452,7 @@ impl ChatPanel {
                     std::thread::sleep(std::time::Duration::from_millis(vodchat::TICK_MS));
                     asker.tick(&tw, &tx);
                     if !pl.load(Relaxed) {
+                        r.pause();
                         continue;
                     }
                     let at = ps.load(Relaxed) as f64 / 1000.0;
@@ -438,7 +507,9 @@ impl ChatPanel {
 
     /// Takes what came in (a few hundred at most: the oldest are skipped as Twitch's app does when too many come).
     pub fn tick(&mut self) {
-        while let Ok(up) = self.rx.try_recv() {
+        for _ in 0..UPDATES_PER_TICK {
+            let Ok(up) = self.rx.try_recv() else { break };
+            self.static_view = false;
             match up {
                 Up::Line(l) => self.push(l),
                 Up::Avatars(m) => {
@@ -454,6 +525,10 @@ impl ChatPanel {
                 Up::Clear(None) => self.shown.retain(|s| s.line.system && s.line.id.is_empty()),
             }
         }
+    }
+
+    pub fn can_reuse(&self) -> bool {
+        self.static_view
     }
 }
 
@@ -499,6 +574,10 @@ impl Look {
 
     fn strip(&self) -> bool {
         matches!(self.layout.flow, Flow::Ticker | Flow::Band | Flow::One)
+    }
+
+    fn needs_clock(&self) -> bool {
+        self.fade_s != 0 || matches!(self.layout.flow, Flow::Ticker | Flow::One)
     }
 }
 
@@ -563,6 +642,31 @@ fn kind_at(k: EmoteKind) -> usize {
         EmoteKind::Other => 2,
         EmoteKind::Word => 3,
     }
+}
+
+/// Borrow a fitting prefix and reuse its measured width when placing it. Only
+/// oversized words need character boundaries. Keep the original shrink and
+/// extend order, including one character when even that is wider than the panel.
+fn fitting_prefix(word: &str, max: f32, mut measure: impl FnMut(&str) -> f32) -> (&str, f32) {
+    let mut width = measure(word);
+    if width <= max {
+        return (word, width);
+    }
+    let mut count = word.chars().count();
+    let mut end = word.len();
+    while count > 1 && width > max {
+        count = count * 3 / 4;
+        end = word.char_indices().nth(count).unwrap().0;
+        width = measure(&word[..end]);
+    }
+    for ch in word[end..].chars() {
+        let next = end + ch.len_utf8();
+        let expanded = measure(&word[..next]);
+        if expanded > max { break; }
+        end = next;
+        width = expanded;
+    }
+    (&word[..end], width)
 }
 
 /// A time as the TV's clock shows it, HH:MM (bolli core/time.ts localClock).
@@ -655,7 +759,7 @@ impl ChatPanel {
                 parts.push(Part::Text(" ".into()));
             }
             if w == "Kappa" {
-                parts.push(Part::Emote { url: ot_core::chatmsg::twitch_emote_url("25", false), name: w.into(), kind: EmoteKind::Twitch });
+                parts.push(Part::Emote { url: ot_core::chatmsg::twitch_emote_url("25", false).into(), name: w.into(), kind: EmoteKind::Twitch });
             } else {
                 parts.push(Part::Text(w.into()));
             }
@@ -667,14 +771,14 @@ impl ChatPanel {
     fn push(&mut self, mut l: Line) {
         self.seq += 1;
         l.seq = self.seq;
-        self.shown.push_back(Shown { line: l, rows: Vec::new(), width: 0.0, guessed: true });
+        self.shown.push_back(Shown { line: l, rows: Vec::new(), width: 0.0, guessed: true, measured_at: None });
         if self.shown.len() > KEPT {
             self.shown.pop_front();
         }
     }
 
     /// A message as its rows at `max` wide (one row: a strip), with the look's time, picture and emotes.
-    fn layout(line: &Line, t: &mut Text, img: &mut Images, look: &Look, m: Metrics, max: f32) -> (Vec<Vec<Item>>, f32, bool) {
+    fn layout<'a>(line: &'a Line, t: &mut Text, img: &mut Images, look: &Look, m: Metrics, max: f32) -> (Vec<Vec<Item>>, f32, bool) {
         let mut rows: Vec<Vec<Item>> = vec![Vec::new()];
         let mut x = 0.0f32;
         let mut guessed = false;
@@ -691,9 +795,9 @@ impl ChatPanel {
                 rows.last_mut().unwrap().push(Item::Text(std::mem::take(run), run_x, c, w, px));
             }
         }
-        enum W {
-            Word(String, Color, Weight),
-            Pic(String, f32),
+        enum W<'a> {
+            Word(&'a str, Color, Weight, f32),
+            Pic(Arc<str>, f32),
             Avatar(String),
             Time(String),
         }
@@ -711,22 +815,14 @@ impl ChatPanel {
             words.push(W::Pic(b.clone(), m.emote_h));
         }
         if !line.name.is_empty() {
-            words.push(W::Word(line.name.clone(), line.color, Weight::Bold));
+            words.push(W::Word(&line.name, line.color, Weight::Bold, t.measure(&line.name, px, Weight::Bold)));
         }
-        let split = |s: &str, words: &mut Vec<W>, t: &mut Text| {
-            for w in s.split_whitespace() {
-                // A word wider than the panel (no spaces: Japanese, spam) is cut where it fits.
-                let mut rest: Vec<char> = w.chars().collect();
+        let split = |s: &'a str, words: &mut Vec<W<'a>>, t: &mut Text| {
+            for mut rest in s.split_whitespace() {
                 while !rest.is_empty() {
-                    let mut n = rest.len();
-                    while n > 1 && t.measure(&rest[..n].iter().collect::<String>(), px, bw) > max {
-                        n = n * 3 / 4;
-                    }
-                    while n < rest.len() && t.measure(&rest[..n + 1].iter().collect::<String>(), px, bw) <= max {
-                        n += 1;
-                    }
-                    words.push(W::Word(rest[..n].iter().collect(), body, bw));
-                    rest.drain(..n);
+                    let (part, width) = fitting_prefix(rest, max, |s| t.measure(s, px, bw));
+                    words.push(W::Word(part, body, bw, width));
+                    rest = &rest[part.len()..];
                 }
             }
         };
@@ -779,8 +875,7 @@ impl ChatPanel {
                     let c = if look.over && look.background == ChatBackground::None { rgba(222, 222, 227, 255) } else { muted };
                     (t.measure(&s, tp, Weight::Regular), Some(Item::Text(s, 0.0, c, Weight::Regular, tp)))
                 }
-                W::Word(s, c, wt) => {
-                    let ww = t.measure(&s, px, wt);
+                W::Word(s, c, wt, ww) => {
                     if c != run_c || wt != run_w {
                         flush(&mut rows, &mut run, run_x, run_c, run_w, px);
                     }
@@ -796,7 +891,7 @@ impl ChatPanel {
                     } else {
                         run.push(' ');
                     }
-                    run.push_str(&s);
+                    run.push_str(s);
                     x += ww;
                     widest = widest.max(x);
                     x += space;
@@ -859,6 +954,9 @@ impl ChatPanel {
 
     /// Draws the chat where the look places it (bolli panel.ts: column, rows, band, ticker, one).
     pub fn draw(&mut self, g: &mut Gfx, t: &mut Text, img: &mut Images, look: &Look) {
+        // A ticker, timed single message or fade needs its own clock. The
+        // image cache separately tracks animated emotes on the drawn layer.
+        self.static_view = !look.needs_clock();
         self.want_avatars.store(look.avatars, Relaxed);
         let dt = self.last_draw.elapsed().as_secs_f32().min(0.1);
         self.last_draw = Instant::now();
@@ -873,16 +971,9 @@ impl ChatPanel {
             for s in self.shown.iter_mut() {
                 s.rows.clear();
                 s.guessed = true;
+                s.measured_at = None;
             }
             self.ticker = Ticker::default();
-        }
-        for s in self.shown.iter_mut() {
-            if s.guessed {
-                let (rows, width, guessed) = Self::layout(&s.line, t, img, look, m, max);
-                s.rows = rows;
-                s.width = width;
-                s.guessed = guessed;
-            }
         }
         let shadow = look.over && look.background == ChatBackground::None;
         let bubbles = look.over && look.background == ChatBackground::Bubbles;
@@ -898,7 +989,7 @@ impl ChatPanel {
                 let (top, bottom) = if column {
                     let edge = if p.x > 0.0 { p.x } else { p.x + p.w - 1.0 };
                     g.rect(edge, p.y, 1.0, p.h, rgba(255, 255, 255, 26));
-                    t.draw(g, "STREAM CHAT", p.x + PAD, p.y + 24.0, 20, Weight::Bold, rgba(173, 173, 184, 255));
+                    t.draw(g, tr("STREAM CHAT"), p.x + PAD, p.y + 24.0, 20, Weight::Bold, rgba(173, 173, 184, 255));
                     (p.y + 70.0, p.y + p.h - 24.0)
                 } else {
                     (p.y + m.pad * 0.6, p.y + p.h - m.pad * 0.6)
@@ -906,24 +997,9 @@ impl ChatPanel {
                 let gap = 8.0 * l.scale;
                 let bpad = if bubbles { 6.0 * l.scale } else { 0.0 };
                 // What may show, newest first, until the panel is full; over the video only whole messages show.
-                let mut need = 0.0;
-                let mut first = self.shown.len();
-                for i in (0..self.shown.len()).rev() {
-                    let s = &self.shown[i];
-                    if s.rows.is_empty() {
-                        first = i;
-                        continue;
-                    }
-                    let h = s.rows.len() as f32 * m.line_h + gap + 2.0 * bpad;
-                    if !column && need + h > bottom - top {
-                        break;
-                    }
-                    need += h;
-                    first = i;
-                    if need > bottom - top {
-                        break;
-                    }
-                }
+                let (first, need) = visible_window(&mut self.shown, bottom - top, m.line_h, gap + 2.0 * bpad, column, |s| {
+                    Self::layout_if_needed(s, t, img, look, m, max);
+                });
                 // Twitch's column: the rows from the top until they fill it; over the video: to its bottom.
                 let mut y = if column && need <= bottom - top { top } else { bottom - need };
                 g.clip_push(p.x, top, p.w, bottom - top);
@@ -949,12 +1025,12 @@ impl ChatPanel {
             Flow::Band => {
                 // A band of one-line rows, the newest at the bottom (bolli chat.css bt-chat--band: cut at its end).
                 let n = ((p.h - m.pad * 0.4) / m.line_h).floor().max(1.0) as usize;
-                let lines: Vec<&Shown> = self.shown.iter().filter(|s| !s.rows.is_empty()).collect();
-                let from = lines.len().saturating_sub(n);
+                let from = strip_window(&mut self.shown, n, None, |s| Self::layout_if_needed(s, t, img, look, m, max));
+                let lines = self.shown.iter().skip(from).filter(|s| !s.rows.is_empty());
                 let top = p.y + (p.h - n as f32 * m.line_h) / 2.0;
                 g.clip_push(p.x + m.pad / 2.0, p.y, p.w - m.pad, p.h);
-                let shown = lines.len() - from;
-                for (k, s) in lines[from..].iter().enumerate() {
+                let shown = lines.clone().count();
+                for (k, s) in lines.enumerate() {
                     let a = fade(look, s.line.came);
                     let y = top + (n - shown + k) as f32 * m.line_h;
                     if bubbles && a > 0.0 {
@@ -968,15 +1044,19 @@ impl ChatPanel {
             }
             Flow::One => {
                 // The newest alone, each at least ONE_MS (meanwhile only the newest waits); it comes in from below.
-                let newest = self.shown.iter().rev().find(|s| !s.rows.is_empty()).map(|s| s.line.seq);
                 let due = self.one.is_none_or(|(_, at)| at.elapsed().as_millis() >= ONE_MS);
-                if let Some(seq) = newest {
-                    if due && self.one.is_none_or(|(s, _)| s != seq) {
-                        self.one = Some((seq, Instant::now()));
+                if due {
+                    let index = strip_window(&mut self.shown, 1, None, |s| Self::layout_if_needed(s, t, img, look, m, max));
+                    if let Some(s) = self.shown.get(index) {
+                        if self.one.is_none_or(|(seq, _)| seq != s.line.seq) {
+                            self.one = Some((s.line.seq, Instant::now()));
+                        }
                     }
                 }
                 if let Some((seq, at)) = self.one {
-                    if let Some(s) = self.shown.iter().find(|s| s.line.seq == seq && !s.rows.is_empty()) {
+                    if let Some(s) = self.shown.iter_mut().rev().find(|s| s.line.seq == seq) {
+                        Self::layout_if_needed(s, t, img, look, m, max);
+                        if s.rows.is_empty() { return; }
                         let k = (at.elapsed().as_secs_f32() / 0.3).min(1.0);
                         let a = k * fade(look, at);
                         let y = p.y + (p.h - m.line_h) / 2.0 + (1.0 - k) * 18.0 * l.scale;
@@ -1007,8 +1087,8 @@ impl ChatPanel {
                 // The next once less than half its width is still to come: the newest not taken yet.
                 if tk.x + tk.length <= 1.5 * p.w {
                     let last = tk.items.back().map(|i| i.0).unwrap_or(0);
-                    let next = self.shown.iter().rev().find(|s| !s.rows.is_empty() && s.line.seq > last.max(self.ticked));
-                    if let Some(s) = next {
+                    let index = strip_window(&mut self.shown, 1, Some(last.max(self.ticked)), |s| Self::layout_if_needed(s, t, img, look, m, max));
+                    if let Some(s) = self.shown.get(index) {
                         let gap = (p.w - (tk.x + tk.length)).max(0.0);
                         let w = gap + s.width + TICKER_GAP * l.scale;
                         self.ticked = s.line.seq;
@@ -1020,9 +1100,10 @@ impl ChatPanel {
                 let y = p.y + (p.h - m.line_h) / 2.0;
                 g.clip_push(p.x, p.y, p.w, p.h);
                 let mut x = p.x + self.ticker.x;
-                let items: Vec<(usize, f32)> = self.ticker.items.iter().copied().collect();
-                for (_k, (seq, w)) in items.iter().enumerate() {
-                    if let Some(s) = self.shown.iter().find(|s| s.line.seq == *seq && !s.rows.is_empty()) {
+                for (seq, w) in &self.ticker.items {
+                    if let Some(s) = self.shown.iter_mut().rev().find(|s| s.line.seq == *seq) {
+                        Self::layout_if_needed(s, t, img, look, m, max);
+                        if s.rows.is_empty() { x += w; continue; }
                         let start = x + (w - s.width - TICKER_GAP * l.scale);
                         if bubbles {
                             g.rrect(start - 6.0, y, s.width + 12.0, m.line_h, 10.0 * l.scale, rgba(14, 14, 16, 191));
@@ -1033,6 +1114,128 @@ impl ChatPanel {
                 }
                 g.clip_pop();
             }
+        }
+    }
+
+    fn layout_if_needed(s: &mut Shown, t: &mut Text, img: &mut Images, look: &Look, m: Metrics, max: f32) {
+        if s.guessed && s.measured_at != Some(img.revision) {
+            let (rows, width, guessed) = Self::layout(&s.line, t, img, look, m, max);
+            s.rows = rows;
+            s.width = width;
+            s.guessed = guessed;
+            s.measured_at = Some(img.revision);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn chat_bursts_have_a_fixed_tick_budget_and_ordered_moderation() {
+        let (tx, rx) = sync_channel(QUEUED_UPDATES);
+        let (out, _) = channel();
+        let mut panel = ChatPanel::new(Arc::new(AtomicBool::new(false)), rx, out, "burst");
+        for i in 0..QUEUED_UPDATES {
+            let mut l = Line::system("hello");
+            l.id = i.to_string();
+            assert!(tx.try_send(Up::Line(l)).is_ok());
+        }
+        assert!(matches!(tx.try_send(Up::Clear(None)), Err(std::sync::mpsc::TrySendError::Full(_))));
+        panel.tick();
+        assert_eq!(panel.shown.len(), UPDATES_PER_TICK);
+        assert!(tx.try_send(Up::Clear(None)).is_ok());
+        assert!(tx.try_send(Up::Line(Line::system("new"))).is_ok());
+        for _ in 0..QUEUED_UPDATES / UPDATES_PER_TICK {
+            panel.tick();
+        }
+        assert_eq!(panel.shown.len(), 1);
+        assert_eq!(panel.seq, QUEUED_UPDATES + 1);
+        drop(panel);
+        assert!(tx.send(Up::Clear(None)).is_err());
+    }
+
+    #[test]
+    fn moderation_avatar_updates_and_timed_styles_invalidate_static_chat() {
+        let (tx, rx) = channel();
+        let (out, _) = channel();
+        let mut panel = ChatPanel::new(Arc::new(AtomicBool::new(false)), rx, out, "test");
+        assert!(!panel.can_reuse());
+        for change in [Up::Clear(None), Up::Delete("msg".into()), Up::Avatars(HashMap::new())] {
+            panel.static_view = true;
+            panel.tick();
+            assert!(panel.can_reuse());
+            assert!(tx.send(change).is_ok());
+            panel.tick();
+            assert!(!panel.can_reuse());
+        }
+        let mut look = Look::of(&Prefs::default(), None);
+        look.fade_s = 0;
+        for flow in [Flow::Column, Flow::Rows, Flow::Band, Flow::Ticker, Flow::One] {
+            look.layout.flow = flow;
+            assert_eq!(look.needs_clock(), matches!(flow, Flow::Ticker | Flow::One));
+        }
+        look.layout.flow = Flow::Column;
+        look.fade_s = 10;
+        assert!(look.needs_clock());
+    }
+
+    #[test]
+    fn fitting_word_is_borrowed_and_measured_once() {
+        let word = String::from("café");
+        let mut probes = 0;
+        let (part, width) = fitting_prefix(&word, 4.0, |s| {
+            probes += 1;
+            s.chars().count() as f32
+        });
+        assert_eq!((part, width, probes), ("café", 4.0, 1));
+        assert_eq!(part.as_ptr(), word.as_ptr());
+    }
+
+    #[test]
+    fn chat_wrap_keeps_unicode_boundaries_and_makes_progress_on_tiny_panels() {
+        for max in [0, 1, 2, 3, 6, 12] {
+            let mut rest = "東京abc🎮é나다xyz";
+            while !rest.is_empty() {
+                let (part, width) = fitting_prefix(rest, max as f32, |s| s.chars().count() as f32);
+                let expected = rest.chars().take(max.max(1)).collect::<String>();
+                assert_eq!(part, expected);
+                assert_eq!(width, expected.chars().count() as f32);
+                rest = &rest[part.len()..];
+            }
+        }
+    }
+
+    #[test]
+    fn strip_only_measures_visible_messages_and_skips_empty_rows() {
+        let mut panel = ChatPanel::example();
+        for _ in 0..KEPT { panel.push(Line::system("x")); }
+        let mut measured = 0;
+        let first = strip_window(&mut panel.shown, 3, None, |s| {
+            measured += 1;
+            if measured != 2 { s.rows.push(Vec::new()); }
+        });
+        assert_eq!((first, measured), (KEPT - 4, 4));
+        let next = strip_window(&mut panel.shown, 1, Some(KEPT), |_| panic!("already ticked"));
+        assert_eq!(next, KEPT);
+    }
+
+    #[test]
+    fn visible_chat_only_measures_newest_lines_that_can_fit() {
+        let mut shown: VecDeque<_> = (0..10).map(|seq| {
+            let mut line = Line::system("");
+            line.seq = seq;
+            Shown { line, rows: Vec::new(), width: 0.0, guessed: true, measured_at: None }
+        }).collect();
+        for column in [false, true] {
+            let mut measured = Vec::new();
+            let (first, height) = visible_window(&mut shown, 25.0, 10.0, 0.0, column, |s| {
+                measured.push(s.line.seq);
+                s.rows = if s.line.seq == 8 { Vec::new() } else { vec![Vec::new()] };
+            });
+            assert_eq!(measured, [9, 8, 7, 6]);
+            assert_eq!((first, height), if column { (6, 30.0) } else { (7, 20.0) });
         }
     }
 }

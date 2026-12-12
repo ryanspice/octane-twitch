@@ -16,6 +16,7 @@ pub struct GlassBackdrop {
     blur_b: Option<Target>,
     last_tex: GLuint,
     last_acc: Color,
+    last_strength: f32,
     last_bake_t: f32,
     broken: bool,
     pub ready: bool,
@@ -29,6 +30,7 @@ impl GlassBackdrop {
             blur_b: None,
             last_tex: 0,
             last_acc: 0,
+            last_strength: 0.0,
             last_bake_t: -10.0,
             broken: false,
             ready: false,
@@ -43,15 +45,19 @@ impl GlassBackdrop {
         }
     }
 
+    fn needs_bake(&self, hero: GLuint, accent: Color, strength: f32, now: f32) -> bool {
+        !self.ready || hero != self.last_tex || accent != self.last_acc || strength != self.last_strength
+            || (strength > 0.002 && now - self.last_bake_t > 0.25)
+    }
+
     /// Re-bakes the small blurred glass backdrop when the hero image or accent changes (or every
     /// ~0.25 s while orbs drift). Runs into a tiny 240x135 FBO (~0.5 ms on TV GPU).
-    pub fn update(&mut self, g: &mut Gfx, hero: Option<&Texture>, orbs: &Orbs, accent: &Accent, bg: Color, now_s: f32) {
+    pub fn update(&mut self, g: &mut Gfx, hero: Option<&Texture>, orbs: &Orbs, orb_strength: f32, accent: &Accent, bg: Color, now_s: f32) {
         if self.broken {
             return;
         }
         let hero_id = hero.map(|t| t.id).unwrap_or(0);
-        let dirty = !self.ready || hero_id != self.last_tex || accent.acc != self.last_acc || (now_s - self.last_bake_t) > 0.25;
-        if !dirty {
+        if !self.needs_bake(hero_id, accent.acc, orb_strength, now_s) {
             return;
         }
         if self.down.is_none() {
@@ -59,6 +65,9 @@ impl GlassBackdrop {
             self.blur_a = Target::create(240, 135);
             self.blur_b = Target::create(240, 135);
             if self.down.is_none() || self.blur_a.is_none() || self.blur_b.is_none() {
+                self.down = None;
+                self.blur_a = None;
+                self.blur_b = None;
                 self.broken = true;
                 return;
             }
@@ -73,7 +82,7 @@ impl GlassBackdrop {
             g.image(tex, 0.0, 0.0, W, H, 0.0, alpha(0xffff_ffff, 0.88));
             g.draw_vignette(false, bg);
         }
-        orbs.draw(g, 0.85, accent);
+        orbs.draw(g, orb_strength, accent);
         g.target_end();
 
         // 2. Downsample to 240x135 (FBO textures are bottom-up, so flip v: 1..0).
@@ -89,9 +98,26 @@ impl GlassBackdrop {
 
         self.last_tex = hero_id;
         self.last_acc = accent.acc;
+        self.last_strength = orb_strength;
         self.last_bake_t = now_s;
         self.ready = true;
     }
+}
+
+#[test]
+fn static_glass_only_rebakes_for_changes() {
+    let mut glass = GlassBackdrop::new();
+    assert!(glass.needs_bake(0, 0, 0.0, 0.0));
+    glass.ready = true;
+    glass.last_bake_t = 1.0;
+    assert!(!glass.needs_bake(0, 0, 0.0, 600.0));
+    assert!(glass.needs_bake(1, 0, 0.0, 1.1));
+    assert!(glass.needs_bake(0, 1, 0.0, 1.1));
+    assert!(glass.needs_bake(0, 0, 0.85, 1.1));
+    glass.last_strength = 0.85;
+    assert!(!glass.needs_bake(0, 0, 0.85, 1.1));
+    assert!(glass.needs_bake(0, 0, 0.85, 1.3));
+    assert!(glass.needs_bake(0, 0, 0.0, 1.1));
 }
 
 /// UV rect inside the full-screen blurred FBO texture (Y-flipped because GL FBOs are bottom-up).
@@ -108,6 +134,8 @@ pub fn lglass_rim(g: &mut Gfx, x: f32, y: f32, w: f32, h: f32, r: f32, a: f32, l
 }
 
 /// Full refractive Liquid Glass capsule/button over the live blurred backdrop (`glass.c` `lglass_liquid`).
+/// (Kept with the original theme's glass API; the theme switch currently draws through `lglass_shell`.)
+#[allow(dead_code)]
 #[allow(clippy::too_many_arguments)]
 pub fn lglass_liquid(
     g: &mut Gfx,
@@ -225,29 +253,4 @@ pub fn lglass_nav_pill(g: &mut Gfx, backdrop_tex: GLuint, x: f32, y: f32, w: f32
     let rim_col = col_mix(accent.acc2, 0xffff_ffff, 0.55);
     g.ring(px, py, sw, sh, r, 1.5, alpha(rim_col, 0.88 * a));
     g.ring(px + 1.5, py + 1.5, sw - 3.0, sh - 3.0, (r - 1.5).max(0.0), 1.0, rgba(255, 255, 255, (32.0 * a) as u8));
-}
-
-/// Clean geometric magnifying-glass icon drawn with SDF primitives.
-pub fn draw_search_icon(g: &mut Gfx, cx: f32, cy: f32, size: f32, col: Color) {
-    let r = size * 0.34;
-    let ox = cx - size * 0.08;
-    let oy = cy - size * 0.08;
-    g.ring(ox - r, oy - r, r * 2.0, r * 2.0, r, 3.0, col);
-    // Diagonal handle via 4 tiny overlapping circles (clean anti-aliased stroke at 45 deg).
-    let start = r * 0.72;
-    let len = size * 0.24;
-    for i in 0..=4 {
-        let t = i as f32 / 4.0;
-        let d = start + len * t;
-        g.circle(ox + d * 0.707, oy + d * 0.707, 1.9, col);
-    }
-}
-
-/// Clean geometric user silhouette icon.
-pub fn draw_user_icon(g: &mut Gfx, cx: f32, cy: f32, size: f32, col: Color) {
-    let hr = size * 0.20;
-    g.ring(cx - hr, cy - size * 0.32, hr * 2.0, hr * 2.0, hr, 2.8, col);
-    g.clip_push(cx - size * 0.42, cy + size * 0.02, size * 0.84, size * 0.36);
-    g.ring(cx - size * 0.34, cy + size * 0.04, size * 0.68, size * 0.68, size * 0.34, 2.8, col);
-    g.clip_pop();
 }

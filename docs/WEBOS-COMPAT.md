@@ -1,9 +1,22 @@
 # webOS compatibility
 
-Tested only on an **LG C5 with webOS 10.3** (32-bit ARM, rooted). Everything below about older versions comes from
-reading the binary and from what other native webOS apps ([Stremio Origin](https://github.com/stremio-origin/webos),
+The original project tested a rooted **LG C5 with webOS 10.3** (32-bit ARM). This fork also ran on a rooted
+**LG C3 reporting SDK 11.2.0**. Compatibility estimates for older versions come from reading the binary and
+from what other native webOS apps ([Stremio Origin](https://github.com/stremio-origin/webos),
 [ytnative](https://github.com/danzig666/ytnative), [plx-native](https://github.com/GLinnik21/plx-native),
-[Twitch AdFree](https://github.com/adamff-dev/twitch-adfree-webos)) document. It has not been checked on real TVs.
+[Twitch AdFree](https://github.com/adamff-dev/twitch-adfree-webos)) document. Older TVs remain untested.
+
+## Fork playback checks
+
+On the C3, the first 0.4.2 build with delayed replay loaded four Home rows and opened live 1080p60 video.
+During a real ad break it played the recording at 720p60 for about 89 seconds with live chat, then returned
+to 1080p60 automatically. The TV was muted during the check. Two later breaks triggered recording lookups
+without a replay starting. Availability varies with the recording and the session.
+
+The next 0.4.2 build adds a separate guest feed check and requires advancing video across distinct polls
+before a backup replaces replay. Its ARM core passed ten targeted checks on the C3. A simulated break
+on that TV confirmed two advancing segments from a public broadcast in 4.4 seconds. A full player check
+of this updated handoff during a natural break is still open.
 
 ## The binary
 
@@ -21,7 +34,7 @@ reading the binary and from what other native webOS apps ([Stremio Origin](https
 
 | webOS | Expected state | Known gaps |
 |---|---|---|
-| 10.x | Works (tested on 10.3). | Recovery after the app goes to the background is not done. |
+| 10.x | Works (tested on 10.3). | Background Keep retains an actively playing stream or video for up to 120 seconds by default. Paused, loading and temporary replay sessions disconnect immediately. After expiry or when retention is disabled, live playback reconnects and videos resume from the saved position. Verify background transitions on your TV. |
 | 22–24 (7–9) | Close to 10.x: same SDL exported window and `com.webos.media` HLS. | Same as 10.x. |
 | 5–6 | Should play: exported windows exist since webOS 5. | Same as 10.x. Developer Mode TVs may need `requiredPermissions` in `appinfo.json` to call services other than `com.webos.media`. Slow GPUs may drop frames with the blur and glass effects. |
 | 4.x | **Video is not expected to work.** | No `SDL_webOS*` exported windows: the video plane needs `libAcbAPI`, and `com.webos.media/load` needs other parameters (`"mediaTransportType":"HLS"` fails with error 601). On 4.0–4.4, a fullscreen SDL window may get a 1280×720 surface while the UI draws at 1920×1080. |
@@ -31,8 +44,8 @@ reading the binary and from what other native webOS apps ([Stremio Origin](https
 
 1. A `libAcbAPI` video path for webOS 4 (as Stremio Origin does).
 2. Read the real surface size instead of assuming 1920×1080, and pass the real video size to the video plane.
-3. Recover when `com.webos.media` reports that the pipeline is not running, after the app comes back to the
-   foreground or after quick seeks.
+3. Check foreground recovery with a live stream, a paused video and a pending content gate on each older TV.
+   Recovery from pipeline errors after quick seeks also needs device testing.
 
 ## Checking an older TV
 

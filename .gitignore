@@ -3,6 +3,8 @@ out/
 ref/
 tools/local.env
 notes/
+# Local evidence, recovery copies and build receipts
+/.ai/
 # Local agent instructions (personal rules, hosts)
 AGENTS.md
 CLAUDE.md

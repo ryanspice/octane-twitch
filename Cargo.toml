@@ -4,10 +4,10 @@ members = ["crates/ot-core", "crates/otctl", "crates/ot-app"]
 default-members = ["crates/ot-core", "crates/otctl"]
 
 [workspace.package]
-version = "0.3.1"
+version = "0.4.10"
 edition = "2021"
 license = "GPL-3.0-only"
-repository = "https://github.com/andreswhr/octane-twitch"
+repository = "https://github.com/ryanspice/octane-twitch"
 # Not a library on crates.io: the app ships as an ipk on GitHub Releases.
 publish = false
 

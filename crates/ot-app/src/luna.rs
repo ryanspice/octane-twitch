@@ -85,6 +85,12 @@ fn err_text(b: &mut [u8; 256]) -> String {
 }
 
 impl Luna {
+    /// Host tests drive replies through the same channel as webOS, without opening the bus.
+    #[cfg(test)]
+    pub(crate) fn simulated() -> Luna {
+        Luna { handle: 0, name: "test".into() }
+    }
+
     /// Registers under the first name the bus accepts and runs its loop. Returns the receiver for replies.
     pub fn open(app_id: &str) -> anyhow::Result<(Luna, Receiver<(u64, String)>)> {
         unsafe {
@@ -188,6 +194,10 @@ impl Luna {
 
     /// Sends a call; every reply (several for a subscription) comes back tagged with `tag`.
     pub fn call(&self, uri: &str, payload: &str, tag: u64) -> anyhow::Result<std::ffi::c_ulong> {
+        #[cfg(test)]
+        if self.handle == 0 {
+            return Ok(0);
+        }
         let s = SYMS.get().ok_or_else(|| anyhow::anyhow!("luna not opened"))?;
         let mut tok: std::ffi::c_ulong = 0;
         let mut e = err_buf();

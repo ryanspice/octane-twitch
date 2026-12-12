@@ -48,6 +48,12 @@ const GL_FRAMEBUFFER: GLenum = 0x8D40;
 const GL_COLOR_ATTACHMENT0: GLenum = 0x8CE0;
 const GL_FRAMEBUFFER_COMPLETE: GLenum = 0x8CD5;
 
+// Native Windows cache tests link the GL 1.1 texture entry points. They
+// only own id-zero placeholders and don't create a rendering context.
+#[cfg(all(test, windows))]
+#[link(name = "opengl32")]
+extern "C" {}
+
 extern "C" {
     fn glCreateShader(t: GLenum) -> GLuint;
     fn glShaderSource(s: GLuint, n: c_int, src: *const *const c_char, len: *const GLint);
@@ -86,6 +92,8 @@ extern "C" {
     fn glViewport(x: c_int, y: c_int, w: c_int, h: c_int);
     fn glClearColor(r: f32, g: f32, b: f32, a: f32);
     fn glClear(m: c_uint);
+    fn glFinish();
+    fn glReadPixels(x: c_int, y: c_int, w: c_int, h: c_int, format: GLenum, ty: GLenum, pixels: *mut c_void);
     fn glScissor(x: c_int, y: c_int, w: c_int, h: c_int);
     fn glGenFramebuffers(n: c_int, f: *mut GLuint);
     fn glBindFramebuffer(t: GLenum, f: GLuint);
@@ -269,6 +277,15 @@ pub struct Gfx {
     vignette_home: Option<Texture>,
     vignette_detail: Option<Texture>,
     pub draw_calls: u32,
+    /// Theme switch (Settings › Theme): the LG minimal flat look (false) or the original liquid-glass look
+    /// (true), with the current accent, baked-backdrop texture and clock set by the app each frame so the
+    /// `theme::*` helpers can dispatch to `glass::*` without threading parameters through every call site.
+    pub original_theme: bool,
+    pub theme_acc: Color,
+    pub theme_acc2: Color,
+    pub theme_fg: Color,
+    pub glass_tex: GLuint,
+    pub now_s: f32,
 }
 
 fn cs(s: &str) -> CString {
@@ -399,6 +416,12 @@ impl Gfx {
                 vignette_home: None,
                 vignette_detail: None,
                 draw_calls: 0,
+                original_theme: false,
+                theme_acc: rgba(122, 52, 230, 255),
+                theme_acc2: rgba(176, 128, 255, 255),
+                theme_fg: rgba(245, 245, 247, 255),
+                glass_tex: 0,
+                now_s: 0.0,
             })
         }
     }
@@ -453,6 +476,29 @@ impl Gfx {
 
     pub fn end(&mut self) {
         self.flush();
+    }
+
+    /// Test-hook frame dump (main.rs `{"shot":...}`): the default framebuffer after `end()`,
+    /// rows flipped to PNG. UI only — the exported video plane is not part of this surface.
+    pub fn grab_png(&self, path: &str, w: i32, h: i32) -> bool {
+        if w <= 0 || h <= 0 {
+            return false;
+        }
+        let mut px = vec![0u8; (w as usize) * (h as usize) * 4];
+        unsafe {
+            glFinish();
+            glReadPixels(0, 0, w, h, GL_RGBA, GL_UNSIGNED_BYTE, px.as_mut_ptr() as *mut c_void);
+        }
+        let stride = w as usize * 4;
+        let mut flipped = vec![0u8; px.len()];
+        for y in 0..h as usize {
+            let src = (h as usize - 1 - y) * stride;
+            flipped[y * stride..(y + 1) * stride].copy_from_slice(&px[src..src + stride]);
+        }
+        use image::ImageEncoder;
+        let Ok(file) = std::fs::File::create(path) else { return false };
+        let enc = image::codecs::png::PngEncoder::new(file);
+        enc.write_image(&flipped, w as u32, h as u32, image::ExtendedColorType::Rgba8).is_ok()
     }
 
     pub fn target_begin(&mut self, t: &Target, clear: Color) {
@@ -708,6 +754,22 @@ impl Gfx {
         self.rrect(cx - r, cy - r, 2.0 * r, 2.0 * r, r, c);
     }
 
+    /// A thick line segment with round caps and joins (overlapping discs along the segment, so
+    /// traced letter strokes stay smooth at any angle).
+    pub fn stroke(&mut self, x1: f32, y1: f32, x2: f32, y2: f32, half_w: f32, c: Color) {
+        let (dx, dy) = (x2 - x1, y2 - y1);
+        let len = (dx * dx + dy * dy).sqrt();
+        if len < 0.01 || half_w <= 0.0 {
+            self.circle(x1, y1, half_w, c);
+            return;
+        }
+        let n = ((len / (half_w * 0.8)) as u32).max(1);
+        for i in 0..=n {
+            let t = i as f32 / n as f32;
+            self.circle(x1 + dx * t, y1 + dy * t, half_w, c);
+        }
+    }
+
     /// An image in a rounded rectangle, cover-cropped to the box's aspect.
     pub fn image(&mut self, tex: &Texture, x: f32, y: f32, w: f32, h: f32, r: f32, tint: Color) {
         let (tw, th) = (tex.w as f32, tex.h as f32);
@@ -846,7 +908,9 @@ impl Texture {
 
 impl Drop for Texture {
     fn drop(&mut self) {
-        unsafe { glDeleteTextures(1, &self.id) };
+        if self.id != 0 {
+            unsafe { glDeleteTextures(1, &self.id) };
+        }
     }
 }
 

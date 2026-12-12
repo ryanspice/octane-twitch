@@ -14,6 +14,7 @@ use crate::prefs::{
 use crate::ui::gfx::{alpha, rgba, Gfx, H, W};
 use crate::ui::images::Images;
 use crate::ui::text::{Text, Weight};
+use ot_core::i18n::{tr, trf};
 use std::time::{Duration, Instant};
 
 /// The page's settings in bolli's order.
@@ -55,7 +56,7 @@ const STEP: f32 = 30.0;
 const SHINE_MS: u64 = 2400;
 
 fn label(s: S) -> &'static str {
-    match s {
+    tr(match s {
         S::Chat => "Chat",
         S::Mode => "Mode",
         S::PositionOver | S::PositionSide => "Position",
@@ -73,7 +74,7 @@ fn label(s: S) -> &'static str {
         S::Channel => "This channel's emotes",
         S::Other => "Other channels' emotes",
         S::Word => "Word emotes",
-    }
+    })
 }
 
 fn names(s: S) -> &'static [&'static str] {
@@ -195,13 +196,13 @@ pub fn summary(p: &Prefs) -> String {
                 }
             }
             S::Emotes => match p.chat_emotes {
-                ChatEmotesMode::Text => "Emotes as text".into(),
-                ChatEmotesMode::Hidden => "Emotes hidden".into(),
-                ChatEmotesMode::Kinds => "Emotes by kind".into(),
+                ChatEmotesMode::Text => tr("Emotes as text").into(),
+                ChatEmotesMode::Hidden => tr("Emotes hidden").into(),
+                ChatEmotesMode::Kinds => tr("Emotes by kind").into(),
                 ChatEmotesMode::Pictures => String::new(),
             },
             S::Twitch | S::Channel | S::Other | S::Word => String::new(),
-            _ => names(s)[i].to_string(),
+            _ => tr(names(s)[i]).to_string(),
         };
         if !words.is_empty() {
             out.push(words);
@@ -368,21 +369,23 @@ impl ChatSettings {
         // The example's scene: black, a picture placed as the video would be, the chat as set.
         g.rect(0.0, 0.0, W, H, rgba(0, 0, 0, 255));
         let v = if p.chat_shown { l.video } else { chatlayout::WHOLE };
-        g.grad_v(v.x, v.y, v.w, v.h, rgba(58, 40, 96, 255), rgba(18, 14, 30, 255));
-        t.draw(g, "Example messages", v.x + 40.0, v.y + v.h - 64.0, 24, Weight::Bold, rgba(255, 255, 255, 110));
+        g.rect(v.x, v.y, v.w, v.h, crate::ui::theme::SURFACE);
+        t.draw(g, tr("Example messages"), v.x + 40.0, v.y + v.h - 64.0, 24, Weight::Bold, rgba(255, 255, 255, 110));
         if p.chat_shown {
             self.example.draw(g, t, img, &look);
         }
         if let Some((resize, b)) = self.arranging {
             g.ring(b.x - 3.0, b.y - 3.0, b.w + 6.0, b.h + 6.0, 10.0, 3.0, accent);
             let hint = if resize {
-                format!("Resize the chat {} × {}  ·  Left / Right width  ·  Up / Down height  ·  OK done  ·  Back cancel", b.w as i32, b.h as i32)
+                let w_s = (b.w as i32).to_string();
+                let h_s = (b.h as i32).to_string();
+                trf("Resize the chat {0} × {1}  ·  Left / Right width  ·  Up / Down height  ·  OK done  ·  Back cancel", &[&w_s, &h_s])
             } else {
-                "Move the chat  ·  Arrows move  ·  OK resize  ·  Back cancel".to_string()
+                tr("Move the chat  ·  Arrows move  ·  OK resize  ·  Back cancel").to_string()
             };
             let w = t.measure(&hint, 24, Weight::Bold) + 64.0;
             let y = if b.y + b.h / 2.0 > H / 2.0 { 60.0 } else { H - 120.0 };
-            g.rrect((W - w) / 2.0, y, w, 60.0, 30.0, rgba(14, 14, 16, 220));
+            crate::ui::theme::panel_color(g, (W - w) / 2.0, y, w, 60.0, crate::ui::theme::RADIUS, crate::ui::theme::OVERLAY);
             t.draw_centered(g, &hint, W / 2.0, y + 16.0, 24, Weight::Bold, rgba(239, 239, 241, 255));
             return;
         }
@@ -402,8 +405,8 @@ impl ChatSettings {
         } else {
             ((H - ph) / 2.0).max(30.0)
         };
-        g.rrect(px, py, pw, ph, 24.0, rgba(14, 14, 18, 200));
-        t.draw(g, "Chat Settings", px + 36.0, py + 30.0, 34, Weight::Bold, rgba(239, 239, 241, 255));
+        crate::ui::theme::panel_color(g, px, py, pw, ph, 16.0, crate::ui::theme::OVERLAY);
+        t.draw(g, tr("Chat Settings"), px + 36.0, py + 30.0, 34, Weight::Bold, rgba(239, 239, 241, 255));
         let mut y = py + 100.0;
         self.rows_at.clear();
         for &i in &rows {
@@ -422,7 +425,7 @@ impl ChatSettings {
             }
             let fg = rgba(239, 239, 241, 255);
             t.draw(g, label(s), px + 40.0, y + 11.0, 24, Weight::Bold, fg);
-            let (value, at, n) = if s == S::Move { ("Press OK".to_string(), 0, 0) } else { (names(s)[index(s, p)].to_string(), index(s, p), names(s).len()) };
+            let (value, at, n) = if s == S::Move { (tr("Press OK").to_string(), 0, 0) } else { (tr(names(s)[index(s, p)]).to_string(), index(s, p), names(s).len()) };
             let vw = t.measure(&value, 24, Weight::Regular);
             let right = px + pw - 40.0;
             let dim = rgba(255, 255, 255, 70);
@@ -431,6 +434,6 @@ impl ChatSettings {
             t.draw(g, "‹", right - 54.0 - vw, y + 9.0, 26, Weight::Bold, if s == S::Move || at == 0 { dim } else { fg });
             y += rh;
         }
-        t.draw(g, "Up / Down choose  ·  Left / Right change  ·  Back close", px + 36.0, y + 24.0, 21, Weight::Regular, rgba(173, 173, 184, 255));
+        t.draw(g, tr("Up / Down choose  ·  Left / Right change  ·  Back close"), px + 36.0, y + 24.0, 21, Weight::Regular, rgba(173, 173, 184, 255));
     }
 }

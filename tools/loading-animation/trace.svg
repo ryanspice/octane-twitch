@@ -1,0 +1,49 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 796 340" role="img"
+     aria-label="Authored single-stroke geometric letterforms for TWITCH and LOADING">
+  <title>Traced wordmark geometry (100x140 glyph box, 16-unit spacing)</title>
+  <!-- TWITCH -->
+  <g fill="none" stroke="#9146ff" stroke-width="5" stroke-linecap="round" stroke-linejoin="round">
+    <g transform="translate(0 0)">
+      <path d="M0 12H100 M50 12V140"/>
+    </g>
+    <g transform="translate(116 0)">
+      <path d="M2 12L26 140L50 66L74 140L98 12"/>
+    </g>
+    <g transform="translate(232 0)">
+      <path d="M50 12V140"/>
+    </g>
+    <g transform="translate(348 0)">
+      <path d="M0 12H100 M50 12V140"/>
+    </g>
+    <g transform="translate(464 0)">
+      <path d="M80.3 25.6A46 64 0 1 0 81.6 125"/>
+    </g>
+    <g transform="translate(580 0)">
+      <path d="M22 12V140 M22 76H78 M78 12V140"/>
+    </g>
+  </g>
+  <!-- LOADING -->
+  <g transform="translate(0 170)" fill="none" stroke="#9146ff" stroke-width="5" stroke-linecap="round" stroke-linejoin="round">
+    <g transform="translate(0 0)">
+      <path d="M18 12V140H96"/>
+    </g>
+    <g transform="translate(116 0)">
+      <path d="M52 11A47 65 0 1 0 52 141A47 65 0 1 0 52 11"/>
+    </g>
+    <g transform="translate(232 0)">
+      <path d="M4 140L50 12L96 140 M27 98H73"/>
+    </g>
+    <g transform="translate(348 0)">
+      <path d="M26 12V140 M26 12H60A36 64 0 0 1 60 140H26"/>
+    </g>
+    <g transform="translate(464 0)">
+      <path d="M50 12V140"/>
+    </g>
+    <g transform="translate(580 0)">
+      <path d="M16 140V12L84 140V12"/>
+    </g>
+    <g transform="translate(696 0)">
+      <path d="M80.3 25.6A46 64 0 1 0 89.7 112.7L50 76"/>
+    </g>
+  </g>
+</svg>
