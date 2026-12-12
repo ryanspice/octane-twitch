@@ -251,7 +251,7 @@ impl App {
         catalog.ask(if card.kind == Kind::Clip {
             Ask::PlayClip(card.id.clone())
         } else {
-            Ask::PlayVideo(card.id.clone(), Some(card.login.clone()))
+            Ask::PlayVideo(card.id.clone(), catalog::VideoRequest::Watch(card.login.clone()))
         });
         self.seek = SeekTrack::new(card.length as f64);
         self.muted.clear();

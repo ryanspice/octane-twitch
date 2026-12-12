@@ -193,6 +193,24 @@ fn keepable(msgs: &[Msg]) -> bool {
     !msgs.iter().any(|m| matches!(m, Msg::ListFailed(..) | Msg::Error(_) | Msg::Failed(..)))
 }
 
+/// The same archive may be opening full screen when its preview finishes.
+pub enum VideoRequest {
+    Preview,
+    Watch(String),
+    Rewind,
+}
+
+impl VideoRequest {
+    fn failure(self, id: String, failure: ot_core::gate::Failure, current: impl FnOnce(&str, &str) -> bool) -> Option<Msg> {
+        let watch_live = match self {
+            Self::Preview => return None,
+            Self::Watch(login) => current(&login, &id),
+            Self::Rewind => false,
+        };
+        Some(Msg::Failed(id, failure, watch_live))
+    }
+}
+
 pub enum Ask {
     /// What an ask would answer, fetched ahead while focus rests on a tile (bolli rest.ts): kept for that ask. The
     /// number: only the newest of these is fetched (an older one still waiting is dropped).
@@ -206,7 +224,7 @@ pub enum Ask {
     ChannelRows(String),
     Following(u64),
     /// The playback address of a video. A foreground request also supplies the channel login.
-    PlayVideo(String, Option<String>),
+    PlayVideo(String, VideoRequest),
     /// The playback address of a clip (slug).
     PlayClip(String),
     /// Twitch's content gate before a playback (bolli player.ts: decided before anything of it plays).
@@ -519,7 +537,7 @@ impl Catalog {
                         Ask::LiveInfo(login) => Ok(Msg::LiveInfo(login.clone(), ot_core::vod::live_info(&tw, &login).ok())),
                         Ask::RaidTarget(..) => continue, // Dispatched directly by Catalog::ask.
                         // A failure says why (Subscribers Only, Oh bummer…), never the URL: it has the token.
-                        Ask::PlayVideo(id, login) => match play_video(&tw, &id) {
+                        Ask::PlayVideo(id, purpose) => match play_video(&tw, &id) {
                             Ok((url, master)) => {
                                 // Its qualities first: the player starts at the one chosen.
                                 let vs = ot_core::hls::parse_master(&master, &url).into_iter().filter(|v| v.height > 0).map(|v| (v.name, v.height, v.uri)).collect();
@@ -536,8 +554,10 @@ impl Catalog {
                             }
                             Err((e, f)) => {
                                 crate::log(&format!("catalog: video {id}: {f:?}: {e:#}"));
-                                let watch_live = login.as_deref().is_some_and(|login| current_recording_unavailable(&tw, login, &id, f));
-                                Ok(Msg::Failed(id, f, watch_live))
+                                let Some(msg) = purpose.failure(id, f, |login, id| current_recording_unavailable(&tw, login, id, f)) else {
+                                    continue;
+                                };
+                                Ok(msg)
                             }
                         },
                         Ask::PlayClip(slug) => {
@@ -1123,6 +1143,18 @@ mod tests {
     }
 
     #[test]
+    fn preview_failure_cannot_fail_a_foreground_request_for_the_same_archive() {
+        use ot_core::gate::Failure;
+        let fail = |request: VideoRequest| request.failure("123".into(), Failure::Offline, |login, id| {
+            assert_eq!((login, id), ("channel", "123"));
+            true
+        });
+        assert!(fail(VideoRequest::Preview).is_none());
+        assert!(matches!(fail(VideoRequest::Watch("channel".into())), Some(Msg::Failed(_, Failure::Offline, true))));
+        assert!(matches!(fail(VideoRequest::Rewind), Some(Msg::Failed(_, Failure::Offline, false))));
+    }
+
+    #[test]
     fn playback_requests_bypass_background_work_and_account_changes_clear_ahead() {
         let (tx, foreground_rx) = channel();
         let (playback, playback_rx) = channel();
@@ -1140,9 +1172,9 @@ mod tests {
         catalog.ask(Ask::Favorites(Vec::new()));
         catalog.ask(Ask::Home);
         catalog.ask(Ask::Home);
-        catalog.ahead(vec![Ask::PlayVideo("fixture".into(), None)]);
+        catalog.ahead(vec![Ask::PlayVideo("fixture".into(), VideoRequest::Preview)]);
         catalog.ask(Ask::Browse);
-        catalog.ask(Ask::PlayVideo("foreground".into(), None));
+        catalog.ask(Ask::PlayVideo("foreground".into(), VideoRequest::Watch("test".into())));
         catalog.ask(Ask::PlayClip("clip".into()));
         assert!(matches!(playback_rx.try_recv().unwrap(), Ask::PlayVideo(id, _) if id == "foreground"));
         assert!(matches!(playback_rx.try_recv().unwrap(), Ask::PlayClip(id) if id == "clip"));

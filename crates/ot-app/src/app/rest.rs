@@ -47,7 +47,7 @@ impl App {
         self.rest.2 = true;
         let asks = match kind {
             Kind::Channel | Kind::Fav => vec![Ask::Channel(id.clone()), Ask::ChannelRows(id.clone())],
-            Kind::Video => vec![Ask::PlayVideo(id.clone(), None)],
+            Kind::Video => vec![Ask::PlayVideo(id.clone(), catalog::VideoRequest::Preview)],
             Kind::Clip => vec![Ask::PlayClip(id.clone())],
             Kind::Category => vec![Ask::Category(id.clone())],
             Kind::Stream => return,
