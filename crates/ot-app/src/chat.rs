@@ -37,8 +37,8 @@ const WELCOME: &str = "Welcome to the chat room!";
 enum Part {
     Text(String),
     /// Always a picture (Twemoji).
-    Emoji(String),
-    Emote { url: String, name: String, kind: EmoteKind },
+    Emoji(Arc<str>),
+    Emote { url: Arc<str>, name: String, kind: EmoteKind },
 }
 
 #[derive(Clone)]
@@ -48,7 +48,7 @@ struct Line {
     name: String,
     color: Color,
     /// The sender's badges' pictures (bolli assets.ts), drawn before the name.
-    badges: Vec<String>,
+    badges: Vec<Arc<str>>,
     parts: Vec<Part>,
     /// A notice of Twitch's (subs, raids, the welcome), drawn muted without a name.
     system: bool,
@@ -92,7 +92,7 @@ enum Up {
 enum Item {
     Text(String, f32, Color, Weight, i32),
     /// An emote, emoji or badge: address, x, width, height.
-    Pic(String, f32, f32, f32),
+    Pic(Arc<str>, f32, f32, f32),
     /// The sender's picture: user id, x, size.
     Avatar(String, f32, f32),
 }
@@ -259,7 +259,8 @@ fn line_of(m: ChatMessage, badges: &HashMap<String, String>, own: Option<&HashSe
         login: m.login,
         name: if m.is_action { m.shown_name } else { format!("{}:", m.shown_name) },
         color: hex(&m.color),
-        badges: m.badges.iter().filter_map(|b| badges.get(&format!("{}/{}", b.set_id, b.version)).cloned()).take(3).collect(),
+        badges: m.badges.iter().filter_map(|b| badges.get(&format!("{}/{}", b.set_id, b.version)))
+            .take(3).map(|url| Arc::from(url.as_str())).collect(),
         parts: parts_of(&m.parts, own),
         system: false,
         user: m.user_id.unwrap_or_default(),
@@ -285,7 +286,7 @@ fn parts_of(segs: &[Segment], own: Option<&HashSet<String>>) -> Vec<Part> {
                     Some(id) => ot_core::emotes::twitch_kind(id, &e.name, own),
                     None => EmoteKind::Word,
                 };
-                out.push(Part::Emote { url: e.url.clone(), name: e.name.clone(), kind });
+                out.push(Part::Emote { url: Arc::from(e.url.as_str()), name: e.name.clone(), kind });
             }
         }
     }
@@ -298,7 +299,7 @@ fn with_emoji(t: &str, out: &mut Vec<Part>) {
         match p {
             crate::ui::emoji::Piece::Text(x) if !x.trim().is_empty() => out.push(Part::Text(x)),
             crate::ui::emoji::Piece::Text(_) => {}
-            crate::ui::emoji::Piece::Emoji(u) => out.push(Part::Emoji(u)),
+            crate::ui::emoji::Piece::Emoji(u) => out.push(Part::Emoji(u.into())),
         }
     }
 }
@@ -615,6 +616,31 @@ fn kind_at(k: EmoteKind) -> usize {
     }
 }
 
+/// Borrow a fitting prefix and reuse its measured width when placing it. Only
+/// oversized words need character boundaries. Keep the original shrink and
+/// extend order, including one character when even that is wider than the panel.
+fn fitting_prefix(word: &str, max: f32, mut measure: impl FnMut(&str) -> f32) -> (&str, f32) {
+    let mut width = measure(word);
+    if width <= max {
+        return (word, width);
+    }
+    let mut count = word.chars().count();
+    let mut end = word.len();
+    while count > 1 && width > max {
+        count = count * 3 / 4;
+        end = word.char_indices().nth(count).unwrap().0;
+        width = measure(&word[..end]);
+    }
+    for ch in word[end..].chars() {
+        let next = end + ch.len_utf8();
+        let expanded = measure(&word[..next]);
+        if expanded > max { break; }
+        end = next;
+        width = expanded;
+    }
+    (&word[..end], width)
+}
+
 /// A time as the TV's clock shows it, HH:MM (bolli core/time.ts localClock).
 pub fn local_hm(ms: u64) -> String {
     let secs = (ms / 1000) as i64;
@@ -705,7 +731,7 @@ impl ChatPanel {
                 parts.push(Part::Text(" ".into()));
             }
             if w == "Kappa" {
-                parts.push(Part::Emote { url: ot_core::chatmsg::twitch_emote_url("25", false), name: w.into(), kind: EmoteKind::Twitch });
+                parts.push(Part::Emote { url: ot_core::chatmsg::twitch_emote_url("25", false).into(), name: w.into(), kind: EmoteKind::Twitch });
             } else {
                 parts.push(Part::Text(w.into()));
             }
@@ -724,7 +750,7 @@ impl ChatPanel {
     }
 
     /// A message as its rows at `max` wide (one row: a strip), with the look's time, picture and emotes.
-    fn layout(line: &Line, t: &mut Text, img: &mut Images, look: &Look, m: Metrics, max: f32) -> (Vec<Vec<Item>>, f32, bool) {
+    fn layout<'a>(line: &'a Line, t: &mut Text, img: &mut Images, look: &Look, m: Metrics, max: f32) -> (Vec<Vec<Item>>, f32, bool) {
         let mut rows: Vec<Vec<Item>> = vec![Vec::new()];
         let mut x = 0.0f32;
         let mut guessed = false;
@@ -741,9 +767,9 @@ impl ChatPanel {
                 rows.last_mut().unwrap().push(Item::Text(std::mem::take(run), run_x, c, w, px));
             }
         }
-        enum W {
-            Word(String, Color, Weight),
-            Pic(String, f32),
+        enum W<'a> {
+            Word(&'a str, Color, Weight, f32),
+            Pic(Arc<str>, f32),
             Avatar(String),
             Time(String),
         }
@@ -761,22 +787,14 @@ impl ChatPanel {
             words.push(W::Pic(b.clone(), m.emote_h));
         }
         if !line.name.is_empty() {
-            words.push(W::Word(line.name.clone(), line.color, Weight::Bold));
+            words.push(W::Word(&line.name, line.color, Weight::Bold, t.measure(&line.name, px, Weight::Bold)));
         }
-        let split = |s: &str, words: &mut Vec<W>, t: &mut Text| {
-            for w in s.split_whitespace() {
-                // A word wider than the panel (no spaces: Japanese, spam) is cut where it fits.
-                let mut rest: Vec<char> = w.chars().collect();
+        let split = |s: &'a str, words: &mut Vec<W<'a>>, t: &mut Text| {
+            for mut rest in s.split_whitespace() {
                 while !rest.is_empty() {
-                    let mut n = rest.len();
-                    while n > 1 && t.measure(&rest[..n].iter().collect::<String>(), px, bw) > max {
-                        n = n * 3 / 4;
-                    }
-                    while n < rest.len() && t.measure(&rest[..n + 1].iter().collect::<String>(), px, bw) <= max {
-                        n += 1;
-                    }
-                    words.push(W::Word(rest[..n].iter().collect(), body, bw));
-                    rest.drain(..n);
+                    let (part, width) = fitting_prefix(rest, max, |s| t.measure(s, px, bw));
+                    words.push(W::Word(part, body, bw, width));
+                    rest = &rest[part.len()..];
                 }
             }
         };
@@ -829,8 +847,7 @@ impl ChatPanel {
                     let c = if look.over && look.background == ChatBackground::None { rgba(222, 222, 227, 255) } else { muted };
                     (t.measure(&s, tp, Weight::Regular), Some(Item::Text(s, 0.0, c, Weight::Regular, tp)))
                 }
-                W::Word(s, c, wt) => {
-                    let ww = t.measure(&s, px, wt);
+                W::Word(s, c, wt, ww) => {
                     if c != run_c || wt != run_w {
                         flush(&mut rows, &mut run, run_x, run_c, run_w, px);
                     }
@@ -846,7 +863,7 @@ impl ChatPanel {
                     } else {
                         run.push(' ');
                     }
-                    run.push_str(&s);
+                    run.push_str(s);
                     x += ww;
                     widest = widest.max(x);
                     x += space;
@@ -1083,6 +1100,32 @@ impl ChatPanel {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fitting_word_is_borrowed_and_measured_once() {
+        let word = String::from("café");
+        let mut probes = 0;
+        let (part, width) = fitting_prefix(&word, 4.0, |s| {
+            probes += 1;
+            s.chars().count() as f32
+        });
+        assert_eq!((part, width, probes), ("café", 4.0, 1));
+        assert_eq!(part.as_ptr(), word.as_ptr());
+    }
+
+    #[test]
+    fn chat_wrap_keeps_unicode_boundaries_and_makes_progress_on_tiny_panels() {
+        for max in [0, 1, 2, 3, 6, 12] {
+            let mut rest = "東京abc🎮é나다xyz";
+            while !rest.is_empty() {
+                let (part, width) = fitting_prefix(rest, max as f32, |s| s.chars().count() as f32);
+                let expected = rest.chars().take(max.max(1)).collect::<String>();
+                assert_eq!(part, expected);
+                assert_eq!(width, expected.chars().count() as f32);
+                rest = &rest[part.len()..];
+            }
+        }
+    }
 
     #[test]
     fn strip_only_measures_visible_messages_and_skips_empty_rows() {

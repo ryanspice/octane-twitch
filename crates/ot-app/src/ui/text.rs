@@ -75,6 +75,46 @@ impl<T: Clone> LayoutCache<T> {
     }
 }
 
+#[derive(Default)]
+struct WidthCache {
+    buckets: HashMap<(i32, Weight), HashMap<String, (f32, u64)>>,
+    len: usize,
+    clock: u64,
+}
+
+impl WidthCache {
+    const MAX: usize = 2000;
+
+    fn get(&mut self, key: (i32, Weight), text: &str) -> Option<f32> {
+        let (width, stamp) = self.buckets.get_mut(&key)?.get_mut(text)?;
+        self.clock += 1;
+        *stamp = self.clock;
+        Some(*width)
+    }
+
+    fn insert(&mut self, key: (i32, Weight), text: String, width: f32) {
+        if self.len >= Self::MAX {
+            // A busy chat can fill a single size. Evict its cold words in
+            // batches while keeping hot measurements across all sizes.
+            let mut ages = Vec::with_capacity(self.len);
+            for bucket in self.buckets.values() {
+                ages.extend(bucket.values().map(|&(_, stamp)| stamp));
+            }
+            let cutoff = *ages.select_nth_unstable(Self::MAX / 4).1;
+            self.buckets.retain(|_, bucket| {
+                let before = bucket.len();
+                bucket.retain(|_, (_, stamp)| *stamp >= cutoff);
+                self.len -= before - bucket.len();
+                !bucket.is_empty()
+            });
+        }
+        self.clock += 1;
+        if self.buckets.entry(key).or_default().insert(text, (width, self.clock)).is_none() {
+            self.len += 1;
+        }
+    }
+}
+
 struct Fonts {
     /// Rasterisation scale: glyphs are rendered at `px * density` and drawn back at `px` layout units,
     /// so a 3840x2160 surface (density 2) gets native-resolution glyphs instead of a blurry 1080p upscale.
@@ -86,8 +126,7 @@ struct Fonts {
     handles: HashMap<(i32, Weight, bool), *mut c_void>,
     /// Whether Inter has a character (else the fallback draws it).
     has: HashMap<char, bool>,
-    widths: HashMap<(i32, Weight), HashMap<String, f32>>,
-    widths_len: usize,
+    widths: WidthCache,
 }
 
 pub struct Text {
@@ -96,6 +135,7 @@ pub struct Text {
     wrapped: LayoutCache<Vec<String>>,
     cache: HashMap<(i32, Weight), HashMap<String, (Texture, u64)>>,
     cache_len: usize,
+    next_trim: u64,
     frame: u64,
     /// Twemoji pictures for emoji in any text (ui/emoji.rs): a small loader of their own.
     emoji: super::images::Images,
@@ -112,13 +152,13 @@ impl Text {
                 fallback,
                 handles: HashMap::new(),
                 has: HashMap::new(),
-                widths: HashMap::new(),
-                widths_len: 0,
+                widths: WidthCache::default(),
             },
             fitted: LayoutCache::default(),
             wrapped: LayoutCache::default(),
             cache: HashMap::new(),
             cache_len: 0,
+            next_trim: 0,
             frame: 0,
             emoji: super::images::Images::new(1),
         })
@@ -137,8 +177,8 @@ impl Text {
         self.wrapped = LayoutCache::default();
         self.cache.clear();
         self.cache_len = 0;
-        self.fonts.widths.clear();
-        self.fonts.widths_len = 0;
+        self.next_trim = 0;
+        self.fonts.widths = WidthCache::default();
     }
 
     /// Width in layout units.
@@ -220,7 +260,7 @@ impl Fonts {
         if s.is_empty() {
             return 0.0;
         }
-        if let Some(&width) = self.widths.get(&(px, w)).and_then(|m| m.get(s.as_ref())) {
+        if let Some(width) = self.widths.get((px, w), s.as_ref()) {
             return width;
         }
         // Measured at the raster size, reported back in layout units (the caches key on layout `px`).
@@ -231,16 +271,7 @@ impl Fonts {
             self.runs(&s).iter().map(|(r, fb)| self.size_of(r, raster, w, *fb)).sum::<f32>()
         }) / self.density;
         if insert {
-            if self.widths_len >= 2000 {
-                // Evict the largest bucket only: clearing everything makes the next frames
-                // re-measure every string on screen at once.
-                if let Some(k) = self.widths.iter().max_by_key(|(_, m)| m.len()).map(|(k, _)| *k) {
-                    let removed = self.widths.remove(&k).map(|m| m.len()).unwrap_or(0);
-                    self.widths_len -= removed;
-                }
-            }
-            self.widths.entry((px, w)).or_default().insert(s.into_owned(), width);
-            self.widths_len += 1;
+            self.widths.insert((px, w), s.into_owned(), width);
         }
         width
     }
@@ -366,9 +397,23 @@ impl Text {
             return Some(&entry.0);
         }
         let raster = self.fonts.raster_px(px);
-        let parts: Vec<(Vec<u8>, i32, i32, i32)> = self.fonts.runs(&s).iter().filter_map(|(r, fb)| self.fonts.render(r, raster, w, *fb)).collect();
-        if parts.is_empty() {
-            return None;
+        let (a, tw, th) = if s.is_ascii() || self.fonts.fallback.is_none() {
+            let (pixels, width, height, _) = self.fonts.render(&s, raster, w, false)?;
+            (pixels, width, height)
+        } else {
+            let parts = self.fonts.runs(&s).iter().filter_map(|(r, fb)| self.fonts.render(r, raster, w, *fb)).collect();
+            Self::join_runs(parts)?
+        };
+        if tw <= 0 || th <= 0 { return None; }
+        let tex = Texture::upload(&a, tw, th, true, self.fonts.density);
+        self.cache_len += 1;
+        let entry = self.cache.entry((px, w)).or_default().entry(s.into_owned()).or_insert((tex, self.frame));
+        Some(&entry.0)
+    }
+
+    fn join_runs(mut parts: Vec<(Vec<u8>, i32, i32, i32)>) -> Option<(Vec<u8>, i32, i32)> {
+        if parts.len() <= 1 {
+            return parts.pop().map(|(a, w, h, _)| (a, w, h));
         }
         // Joined on one baseline.
         let asc = parts.iter().map(|p| p.3).max().unwrap_or(0);
@@ -392,13 +437,7 @@ impl Text {
             }
             x0 += pw;
         }
-        // `density` tells alpha_tex to draw the raster texture at layout size (texels / density).
-        let tex = Texture::upload(&a, tw, th, true, self.fonts.density);
-        let key = s.into_owned();
-        let map = self.cache.entry((px, w)).or_default();
-        map.insert(key.clone(), (tex, self.frame));
-        self.cache_len += 1;
-        Some(&map.get(&key).unwrap().0)
+        Some((a, tw, th))
     }
 
     /// Draws `s` with its top-left at (x, y); returns its width.
@@ -455,13 +494,20 @@ impl Text {
         self.emoji.pump(2);
         // (at density 2 each glyph texture carries 4x the texels, so the cache is kept smaller)
         let limit = if self.fonts.density > 1.25 { 400 } else { 600 };
-        if self.cache_len > limit {
+        if self.cache_len > limit && self.frame >= self.next_trim {
             let now = self.frame;
+            let mut oldest = now;
             let mut n = 0usize;
             for m in self.cache.values_mut() {
-                m.retain(|_, (_, f)| now.saturating_sub(*f) <= 120);
+                m.retain(|_, (_, f)| {
+                    if now.saturating_sub(*f) > 120 { return false; }
+                    oldest = oldest.min(*f);
+                    true
+                });
                 n += m.len();
             }
+            // No newly added texture can expire before the oldest survivor.
+            self.next_trim = oldest + 121;
             self.cache_len = n;
         }
     }
@@ -510,6 +556,30 @@ fn displayable(s: &str) -> Cow<'_, str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn width_eviction_keeps_hot_words_from_a_full_chat_bucket() {
+        let mut cache = WidthCache::default();
+        let k = (24, Weight::Regular);
+        cache.insert(k, "common".into(), 14.0);
+        for i in 0..4000 {
+            cache.insert(k, i.to_string(), 33.0);
+            assert_eq!(cache.get(k, "common"), Some(14.0));
+            assert!(cache.len <= WidthCache::MAX);
+        }
+        assert_eq!(cache.get(k, "0"), None);
+        assert_eq!(cache.get(k, "3999"), Some(33.0));
+    }
+
+    #[test]
+    fn single_run_reuses_its_alpha_buffer_and_fallback_runs_share_a_baseline() {
+        let pixels = vec![1, 2];
+        let ptr = pixels.as_ptr();
+        let (out, _, _) = Text::join_runs(vec![(pixels, 2, 1, 1)]).unwrap();
+        assert_eq!(out.as_ptr(), ptr);
+        assert_eq!(Text::join_runs(vec![(vec![1, 2], 1, 2, 2), (vec![3], 1, 1, 1)]),
+            Some((vec![1, 0, 2, 3], 2, 2)));
+    }
 
     // A 5-unit monospace font and the actual Twemoji spacing, without the SDL runtime.
     fn width(s: &str) -> f32 {

@@ -40,6 +40,16 @@ pub struct Anim {
     ends: Vec<u32>,
 }
 
+impl Anim {
+    fn frame_at(&self, elapsed_ms: u64) -> u32 {
+        // Cumulative ends are exclusive, including the loop boundary.
+        let total = self.ends.last().copied().unwrap_or(0);
+        if total == 0 { return 0; }
+        let t = (elapsed_ms % u64::from(total)) as u32;
+        self.ends.partition_point(|&end| end <= t) as u32
+    }
+}
+
 struct ReadyImg {
     tex: Texture,
     bytes: usize,
@@ -205,7 +215,7 @@ fn decode(b: &[u8]) -> Option<Decoded> {
     let im = image::load_from_memory(b).ok()?;
     let cap = DECODE_MAX_W.load(std::sync::atomic::Ordering::Relaxed);
     let im = if im.width() > cap { im.thumbnail(cap, cap) } else { im };
-    let rgba = im.to_rgba8();
+    let rgba = im.into_rgba8();
     let (w, h) = rgba.dimensions();
     let raw = rgba.into_raw();
     let stride = (w / 96).max(2);
@@ -291,38 +301,45 @@ impl Images {
         }
     }
 
+    /// Chat reuses an emote many times per frame. Touch and read a cached
+    /// picture in the same URL lookup. Only a new URL needs the request path.
+    fn with_ready<R>(&mut self, url: &str, now: Instant, read: impl FnOnce(&ReadyImg) -> R) -> Option<R> {
+        match self.slots.get_mut(url) {
+            Some(Slot::Ready(r)) => {
+                r.used = now;
+                Some(read(r))
+            }
+            Some(_) => None,
+            None => {
+                self.get_at(url, None, now);
+                None
+            }
+        }
+    }
+
     /// The picture's size (one frame's for an animation), once in.
     pub fn size(&mut self, url: &str) -> Option<(f32, f32)> {
-        self.get(url)?;
-        match self.slots.get(url) {
-            Some(Slot::Ready(r)) => Some(match &r.anim {
-                Some(a) => (a.fw as f32, a.fh as f32),
-                None => (r.tex.w as f32, r.tex.h as f32),
-            }),
-            _ => None,
-        }
+        self.with_ready(url, Instant::now(), |r| match &r.anim {
+            Some(a) => (a.fw as f32, a.fh as f32),
+            None => (r.tex.w as f32, r.tex.h as f32),
+        })
     }
 
     /// Draws the picture stretched into the box (an animation at its current frame); false while not in.
     pub fn draw(&mut self, g: &mut Gfx, url: &str, x: f32, y: f32, w: f32, h: f32, tint: u32) -> bool {
-        let now = self.t0.elapsed().as_millis() as u64;
-        if self.get(url).is_none() {
-            return false;
-        }
-        let Some(Slot::Ready(r)) = self.slots.get(url) else { return false };
-        let (tw, th) = (r.tex.w as f32, r.tex.h as f32);
-        let uv = match &r.anim {
-            Some(a) => {
-                let total = *a.ends.last().unwrap_or(&100) as u64;
-                let t = (now % total.max(1)) as u32;
-                let i = a.ends.iter().position(|e| t < *e).unwrap_or(0) as u32;
+        let now = Instant::now();
+        let start = self.t0;
+        self.with_ready(url, now, |r| {
+            let uv = if let Some(a) = &r.anim {
+                let (tw, th) = (r.tex.w as f32, r.tex.h as f32);
+                let i = a.frame_at(now.duration_since(start).as_millis() as u64);
                 let (cx, cy) = ((i % a.cols) * a.fw, (i / a.cols) * a.fh);
                 [cx as f32 / tw, cy as f32 / th, (cx + a.fw) as f32 / tw, (cy + a.fh) as f32 / th]
-            }
-            None => [0.0, 0.0, 1.0, 1.0],
-        };
-        g.image_uv_id(r.tex.id, x, y, w, h, 0.0, tint, uv);
-        true
+            } else {
+                [0.0, 0.0, 1.0, 1.0]
+            };
+            g.image_uv_id(r.tex.id, x, y, w, h, 0.0, tint, uv);
+        }).is_some()
     }
 
     /// Smooth fade-in alpha (0..1 over 200 ms) once uploaded, preventing harsh popping.
@@ -448,6 +465,31 @@ impl Drop for Images {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn emote_frame_selection_matches_linear_search_at_every_delay_and_wrap() {
+        let anim = Anim { cols: 6, fw: 12, fh: 8, ends: (1..=48).map(|i| 30 * i + i * i).collect() };
+        let total = *anim.ends.last().unwrap();
+        for ms in 0..=2 * total {
+            let linear = anim.ends.iter().position(|&end| ms % total < end).unwrap();
+            assert_eq!(anim.frame_at(ms.into()), linear as u32);
+        }
+    }
+
+    #[test]
+    fn repeated_emote_queries_queue_once_and_touch_one_frame_of_a_refreshing_sheet() {
+        let mut img = Images::new(0);
+        for _ in 0..100 { assert!(img.size("emote").is_none()); }
+        assert_eq!(img.jobs.0.lock().unwrap().queue.len(), 1);
+        let Slot::Ready(mut r) = ready(4, img.t0) else { unreachable!() };
+        r.anim = Some(Anim { cols: 2, fw: 32, fh: 16, ends: vec![40, 100] });
+        r.refresh = Refresh::Pending(2);
+        img.slots.insert("emote".into(), Slot::Ready(r));
+        assert_eq!(img.size("emote"), Some((32.0, 16.0)));
+        let at = img.t0 + Duration::from_secs(10);
+        assert_eq!(img.with_ready("emote", at, |r| r.used), Some(at));
+        assert_eq!(img.jobs.0.lock().unwrap().queue.len(), 1);
+    }
 
     #[test]
     fn long_emotes_keep_loop_duration_and_bounded_sheet() {
