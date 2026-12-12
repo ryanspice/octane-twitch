@@ -56,8 +56,9 @@ impl App {
     }
 
     pub fn unchanged_video_layer(&self, layer: VideoLayer, draws: u32) -> bool {
-        // The preview and small-video mask have their own draw calls even without chat.
-        let static_mask = matches!(layer, VideoLayer::Waiting { .. } | VideoLayer::Playing(BreakPicture::Small));
+        // Break badges and the small-video mask stay fixed while the hardware video moves.
+        let static_mask = matches!(layer, VideoLayer::Waiting { .. }
+            | VideoLayer::Playing(BreakPicture::Small | BreakPicture::Replay | BreakPicture::Backup));
         self.chat.as_ref().map_or(draws == 0 || static_mask, |chat| chat.can_reuse())
     }
 

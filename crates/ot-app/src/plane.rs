@@ -17,7 +17,14 @@ struct Plane {
 }
 
 static PLANE: OnceLock<Plane> = OnceLock::new();
-static LAST: std::sync::Mutex<(i32, i32, i32, i32)> = std::sync::Mutex::new((0, 0, 1920, 1080));
+type Rect = (i32, i32, i32, i32);
+static LAST: std::sync::Mutex<Option<Rect>> = std::sync::Mutex::new(None);
+
+/// The compositor may recreate the surface when another app takes focus or
+/// a new decoder binds. Reassert even a geometrically identical placement.
+pub fn invalidate() {
+    *LAST.lock().unwrap_or_else(|e| e.into_inner()) = None;
+}
 
 pub fn init(id: &str, set: SetFn, scale: f32) {
     if let Ok(id) = CString::new(id) {
@@ -32,13 +39,9 @@ pub fn can_position() -> bool {
 /// The picture at (x, y, w, h) of the 1920x1080 screen.
 pub fn set(x: i32, y: i32, w: i32, h: i32) {
     let Some(p) = PLANE.get() else { return };
-    {
-        let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
-        if *last == (x, y, w, h) {
-            return;
-        }
-        *last = (x, y, w, h);
-    }
+    let rect = (x, y, w, h);
+    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+    if *last == Some(rect) { return; }
     let mut src = SdlRect { x: 0, y: 0, w: 1920, h: 1080 };
     // The destination is in surface pixels: the same logical rect, scaled to the surface (identity at 1080p).
     let s = p.scale;
@@ -47,6 +50,7 @@ pub fn set(x: i32, y: i32, w: i32, h: i32) {
     unsafe {
         (p.set)(p.id.as_ptr(), &mut src, &mut dst);
     }
+    *last = Some(rect);
 }
 
 pub fn full() {

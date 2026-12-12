@@ -115,17 +115,54 @@ pub fn capped_text(r: ureq::Response, cap: u64) -> anyhow::Result<String> {
     })
 }
 
-pub fn get_bytes(a: &Agent, url: &str) -> anyhow::Result<Vec<u8>> {
+// The four artwork workers and emoji loader can each start a fetch. Keep
+// common thumbnails parallel, but never retain five 16 MiB inputs at once.
+const SMALL_IMAGE: usize = 512 * 1024;
+static LARGE_IMAGE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn read_image<T>(mut reader: impl Read, length: Option<u64>, consume: impl FnOnce(Vec<u8>) -> T) -> anyhow::Result<T> {
+    anyhow::ensure!(length.is_none_or(|n| n <= MAX_BYTES), "response exceeds {MAX_BYTES} bytes");
+    let mut body = Vec::with_capacity(length.unwrap_or(8192).min(SMALL_IMAGE as u64) as usize);
+    let mut block = [0u8; 16 * 1024];
+    let mut permit = None;
+    loop {
+        let n = match reader.read(&mut block) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e.into()),
+        };
+        let need = body.len() + n;
+        anyhow::ensure!(need <= MAX_BYTES as usize, "response exceeds {MAX_BYTES} bytes");
+        if need > SMALL_IMAGE && permit.is_none() {
+            permit = Some(LARGE_IMAGE.lock().unwrap_or_else(|e| e.into_inner()));
+        }
+        // Clamp geometric growth even for chunked transfers with no length.
+        if need > body.capacity() {
+            let ceiling = if permit.is_some() { MAX_BYTES as usize } else { SMALL_IMAGE };
+            let target = need.max(body.capacity() * 2).min(ceiling);
+            body.try_reserve_exact(target - body.len())?;
+        }
+        body.extend_from_slice(&block[..n]);
+    }
+    // Keep the permit through decoding, but release it before the worker
+    // can block sending the result to the UI.
+    Ok(consume(body))
+}
+
+pub fn with_image_bytes<T>(a: &Agent, url: &str, consume: impl FnOnce(Vec<u8>) -> T) -> anyhow::Result<T> {
     match a.get(url).call() {
         Ok(r) => {
-            let mut v = Vec::new();
-            r.into_reader().take(MAX_BYTES + 1).read_to_end(&mut v)?;
-            anyhow::ensure!(v.len() as u64 <= MAX_BYTES, "response exceeds {MAX_BYTES} bytes");
-            Ok(v)
+            let length = r.header("Content-Length").and_then(|s| s.parse().ok());
+            read_image(r.into_reader(), length, consume)
         }
         Err(ureq::Error::Status(code, _)) => anyhow::bail!("HTTP {code}"),
         Err(e) => Err(sanitize_error(e)),
     }
+}
+
+pub fn get_bytes(a: &Agent, url: &str) -> anyhow::Result<Vec<u8>> {
+    with_image_bytes(a, url, std::convert::identity)
 }
 
 pub fn get_text(a: &Agent, url: &str) -> anyhow::Result<String> {
@@ -165,6 +202,21 @@ pub(crate) fn recording_hls(a: &Agent, url: &str, previous: Option<&str>) -> any
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn image_limit_holds_for_declared_and_streamed_sizes_and_releases_after_decode() {
+        let streamed = |len: u64| std::io::repeat(7).take(len);
+        assert!(read_image(std::io::empty(), Some(MAX_BYTES + 1), |_| panic!("oversize")).is_err());
+        assert!(read_image(streamed(MAX_BYTES + 1), None, |_| panic!("oversize")).is_err());
+        for n in [0, SMALL_IMAGE, SMALL_IMAGE + 1, MAX_BYTES as usize] {
+            read_image(streamed(n as u64), Some(1), |bytes| {
+                assert_eq!(bytes.len(), n);
+                assert!(bytes.capacity() <= MAX_BYTES as usize);
+                assert_eq!(LARGE_IMAGE.try_lock().is_err(), n > SMALL_IMAGE);
+            }).unwrap();
+            assert!(LARGE_IMAGE.try_lock().is_ok());
+        }
+    }
 
     #[test]
     fn recording_revalidates_without_downloading_an_unchanged_body() {

@@ -309,7 +309,7 @@ impl Images {
                         g.queue.pop_back()
                     };
                     let Some(job) = job else { continue };
-                    let px = ot_core::http::get_bytes(agent, &job.url).ok().and_then(|b| decode(&b, &jobs));
+                    let px = ot_core::http::with_image_bytes(agent, &job.url, |b| decode(&b, &jobs)).ok().flatten();
                     if tx.send((job, px)).is_err() {
                         return;
                     }
@@ -323,6 +323,11 @@ impl Images {
 
     pub fn cache_stats(&self) -> (usize, usize) {
         (self.slots.len(), self.total_bytes)
+    }
+
+    pub fn pending_stats(&self) -> (usize, usize) {
+        let q = self.jobs.0.lock().unwrap_or_else(|e| e.into_inner());
+        (q.queue.len(), q.reserved)
     }
 
     /// Only animations drawn on the previous surface can invalidate it.

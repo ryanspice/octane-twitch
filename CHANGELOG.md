@@ -4,6 +4,12 @@ Each release's ipk is attached to its GitHub Release. Versions follow [Semantic 
 
 ## [Unreleased]
 
+## [0.4.7]
+
+- Prepare delayed replay during a stalled backup and recheck live supply before switching. Allow one delayed retry for temporary network failures or a recording that hasn't appeared yet.
+- Keep the preview visible while the small feed starts. Reapply video placement after foreground and decoder changes. Reuse static break badges with chat hidden.
+- Allow only one large compressed image through download and decode at a time. Report queued artwork and reserved pixel bytes alongside the cache totals.
+
 ## [0.4.6]
 
 - Avoid redrawing an unchanged break preview, small-video frame or recording overlay

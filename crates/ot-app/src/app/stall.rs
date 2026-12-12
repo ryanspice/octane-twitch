@@ -197,12 +197,14 @@ impl App {
                 self.stalls.wd.on_time(player.position, now_ms);
             }
             let waiting = state.break_picture == ot_core::server::BreakPicture::Waiting;
-            if waiting && state.break_advancing {
-                self.stalls.wd.wait_for_clean_video(now_ms, state.progress);
+            if (waiting || state.prepare_replay) && state.break_advancing {
                 if !network_down && self.playing.as_ref().is_some_and(|c| c.id.eq_ignore_ascii_case(&player.login)) {
                     player.try_break_replay(state.replay, state.prepare_replay);
                 }
-                return;
+                if waiting {
+                    self.stalls.wd.wait_for_clean_video(now_ms, state.progress);
+                    return;
+                }
             }
             let fatal = player.live_fatal.take();
             if let Some(ref msg) = fatal {

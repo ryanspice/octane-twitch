@@ -66,6 +66,7 @@ pub struct State {
     // only to a worker's private copy when the attempt actually starts.
     replay_client: Option<Twitch>,
     replay: Option<Replay>,
+    replay_retried: bool,
     /// The session's codec family flipped on re-resolve (app must restart).
     pub codec_flipped: bool,
     /// The channel is not live (confirmed offline evidence, see offline_evidence): the app moves on.
@@ -152,6 +153,7 @@ struct Replay {
     /// First return of main, even if its first batch only overlaps backup.
     returning: Option<Instant>,
     issue: Option<&'static str>,
+    retry_at: Option<Instant>,
     status: ReplayStatus,
     body: Option<Arc<str>>,
     edge: Option<(u64, Instant)>,
@@ -160,12 +162,18 @@ struct Replay {
 impl Replay {
     fn new(key: String) -> Self {
         Self { key, live_polls: 0, live_segments: 0, claimed: false, returning: None,
-            status: ReplayStatus::Checking, issue: None, body: None, edge: None }
+            status: ReplayStatus::Checking, issue: None, retry_at: None, body: None, edge: None }
     }
 
     fn disable(&mut self, issue: &'static str) {
         self.body = None;
         self.issue = Some(issue);
+        self.retry_at = match issue {
+            "live_network" | "recording_network" | "playlist_network" | "break_expired" =>
+                Some(Instant::now() + Duration::from_secs(15)),
+            "no_current_recording" => Some(Instant::now() + Duration::from_secs(40)),
+            _ => None,
+        };
         self.status = ReplayStatus::Unavailable;
     }
 
@@ -274,6 +282,7 @@ impl State {
             last_ad_at: None,
             replay_client: None,
             replay: None,
+            replay_retried: false,
             codec_flipped: false,
             offline: false,
             offline_streak: 0,
@@ -323,6 +332,7 @@ impl State {
         self.network_down = false;
         self.error = None;
         self.in_break = false;
+        self.replay_retried = false;
         self.break_picture = BreakPicture::Off;
         self.last_ad_at = None;
         self.replay = None;
@@ -422,6 +432,7 @@ impl State {
     /// One clean main segment after a backup can start it on the wrong side
     /// of the discontinuity. Keep a playing replay until the new tail fills.
     fn handoff_replay(&mut self, timeline: &crate::timeline::Timeline) {
+        if !self.in_break { self.replay_retried = false; }
         let Some(r) = self.replay.as_mut() else { return };
         if self.in_break {
             r.returning = None;
@@ -450,6 +461,13 @@ impl State {
             || (!self.in_break && self.replay.as_ref().is_some_and(|r|
                 r.returning.is_none_or(|at| now.saturating_duration_since(at) >= Duration::from_secs(6)))) {
             self.replay = None;
+        } else if !self.replay_retried && !self.network_down
+            && self.replay.as_ref().and_then(|r| r.retry_at).is_some_and(|t| now >= t)
+            && self.break_advancing(now) && self.picture_at(now) == BreakPicture::Waiting {
+            // Retire the old key. Only the foreground player can request
+            // another lookup, and only once while this break continues.
+            self.replay_retried = true;
+            self.replay = None;
         }
     }
 
@@ -461,6 +479,13 @@ impl State {
         } else {
             self.break_picture
         }
+    }
+
+    /// Start resolving the archive after a missed two-second segment, before
+    /// the four-second presentation deadline. Never interrupt a moving feed.
+    fn prepare_replay_at(&self, now: Instant) -> bool {
+        self.break_advancing(now) && self.last_publish.is_some_and(|at|
+            now.saturating_duration_since(at) >= Duration::from_millis(2500))
     }
 
     fn break_advancing(&self, now: Instant) -> bool {
@@ -616,7 +641,7 @@ impl Proxy {
         g.expire_replay(now);
         PlaybackState {
             replay: g.replay.as_ref().map_or(ReplayStatus::Idle, |r| r.status),
-            prepare_replay: g.in_break && g.last_publish.is_some_and(|at| now.saturating_duration_since(at) >= Duration::from_secs(4)),
+            prepare_replay: g.prepare_replay_at(now),
             replay_issue: g.replay.as_ref().and_then(|r| r.issue),
             network_down: g.network_down,
             progress: (g.generation, g.playlist_seq),
@@ -637,7 +662,7 @@ impl Proxy {
             let mut g = self.state.lock().unwrap();
             let now = Instant::now();
             if g.replay.is_some() || g.codec_flipped || g.network_down || !g.break_advancing(now)
-                || g.picture_at(now) != BreakPicture::Waiting || g.offline || g.error.is_some() {
+                || (g.picture_at(now) != BreakPicture::Waiting && !g.prepare_replay_at(now)) || g.offline || g.error.is_some() {
                 return;
             }
             let Some(mut tw) = g.replay_client.as_ref().map(Twitch::for_replay) else { return };
@@ -685,7 +710,13 @@ impl Proxy {
 
     pub fn replay_url(&self) -> Option<String> {
         let mut g = self.state.lock().unwrap();
-        g.expire_replay(Instant::now());
+        let now = Instant::now();
+        g.expire_replay(now);
+        // A clean segment may have arrived between the UI snapshot and this
+        // claim. Leave a prepared recording parked until actually needed.
+        if g.picture_at(now) != BreakPicture::Waiting || !g.break_advancing(now) || g.network_down {
+            return None;
+        }
         let r = g.replay.as_mut().filter(|r| r.status == ReplayStatus::Ready)?;
         r.claimed = true;
         Some(format!("http://127.0.0.1:{}/break.m3u8?k={}", self.port, r.key))
@@ -1556,6 +1587,68 @@ mod tests {
         assert!(g.replay.is_none());
         drop(g);
         assert!(!update_replay(&st, "valid", |_| panic!("expired writer")));
+    }
+
+    #[test]
+    fn transient_recording_failure_rearms_once_only_while_starved() {
+        use super::{Duration, Instant, Replay};
+        let mut g = State::new(1080);
+        g.in_break = true;
+        let mut r = Replay::new("a".into());
+        for issue in ["decoder", "recording_restricted", "stale_recording"] {
+            r.disable(issue);
+            assert!(r.retry_at.is_none());
+        }
+        r.disable("no_current_recording");
+        let due = r.retry_at.unwrap();
+        assert!(due > Instant::now() + Duration::from_secs(35));
+        g.replay = Some(r);
+        g.expire_replay(due);
+        assert!(g.replay.is_some());
+        g.last_ad_at = Some(due - Duration::from_secs(1));
+        g.expire_replay(due - Duration::from_millis(1));
+        assert!(g.replay.is_some());
+        g.network_down = true;
+        g.expire_replay(due);
+        assert!(g.replay.is_some());
+        g.network_down = false;
+        g.expire_replay(due);
+        assert!(g.replay.is_none());
+        let mut second = Replay::new("b".into());
+        second.disable("playlist_network");
+        g.replay = Some(second);
+        g.expire_replay(due);
+        assert!(g.replay.is_some());
+        g.reset_live(None);
+        assert!(!g.replay_retried);
+    }
+
+    #[test]
+    fn backup_gap_prepares_early_but_recovered_video_prevents_claim() {
+        use super::{BreakPicture, Duration, Instant, Replay, ReplayStatus};
+        let tw = crate::twitch::Twitch::new(Default::default(), None);
+        let proxy = Proxy::start_for_player(tw, 0, 1080, Arc::new(|_| {})).unwrap();
+        let at = Instant::now();
+        {
+            let mut g = proxy.state.lock().unwrap();
+            g.in_break = true;
+            g.last_ad_at = Some(at);
+            g.break_picture = BreakPicture::Backup;
+            g.last_publish = Some(at);
+            assert!(!g.prepare_replay_at(at + Duration::from_millis(2499)));
+            assert!(g.prepare_replay_at(at + Duration::from_millis(2500)));
+            assert_eq!(g.picture_at(at + Duration::from_secs(3)), BreakPicture::Backup);
+            assert_eq!(g.picture_at(at + Duration::from_secs(4)), BreakPicture::Waiting);
+            assert!(!g.prepare_replay_at(at + Duration::from_secs(16)));
+            g.replay = Some(Replay { status: ReplayStatus::Ready, body: Some("prepared".into()), ..Replay::new("test".into()) });
+        }
+        assert!(proxy.replay_url().is_none());
+        {
+            let mut g = proxy.state.lock().unwrap();
+            assert!(!g.replay.as_ref().unwrap().claimed);
+            g.last_publish = Some(at - Duration::from_secs(5));
+        }
+        assert!(proxy.replay_url().is_some());
     }
 
     #[test]

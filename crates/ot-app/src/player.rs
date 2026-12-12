@@ -405,7 +405,9 @@ impl Player {
     }
 
     fn can_prepare_replay(&self, supply_stalled: bool) -> bool {
-        self.source == Source::Live && self.break_picture == BreakPicture::Waiting
+        let waiting = self.break_picture == BreakPicture::Waiting;
+        let backup = matches!(self.break_picture, BreakPicture::Backup | BreakPicture::Small);
+        self.source == Source::Live && (waiting || (backup && supply_stalled))
             && !self.replaying() && !self.paused && !self.hold && !self.background
             && matches!(self.phase, Phase::Playing | Phase::Loading)
             && (supply_stalled || self.break_wait_s().is_some_and(|s| s >= 1))
@@ -595,6 +597,12 @@ impl Player {
         if self.replaying() {
             return if self.phase == Phase::Playing { BreakPicture::Replay } else { BreakPicture::Waiting };
         }
+        // The proxy can see a low-resolution feed before webOS has drawn
+        // anything. Show the channel preview until a decoder is attached
+        // and playing, instead of cutting a blank hole in the UI.
+        if self.break_picture == BreakPicture::Small && !self.has_break_frame() {
+            return BreakPicture::Waiting;
+        }
         // Sparse clock reports are normal on some TVs. Wait 1.5 seconds
         // unless the decoder also tells us it has run out of live frames.
         // Ignore brief buffer notifications that resolve within 300 ms.
@@ -706,6 +714,7 @@ impl Player {
                     match v["mediaId"].as_str() {
                         Some(mid) if !self.background && seq == self.load_seq && self.phase == Phase::Loading && self.media_id.is_none() => {
                             self.media_id = Some(mid.to_string());
+                            crate::plane::invalidate();
                             self.sub_tok = self.luna.call("luna://com.webos.media/subscribe", &format!(r#"{{"mediaId":"{mid}","subscribe":true}}"#), TAG_EVENTS_BIT | seq as u64).ok();
                             let _ = self.luna.call("luna://com.webos.media/notifyForeground", &format!(r#"{{"connectionId":"{mid}"}}"#), TAG_OTHER);
                             if self.silent {
@@ -951,7 +960,26 @@ mod tests {
         player.update_break_picture(BreakPicture::Waiting, Instant::now());
         assert_eq!(player.break_picture(), BreakPicture::Waiting);
         player.update_break_picture(BreakPicture::Backup, Instant::now());
+        assert!(!player.can_prepare_replay(false));
+        assert!(player.can_prepare_replay(true));
+        assert_eq!(player.break_picture(), BreakPicture::Backup);
+        player.update_break_picture(BreakPicture::Off, Instant::now());
         assert!(!player.can_prepare_replay(true));
+    }
+
+    #[test]
+    fn small_feed_has_no_empty_cutout_before_decoder_playback() {
+        let (mut player, _) = playing_video();
+        player.source = Source::Live;
+        player.phase = Phase::Loading;
+        player.update_break_picture(BreakPicture::Small, Instant::now());
+        assert_eq!(player.break_picture(), BreakPicture::Waiting);
+        player.phase = Phase::Playing;
+        player.update_break_picture(BreakPicture::Small, Instant::now());
+        assert_eq!(player.break_picture(), BreakPicture::Small);
+        assert!(player.waiting_since.is_none());
+        player.media_id = None;
+        assert_eq!(player.break_picture(), BreakPicture::Waiting);
     }
 
     #[test]

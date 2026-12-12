@@ -198,6 +198,16 @@ fn run() -> anyhow::Result<()> {
     let (lunah, replies) = luna::Luna::open(APP_ID)?;
     log(&format!("luna registered as {}", lunah.name));
     let cfg = ot_core::config::Config::default();
+    // Exercise an actual recording handoff with the real decoder, independent
+    // of which backup feeds happen to be available during the test.
+    #[cfg(feature = "test-hooks")]
+    let cfg = {
+        let mut cfg = cfg;
+        if params["fake_break"].is_array() && params["no_backups"] == true {
+            cfg.backup.clear();
+        }
+        cfg
+    };
     let mut proxy = None;
     // 8089 belongs to LG's nn-proxy on this firmware; start clear of it.
     for port in 8090..8100 {
@@ -411,6 +421,7 @@ fn run() -> anyhow::Result<()> {
             invalidate = true;
             if let Some(active) = visibility.update(&ev) {
                 if active {
+                    plane::invalidate();
                     player.return_to_foreground();
                     last = Instant::now();
                 } else {
@@ -589,11 +600,13 @@ fn run() -> anyhow::Result<()> {
                 last_replay_issue = playback.replay_issue;
             }
             let (image_slots, image_bytes) = images.cache_stats();
+            let (queued_images, reserved_rgba_bytes) = images.pending_stats();
             let (text_masks, text_bytes) = text.cache_stats();
             let (rss, anon, file) = resident_kib(&std::fs::read_to_string("/proc/self/status").unwrap_or_default());
             let memory = serde_json::json!({
                 "rss_anon_kb": anon, "rss_file_kb": file,
                 "image_slots": image_slots, "image_bytes": image_bytes,
+                "queued_images": queued_images, "reserved_rgba_bytes": reserved_rgba_bytes,
                 "text_masks": text_masks, "text_bytes": text_bytes,
             });
             let st = serde_json::json!({
