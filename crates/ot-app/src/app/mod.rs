@@ -1911,6 +1911,11 @@ mod tests {
         let catalog = Catalog::start(Some("fixture".into()));
         let dir = std::env::temp_dir().join(format!("octane-home-{}", std::process::id()));
         let mut app = App::new(&catalog, &dir, Some("fixture".into()), Some("fixture".into()));
+        assert!(!app.started);
+        app.prefs.resume_last_stream = true;
+        app.prefs.start_page = StartPage::Browse;
+        app.open_tab("home", &catalog);
+        assert!(app.started && app.screen == Screen::Home);
         let first = catalog.rx.recv_timeout(Duration::from_secs(3)).unwrap();
         assert!(matches!(first, Msg::Home(0, Err(false))));
         assert_eq!(app.following_refresh.session(), 0);
