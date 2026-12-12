@@ -619,6 +619,18 @@ mod tests {
     }
 
     #[test]
+    fn paused_wall_time_does_not_hide_a_forward_seek() {
+        let mut r = ChatReplay::new(false);
+        let first = r.tick(100.0, 0).fetch.unwrap();
+        r.pause();
+        let resumed = r.tick(130.0, 60_000);
+        assert!(resumed.reset);
+        let fetch = resumed.fetch.unwrap();
+        assert_eq!(fetch.from, CommentFrom::Offset(110));
+        assert_ne!(fetch.run, first.run);
+    }
+
+    #[test]
     fn replay_handles_backward_and_forward_jumps_and_ignores_stale_runs() {
         let mut r = ChatReplay::new(false);
         let f0 = r.tick(100.0, 0).fetch.unwrap();

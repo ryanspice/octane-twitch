@@ -11,6 +11,44 @@ const STALL_WINDOW: Duration = Duration::from_secs(30);
 /// A wait this soon after a load or a seek is the start filling up, not a stall.
 const SETTLE: Duration = Duration::from_secs(3);
 
+#[derive(Default)]
+pub(super) struct OutageNotice {
+    since: Option<Instant>,
+    shown: bool,
+}
+
+impl OutageNotice {
+    fn update(&mut self, now: Instant, down: bool) -> bool {
+        if !down {
+            *self = Self::default();
+            return false;
+        }
+        if !self.shown && now.duration_since(*self.since.get_or_insert(now)) >= Duration::from_secs(2) {
+            self.shown = true;
+            return true;
+        }
+        false
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn notice_waits_for_sustained_outage_and_rearms_after_recovery() {
+        let mut notice = OutageNotice::default();
+        let start = Instant::now();
+        assert!(!notice.update(start, true));
+        assert!(!notice.update(start + Duration::from_secs(1), true));
+        assert!(notice.update(start + Duration::from_secs(2), true));
+        assert!(!notice.update(start + Duration::from_secs(3), true));
+        assert!(!notice.update(start + Duration::from_secs(4), false));
+        assert!(!notice.update(start + Duration::from_secs(5), true));
+        assert!(notice.update(start + Duration::from_secs(7), true));
+    }
+}
+
 /// What the stalls of the playback on screen tell.
 pub(super) struct Stalls {
     /// The player's stall count last seen.
@@ -31,6 +69,7 @@ pub(super) struct Stalls {
     pub(super) high_stay: bool,
     pub(super) wd: ot_core::watchdog::LiveWatchdog,
     last_fatal: Option<String>,
+    pub(super) outage_notice: OutageNotice,
 }
 
 impl Default for Stalls {
@@ -48,7 +87,18 @@ impl Default for Stalls {
             high_stay: false,
             wd: ot_core::watchdog::LiveWatchdog::new(),
             last_fatal: None,
+            outage_notice: OutageNotice::default(),
         }
+    }
+}
+
+impl Stalls {
+    /// The "second break in a minute" rule belongs to one channel and one quality choice.
+    pub(super) fn reset_high(&mut self) {
+        self.high_off = None;
+        self.saw_break = false;
+        self.high_back = None;
+        self.high_stay = false;
     }
 }
 
@@ -61,6 +111,9 @@ impl App {
 
     /// Every frame: a stall of the playback on screen, and two close together step Auto one quality down.
     pub(super) fn stall_tick(&mut self, player: &mut Player) {
+        let live = self.screen == Screen::Player && self.playing.as_ref().is_some_and(|c| c.kind == Kind::Stream)
+            && !player.is_vod() && self.gating == Gating::Open;
+        let playback = live.then(|| player.proxy.playback_state());
         let st = &mut self.stalls;
         if st.fake > 0 && st.settle.elapsed() >= SETTLE + Duration::from_secs(5) && st.last.is_none_or(|t| t.elapsed() >= Duration::from_secs(8)) {
             st.fake -= 1;
@@ -70,7 +123,11 @@ impl App {
         st.seen = player.buffering;
         let playing = self.screen == Screen::Player && player.phase == Phase::Playing && !player.paused && player.first_frame_ms.is_some();
         // (a seek: the position jumps)
-        if !playing || (player.position - st.pos).abs() > 3.0 {
+        if playback.as_ref().is_some_and(|s| s.in_break) {
+            // Neither a deliberate gap nor a splice measures network capacity.
+            st.settle = Instant::now();
+            st.last = None;
+        } else if !playing || (player.position - st.pos).abs() > 3.0 {
             st.settle = Instant::now();
         }
         st.pos = player.position;
@@ -78,37 +135,50 @@ impl App {
         if stalled && playing && st.settle.elapsed() >= SETTLE {
             st.last = Some(Instant::now());
             crate::log(&format!("stall: the picture waits{}", if close { " (twice)" } else { "" }));
-            if close && self.qpick.is_none() && self.playing.as_ref().is_some_and(|c| c.kind != Kind::Clip) {
+            if close && self.prefs.remembered_quality.is_none() && self.playing.as_ref().is_some_and(|c| c.kind != Kind::Clip) {
                 self.stalls.last = None;
                 self.step_down(player);
             }
         }
-        if self.screen == Screen::Player
-            && self.playing.as_ref().is_some_and(|c| c.kind == Kind::Stream)
-            && !player.is_vod()
-            && self.gating == Gating::Open
-        {
+        if let Some(state) = playback {
             let now_ms = self.t0.elapsed().as_millis() as u64;
+            // Replay has its own startup and clock timeout. Its position is
+            // unrelated to the live decoder's watchdog or quality selection.
+            if player.replaying() {
+                self.stalls.wd.reset_for_load(now_ms);
+                return;
+            }
+            let network_down = state.network_down;
+            if self.stalls.outage_notice.update(Instant::now(), network_down) {
+                self.toast(tr("Connection lost. Reconnecting…"));
+            }
             if player.seen_time && player.last_pos_at.is_some() {
                 self.stalls.wd.on_time(player.position, now_ms);
+            }
+            let waiting = state.break_picture == ot_core::server::BreakPicture::Waiting;
+            if waiting && state.break_advancing {
+                self.stalls.wd.wait_for_clean_video(now_ms, state.progress);
+                if !network_down && self.break_picture(player) == BreakPicture::Waiting {
+                    player.try_break_replay(state.replay);
+                }
+                return;
             }
             let fatal = player.live_fatal.take();
             if let Some(ref msg) = fatal {
                 self.stalls.last_fatal = Some(msg.clone());
             }
             let playing_live = player.phase == Phase::Playing && !player.paused;
-            let loading_live = player.phase == Phase::Loading && !player.paused && player.media_id_present();
+            let loading_live = player.phase == Phase::Loading && !player.paused && (player.media_id_present() || player.awaiting_live());
             self.stalls.wd.set_loading(loading_live, now_ms);
-            // Mid-break with the ads fallback engaged the picture advancing
-            // on ads is the intended degraded state: a still-reload would
-            // only cut to Loading. Suppression lives inside the watchdog
-            // (no phantom reload counts, no GiveUp from suppressed paths).
-            let suppress = player.proxy.ads_fallback();
-            let action = if suppress {
-                self.stalls.wd.tick_suppressing_still(now_ms, playing_live, player.proxy.progress(), fatal.is_some(), self.qpick.is_none())
-            } else {
-                self.stalls.wd.tick(now_ms, playing_live, player.proxy.progress(), fatal.is_some(), self.qpick.is_none())
-            };
+            let action = self.stalls.wd.tick_full(
+                now_ms,
+                playing_live,
+                state.progress,
+                fatal.is_some(),
+                self.prefs.remembered_quality.is_none(),
+                waiting,
+                network_down,
+            );
             if playing_live && !self.stalls.wd.has_pending_fatal() {
                 self.stalls.last_fatal = None;
             }
@@ -129,12 +199,33 @@ impl App {
                         player.reload_pipeline(&why);
                     }
                 }
+                ot_core::watchdog::WatchAction::Ended => {
+                    // Still picture, proxy silent for minutes: the stream ended without the proxy
+                    // naming it offline. The watchdog only says Ended when the proxy is NOT in a
+                    // network-class outage, so outside a break this ends the stream as before —
+                    // and inside a break it is the latched-break escape: a break the proxy keeps
+                    // refreshing (healthy class) yet has published nothing through for minutes is
+                    // a dead stream, not a long pod to wait out forever. (During a real outage
+                    // the watchdog never produces Ended, so this cannot eject on a Wi-Fi drop.)
+                    if !player.proxy.network_down() {
+                        self.stalls.last_fatal = None;
+                        crate::log(if player.in_break() {
+                            "stall: live stream ended in a latched break (picture still, proxy silent)"
+                        } else {
+                            "stall: live stream ended (picture still, proxy silent)"
+                        });
+                        player.mark_ended();
+                    }
+                }
                 ot_core::watchdog::WatchAction::GiveUp => {
                     self.stalls.last_fatal = None;
                     crate::log("stall: live playback failed after repeated reloads");
-                    player.fail("Playback stopped responding.");
+                    let why = if network_down { "Twitch network unavailable" } else { "Playback stopped responding." };
+                    player.fail(why);
                 }
             }
+        } else {
+            self.stalls.outage_notice = OutageNotice::default();
         }
     }
 
@@ -142,10 +233,11 @@ impl App {
     /// same playback (the picture stops). As bolli on a webOS without changeType, the stream starts again at the
     /// guest's best for the break, and at the 1440p once the guest's playback saw the break end (observed, or
     /// a stable 10s). A break again within a minute of coming back keeps the guest's (1080p) for the stream:
-    /// two restarts per break otherwise ping-pong. The saw_break wait is bounded (90s) so an empty-batch
+    /// two restarts per break otherwise ping-pong. The saw_break wait is bounded (240s) so an empty-batch
     /// in_break latch cannot pin 1080p forever.
     pub(super) fn high_tick(&mut self, player: &mut Player) {
-        if self.screen != Screen::Player || self.stalls.high_stay {
+        if self.screen != Screen::Player || player.replaying() || self.stalls.high_stay || self.gating != Gating::Open
+            || !matches!(player.phase, Phase::Loading | Phase::Playing) || player.paused {
             return;
         }
         // (a live stream rewound plays its recording: no live session to start again)
@@ -153,16 +245,9 @@ impl App {
             self.stalls.high_off = None;
             return;
         }
-        let login = player.login.clone();
-        // A re-resolve flipped the codec family mid-session: restart the
-        // pipeline (same unload/load as a break) instead of splicing codecs.
-        if player.proxy.codec_flipped() {
-            crate::log("high: codec family flipped on re-resolve: restarting pipeline");
-            player.play(&login);
-            return;
-        }
+        let state = player.proxy.playback_state();
         match self.stalls.high_off {
-            None if player.proxy.high() && player.in_break() => {
+            None if state.high && state.in_break && state.break_picture != ot_core::server::BreakPicture::Waiting => {
                 let again_soon = self.stalls.high_back.is_some_and(|t| t.elapsed() < Duration::from_secs(60));
                 if again_soon {
                     // Repeat break soon after restoring: stay at 1080p for
@@ -176,11 +261,11 @@ impl App {
                 self.stalls.high_off = Some(Instant::now());
                 self.stalls.saw_break = false;
                 player.proxy.set_max_height(1080);
-                player.play(&login);
+                player.restart_live();
             }
             // (the guest's session is published within a moment: what showed before is the 1440p's)
             Some(t) if !self.stalls.high_stay && t.elapsed() >= SETTLE => {
-                self.stalls.saw_break |= player.in_break();
+                self.stalls.saw_break |= state.in_break;
                 // Restore only on observed truth: the break was seen AND has
                 // ended. If the guest session never observed a break (fast
                 // break missed between polls), wait until the 1080p session
@@ -196,10 +281,10 @@ impl App {
                     // Bounded: an empty-batch in_break latch cannot pin
                     // 1080p forever (240s cap — normal pods run 2-3 min), and
                     // restore needs the picture actually moving.
-                    (!player.in_break() && advancing) || t.elapsed() >= Duration::from_secs(240)
+                    (!state.in_break && advancing) || (!state.break_advancing && t.elapsed() >= Duration::from_secs(240))
                 } else {
                     t.elapsed() >= Duration::from_secs(10)
-                        && !player.in_break()
+                        && !state.in_break
                         && advancing
                 };
                 if over {
@@ -211,7 +296,7 @@ impl App {
                     self.stalls.high_off = None;
                     self.stalls.high_back = Some(Instant::now());
                     player.proxy.set_max_height(self.effective_max_height());
-                    player.play(&login);
+                    player.restart_live();
                 }
             }
             _ => {}
@@ -220,7 +305,7 @@ impl App {
 
     /// Auto one quality below the one playing, for the rest of the run. (Auto (max) never steps down.)
     fn step_down(&mut self, player: &mut Player) -> bool {
-        if self.qauto_max {
+        if self.auto_max() {
             return false;
         }
         let live = self.playing.as_ref().is_some_and(|c| c.kind == Kind::Stream);
@@ -242,8 +327,7 @@ impl App {
         self.stalls.cap = Some(lower);
         if live {
             player.proxy.set_max_height(lower);
-            let login = player.login.clone();
-            player.play(&login);
+            player.restart_live();
         } else {
             let url = self.vod_url(player);
             let at = player.position;

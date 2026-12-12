@@ -11,6 +11,8 @@ app folder (`crates/ot-core/src/prefs.rs`). Unknown or missing keys fall back to
 - **Left / Right**: previous or next value.
 - **OK**: next value, or the row's action (open a page, forget a value, ask to confirm).
 - **Back**: leave Settings.
+- **Channel Up / Down**: while watching a live stream with Settings › Channel Switcher on, switch to the next
+  or previous live followed channel.
 
 ## Rows
 
@@ -24,8 +26,12 @@ app folder (`crates/ot-core/src/prefs.rs`). Unknown or missing keys fall back to
 | Clear History | action | — | Empties Watch History after a confirmation. Past broadcasts still resume where you stopped. |
 | Mature Content Warning | On, Off | Off | When on, mature streams ask "Just one second..." first, once per channel. Twitch's age and region restrictions always apply. |
 | Remembered Quality | Auto, or the last quality picked | Auto | The quality new streams start at. OK forgets it. |
+| Background Keep | Off, 30 s, 1 min, 2 min, 5 min | 2 min | How long a playing stream stays connected while Octane is in the background (another app in front), then stops there. Coming back before the limit needs no reload; after it, the stream reloads at once. Off stops it as soon as Octane goes to the background. |
+| Resume Last Stream | On, Off | On | When Octane opens again, return to the stream that was playing when it last closed — for example after it was closed unexpectedly. Leaving the player, a stream that ends or fails, and signing out forget it. |
 | Loading Word | Channel Name, LOADING | Channel Name | While a stream loads, the traced wordmark spells the channel's name instead of the word LOADING. Videos and clips without a channel login still show LOADING. |
-| Ads Skipped Notice | On, Off | On | A short notice each time a commercial break is skipped. |
+| Auto-Next on Stream End | On, Off | On | When a live stream ends while you watch it, Octane follows the channel's raid to the raid target; with no raid, it switches to the next live channel you follow (Home order). If the automatic target has also ended, Octane tries one more followed channel. Off or opening an already-ended stream manually shows the stream-ended screen. Go Back returns to and refreshes the originating list. |
+| Channel Switcher (Experimental) | On, Off | Off | While watching a live stream, the Magic Remote's Channel Up/Down buttons switch through your live followed channels in Home order (Channel Up = next, Channel Down = previous). Which buttons the remote sends varies; `app.log` records unhandled keys while this is on. |
+| Ads Skipped Notice | On, Off | On | Controls the brief notification. Octane filters detected ads in either setting. During a break, the player uses clean backup video or waits with the last frame and a periodically refreshed channel preview. |
 | Start Dim | On, Off | On | On: a player opens with its info over a dimmed picture for a moment once the picture plays. Off: it opens on a clear picture and the first key shows its info. |
 | Keep Preview on Channel Page | On, Off | Off | A channel's page plays its live stream (or its newest video) in the preview box. On: the box stays in view beside the header while you browse the channel's videos. Off: the header covers it and only its sound goes on, as in Twitch's TV app. |
 | Live Chat | page | see below | Opens the chat settings page, with an example chat behind it. |

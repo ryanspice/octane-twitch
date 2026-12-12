@@ -77,10 +77,10 @@ impl App {
                 let (qs, _) = self.quality_list(player);
                 crate::log(&format!("quality menu: {} qualities", qs.len()));
                 if !qs.is_empty() {
-                    let at = if self.qauto_max {
+                    let at = if self.auto_max() {
                         1
                     } else {
-                        self.qpick.and_then(|h| qs.iter().position(|q| q.1 == h)).map(|i| i + 2).unwrap_or(0)
+                        self.fixed_quality().and_then(|h| qs.iter().position(|q| q.1 == h)).map(|i| i + 2).unwrap_or(0)
                     };
                     self.qmenu = Some(at);
                 }
@@ -192,31 +192,18 @@ impl App {
             Key::Down => self.qmenu = Some((f + 1).min(qs.len() + 1)),
             Key::Ok => {
                 // Menu rows: Auto, Auto (max), then each quality best first.
-                match f {
-                    0 => {
-                        self.qpick = None;
-                        self.qauto_max = false;
-                        self.prefs.remembered_quality = None;
-                    }
-                    1 => {
-                        self.qpick = None;
-                        self.qauto_max = true;
-                        self.prefs.remembered_quality = Some(QualityPref::auto_max());
-                    }
-                    _ => {
-                        self.qauto_max = false;
-                        self.qpick = qs.get(f - 2).map(|q| q.1);
-                        self.prefs.remembered_quality = self.qpick.map(|h| QualityPref { height: h, fps: 0 });
-                    }
-                }
+                self.prefs.remembered_quality = match f {
+                    0 => None,
+                    1 => Some(QualityPref::auto_max()),
+                    _ => qs.get(f - 2).map(|q| QualityPref { height: q.1, fps: 0 }),
+                };
                 // bolli session.ts: the choice is remembered for the next streams (Settings forgets it).
                 let _ = self.prefs.save(&self.data_dir);
                 if let Some(c) = self.playing.clone() {
                     if c.kind == Kind::Stream {
-                        self.stalls.high_off = None;
-                        self.stalls.high_stay = false;
+                        self.stalls.reset_high();
                         player.proxy.set_max_height(self.effective_max_height());
-                        player.play(&c.id);
+                        player.restart_live();
                     } else {
                         let url = self.vod_url(player);
                         let at = player.position;
@@ -236,17 +223,12 @@ impl App {
             OvBtn::Full => OvLook::Text(tr("Watch Full Video").to_string()),
             OvBtn::Options => OvLook::Icon(Icon::Gear),
             OvBtn::Follow => OvLook::Text(if self.pl_follow.as_ref().is_some_and(|f| f.1) { tr("Unfollow") } else { tr("Follow") }.to_string()),
-            OvBtn::Quality => OvLook::Text(
-                if self.qauto_max {
-                    tr("Auto (max)").to_string()
-                } else if self.qpick.is_none() {
-                    tr("Auto").to_string()
-                } else if playing_q == "chunked" {
-                    format!("{}p", self.qpick.unwrap())
-                } else {
-                    playing_q.to_string()
-                },
-            ),
+            OvBtn::Quality => OvLook::Text(match self.prefs.remembered_quality {
+                None => tr("Auto").to_string(),
+                Some(q) if q.is_auto_max() => tr("Auto (max)").to_string(),
+                Some(q) if playing_q == "chunked" => format!("{}p", q.height),
+                Some(_) => playing_q.to_string(),
+            }),
             OvBtn::Chat => OvLook::Icon(if self.chat.is_some() { Icon::ChatOff } else { Icon::Chat }),
             OvBtn::Say => OvLook::Text(tr("Chat").to_string()),
         }
@@ -261,13 +243,12 @@ impl App {
     }
 
     /// Right-aligned layout of the overlay's buttons: `(button, x, width)` in visual left-to-right order.
-    fn ov_layout(&self, t: &mut Text, player: &Player, vr: f32) -> Vec<(OvBtn, f32, f32)> {
-        let (_, playing_q) = self.quality_list(player);
+    pub(super) fn ov_layout(&self, t: &mut Text, playing_q: &str, vr: f32) -> Vec<(OvBtn, f32, f32)> {
         let btns = self.ov_buttons();
         let mut bx = vr - 56.0;
         let mut out = Vec::with_capacity(btns.len());
         for b in btns.iter().rev() {
-            let bw = match self.ov_kind(*b, &playing_q) {
+            let bw = match self.ov_kind(*b, playing_q) {
                 OvLook::Icon(_) => 58.0,
                 OvLook::Text(label) => t.measure(&label, 24, Weight::Bold) + 56.0,
             };
@@ -279,18 +260,10 @@ impl App {
         out
     }
 
-    /// How wide the overlay's buttons are together.
-    pub(super) fn ov_buttons_w(&self, t: &mut Text, player: &Player) -> f32 {
-        let layout = self.ov_layout(t, player, W);
-        layout.first().map(|(_, x, _)| W - 56.0 - x + 16.0).unwrap_or(0.0)
-    }
-
-    /// The overlay's buttons, right-aligned at `y`, the focused one lit when `lit`; returns the row's left edge.
-    pub(super) fn draw_ov_buttons(&mut self, g: &mut Gfx, t: &mut Text, player: &Player, vr: f32, y: f32, lit: bool) -> f32 {
+    /// Draw the same measured layout used to position the title and avatar.
+    pub(super) fn draw_ov_buttons(&mut self, g: &mut Gfx, t: &mut Text, layout: Vec<(OvBtn, f32, f32)>, playing_q: &str, vr: f32, y: f32) {
         let acc = self.accent.cur;
-        let (_, playing_q) = self.quality_list(player);
-        let layout = self.ov_layout(t, player, vr);
-        let left = layout.first().map(|(_, x, _)| x - 16.0).unwrap_or(vr - 56.0);
+        let lit = self.pl_focus == PlFocus::Btn;
         for (b, bx, bw) in layout {
             self.hit(bx, y, bw, 58.0, Hit::Ov(b));
             let focused = lit && b == self.ov_btn && self.qmenu.is_none() && self.unf_box.is_none();
@@ -302,7 +275,7 @@ impl App {
                 theme::panel_color(g, bx, y, bw, 58.0, theme::RADIUS, theme::OVERLAY);
             }
             let fg = if focused { acc.fg } else { TEXT };
-            match self.ov_kind(b, &playing_q) {
+            match self.ov_kind(b, playing_q) {
                 OvLook::Icon(icon) => {
                     self.icons.draw(g, icon, bx + 14.0, y + 14.0, 30.0, fg);
                     if focused && !self.lg_plus() {
@@ -323,7 +296,6 @@ impl App {
                 self.q_x.set(bx);
             }
         }
-        left
     }
 
     /// The quality menu over its button (Auto, naming what plays, and each quality, best first, a dot on the choice)
@@ -333,7 +305,7 @@ impl App {
         if let Some(f) = self.qmenu {
             let (qs, playing_q) = self.quality_list(player);
             let mut items = vec![if playing_q == "Auto" { tr("Auto").to_string() } else { trf("Auto ({0})", &[&playing_q]) }];
-            if self.qpick.is_some() || self.qauto_max || playing_q == "chunked" || self.playing.as_ref().is_some_and(|c| c.kind != Kind::Stream) {
+            if self.prefs.remembered_quality.is_some() || playing_q == "chunked" || self.playing.as_ref().is_some_and(|c| c.kind != Kind::Stream) {
                 items[0] = tr("Auto").into();
             }
             items.push(tr("Auto (max)").into());
@@ -349,9 +321,9 @@ impl App {
                     g.rrect(mx + 8.0, y, mw - 16.0, rh, 12.0, acc.acc);
                 }
                 let picked = match i {
-                    0 => self.qpick.is_none() && !self.qauto_max,
-                    1 => self.qauto_max,
-                    _ => self.qpick == qs.get(i - 2).map(|q| q.1),
+                    0 => self.prefs.remembered_quality.is_none(),
+                    1 => self.auto_max(),
+                    _ => self.fixed_quality() == qs.get(i - 2).map(|q| q.1),
                 };
                 if picked {
                     g.circle(mx + 34.0, y + rh / 2.0, 6.0, if i == f { acc.fg } else { acc.acc });

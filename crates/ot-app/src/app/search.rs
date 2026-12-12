@@ -29,6 +29,10 @@ impl App {
         if term.is_empty() {
             return;
         }
+        if self.searching && self.results_for == term {
+            self.sfocus = SearchFocus::Results;
+            return;
+        }
         self.text = term.clone();
         self.recent.retain(|t| !t.eq_ignore_ascii_case(&term));
         self.recent.insert(0, term.clone());

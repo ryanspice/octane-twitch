@@ -500,6 +500,15 @@ pub const OVERLAY_START_MS: &[u32] = &[0, 100, 200, 300, 500, 1000, 2000, 3000, 
 /// going straight back in then resumes it without reloading (no fresh ad break).
 pub const PRESERVE_SECS: &[u32] = &[0, 15, 30, 60];
 
+/// How long a playing stream stays connected after Octane goes to the background, in seconds
+/// (Settings › Background Keep): within it the picture (and a live stream's proxy session) keeps
+/// running behind the other app; past it the connection is dropped in the background. `0` stops
+/// at once, as Octane always did.
+pub const BACKGROUND_KEEP_SECS: &[u32] = &[0, 30, 60, 120, 300];
+
+/// Default background keep-alive (see [`BACKGROUND_KEEP_SECS`]).
+pub const DEFAULT_BACKGROUND_KEEP_SECS: u32 = 120;
+
 /// All persisted user preferences for `octane-twitch` (`data/prefs.json`), with bolli-twitch's
 /// exact default values.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -568,11 +577,25 @@ pub struct Prefs {
     pub overlay_start_ms: u32,
     /// How long a left stream stays loaded after backing out, in seconds (0 = stop at once).
     pub preserve_secs: u32,
+    /// How long a playing stream stays connected while Octane is backgrounded, in seconds
+    /// (Settings › Background Keep; 0 = stop at once). Past it, the stream stops in the
+    /// background; coming back reloads the stream at once.
+    pub background_keep_secs: u32,
+    /// Return to the previous stream on startup (Settings › Resume Last Stream): when Octane
+    /// opens again, the stream that was playing when it last closed plays again — including
+    /// after an unexpected close.
+    pub resume_last_stream: bool,
     /// Reduced motion: the loading wordmark is drawn complete and still, without tracing.
     pub reduced_motion: bool,
     /// What the traced loading wordmark spells (Settings › Loading Word;
     /// default: the channel name, falling back to LOADING).
     pub loading_word: LoadingWord,
+    /// When a live stream ends, follow its outgoing raid or switch to the next live followed channel
+    /// automatically (Settings › Auto-Next on Stream End; default: `true`).
+    pub auto_next_on_end: bool,
+    /// Experimental: use the Magic Remote's Channel Up/Down buttons while watching to cycle through
+    /// live followed channels in Home order (Settings › Channel Switcher (Experimental); default: `false`).
+    pub channel_switcher: bool,
 
     // ---- Favorites ----
     pub favorites_live_row: bool,
@@ -622,8 +645,12 @@ impl Default for Prefs {
             minimal_view: MinimalView::ThemeDefault,
             overlay_start_ms: 5000,
             preserve_secs: 30,
+            background_keep_secs: DEFAULT_BACKGROUND_KEEP_SECS,
+            resume_last_stream: true,
             reduced_motion: false,
             loading_word: LoadingWord::Channel,
+            auto_next_on_end: true,
+            channel_switcher: false,
 
             favorites_live_row: true,
             favorites_all_row: true,
@@ -701,8 +728,12 @@ impl Prefs {
             field!(minimal_view);
             field!(overlay_start_ms);
             field!(preserve_secs);
+            field!(background_keep_secs);
+            field!(resume_last_stream);
             field!(reduced_motion);
             field!(loading_word);
+            field!(auto_next_on_end);
+            field!(channel_switcher);
             field!(favorites_live_row);
             field!(favorites_all_row);
             p
@@ -756,6 +787,9 @@ impl Prefs {
         }
         if !PRESERVE_SECS.contains(&self.preserve_secs) {
             self.preserve_secs = 30;
+        }
+        if !BACKGROUND_KEEP_SECS.contains(&self.background_keep_secs) {
+            self.background_keep_secs = DEFAULT_BACKGROUND_KEEP_SECS;
         }
         if let Some(b) = self.chat_box {
             if b.width < 200 || b.height < 100 {
@@ -942,6 +976,8 @@ mod tests {
         assert_eq!(TextBackgrounds::ThemeDefault.step(1), TextBackgrounds::On);
         assert_eq!(loaded.overlay_start_ms, 5000);
         assert_eq!(loaded.preserve_secs, 30);
+        assert_eq!(loaded.background_keep_secs, DEFAULT_BACKGROUND_KEEP_SECS);
+        assert!(loaded.resume_last_stream);
         assert_eq!(loaded.minimal_view, MinimalView::ThemeDefault);
         assert_eq!(MinimalView::ThemeDefault.step(1), MinimalView::On);
         assert_eq!(loaded.remembered_quality, Some(QualityPref::auto_max()));
@@ -984,6 +1020,57 @@ mod tests {
         let loaded = Prefs::load(&dir);
         assert_eq!(loaded.overlay_start_ms, 5000);
         assert_eq!(loaded.preserve_secs, 30);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn background_keep_and_resume_roundtrip_and_snap() {
+        let defaults = Prefs::default();
+        assert_eq!(defaults.background_keep_secs, DEFAULT_BACKGROUND_KEEP_SECS);
+        assert!(defaults.resume_last_stream);
+
+        let dir = temp_dir("background-keep");
+        let mut p = Prefs::default();
+        p.background_keep_secs = 300;
+        p.resume_last_stream = false;
+        p.save(&dir).unwrap();
+        let loaded = Prefs::load(&dir);
+        assert_eq!(loaded.background_keep_secs, 300);
+        assert!(!loaded.resume_last_stream);
+
+        // Listed values round-trip; unlisted ones snap to the default.
+        for secs in BACKGROUND_KEEP_SECS {
+            fs::write(Prefs::path(&dir), format!(r#"{{"background_keep_secs":{secs}}}"#)).unwrap();
+            assert_eq!(Prefs::load(&dir).background_keep_secs, *secs);
+        }
+        fs::write(Prefs::path(&dir), r#"{"background_keep_secs":45,"ads_notice":false}"#).unwrap();
+        let loaded = Prefs::load(&dir);
+        assert_eq!(loaded.background_keep_secs, DEFAULT_BACKGROUND_KEEP_SECS);
+        assert!(!loaded.ads_notice);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn auto_next_and_channel_switcher_defaults_and_roundtrip() {
+        let defaults = Prefs::default();
+        assert!(defaults.auto_next_on_end);
+        assert!(!defaults.channel_switcher);
+
+        let dir = temp_dir("auto-next");
+        let mut p = Prefs::default();
+        p.auto_next_on_end = false;
+        p.channel_switcher = true;
+        p.save(&dir).unwrap();
+        let loaded = Prefs::load(&dir);
+        assert!(!loaded.auto_next_on_end);
+        assert!(loaded.channel_switcher);
+
+        // Missing keys keep the defaults (an older prefs.json).
+        fs::write(Prefs::path(&dir), r#"{"ads_notice":false}"#).unwrap();
+        let loaded = Prefs::load(&dir);
+        assert!(loaded.auto_next_on_end);
+        assert!(!loaded.channel_switcher);
+        assert!(!loaded.ads_notice);
         let _ = fs::remove_dir_all(&dir);
     }
 

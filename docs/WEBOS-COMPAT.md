@@ -1,9 +1,22 @@
 # webOS compatibility
 
-Tested only on an **LG C5 with webOS 10.3** (32-bit ARM, rooted). Everything below about older versions comes from
-reading the binary and from what other native webOS apps ([Stremio Origin](https://github.com/stremio-origin/webos),
+The original project tested a rooted **LG C5 with webOS 10.3** (32-bit ARM). This fork also ran on a rooted
+**LG C3 reporting SDK 11.2.0**. Compatibility estimates for older versions come from reading the binary and
+from what other native webOS apps ([Stremio Origin](https://github.com/stremio-origin/webos),
 [ytnative](https://github.com/danzig666/ytnative), [plx-native](https://github.com/GLinnik21/plx-native),
-[Twitch AdFree](https://github.com/adamff-dev/twitch-adfree-webos)) document. It has not been checked on real TVs.
+[Twitch AdFree](https://github.com/adamff-dev/twitch-adfree-webos)) document. Older TVs remain untested.
+
+## Fork playback checks
+
+On the C3, the first 0.4.2 build with delayed replay loaded four Home rows and opened live 1080p60 video.
+During a real ad break it played the recording at 720p60 for about 89 seconds with live chat, then returned
+to 1080p60 automatically. The TV was muted during the check. Two later breaks triggered recording lookups
+without a replay starting. Availability varies with the recording and the session.
+
+The next 0.4.2 build adds a separate guest feed check and requires advancing video across distinct polls
+before a backup replaces replay. Its ARM core passed ten targeted checks on the C3. A simulated break
+on that TV confirmed two advancing segments from a public broadcast in 4.4 seconds. A full player check
+of this updated handoff during a natural break is still open.
 
 ## The binary
 

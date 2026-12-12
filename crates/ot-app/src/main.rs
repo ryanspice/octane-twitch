@@ -114,6 +114,8 @@ fn key_of(ev: &SdlEvent) -> Option<app::Key> {
         (261, _) | (_, 0x4000_0105) => app::Key::PlayPause,
         (451, _) | (286, _) | (_, 0x4000_011E) => app::Key::FastForward,
         (452, _) | (285, _) | (_, 0x4000_011D) => app::Key::Rewind,
+        (75, _) | (427, _) | (_, 0x4000_004B) | (_, 427) => app::Key::ChannelUp,
+        (78, _) | (428, _) | (_, 0x4000_004E) | (_, 428) => app::Key::ChannelDown,
         _ => return None,
     })
 }
@@ -143,7 +145,12 @@ fn pick_surface(w: i32, h: i32) -> (i32, i32) {
     }
 }
 
+fn splash_ready(elapsed: Duration, ready: bool, skip_ident_floor: bool) -> bool {
+    elapsed >= Duration::from_secs(8) || (ready && (skip_ident_floor || elapsed >= Duration::from_millis(1400)))
+}
+
 fn run() -> anyhow::Result<()> {
+    let started_at = Instant::now();
     let launch: serde_json::Value = std::env::args().nth(1).and_then(|a| serde_json::from_str(&a).ok()).unwrap_or_default();
     let params = launch.get("parameters").cloned().unwrap_or(launch.clone());
     log(&format!("start, params {params}"));
@@ -193,7 +200,7 @@ fn run() -> anyhow::Result<()> {
     let mut proxy = None;
     // 8089 belongs to LG's nn-proxy on this firmware; start clear of it.
     for port in 8090..8100 {
-        match ot_core::server::Proxy::start(ot_core::twitch::Twitch::new(cfg.clone(), None), port, 1080, std::sync::Arc::new(|m: &str| log(m))) {
+        match ot_core::server::Proxy::start_for_player(ot_core::twitch::Twitch::new(cfg.clone(), None), port, 1080, std::sync::Arc::new(|m: &str| log(m))) {
             Ok(p) => {
                 proxy = Some(p);
                 break;
@@ -263,7 +270,6 @@ fn run() -> anyhow::Result<()> {
     player.proxy.set_auth(token.clone());
     let catalog = catalog::Catalog::start(token.clone());
     let mut app = app::App::new(&catalog, &data, account, token);
-    app.apply_lang();
     if restore_failed {
         app.toast(ot_core::i18n::tr("Octane couldn't read your saved sign-in. You can sign in again in Settings."));
     }
@@ -364,6 +370,8 @@ fn run() -> anyhow::Result<()> {
                 "playpause" => Some(Step::Key(app::Key::PlayPause, 3)),
                 "ff" => Some(Step::Key(app::Key::FastForward, 3)),
                 "rew" => Some(Step::Key(app::Key::Rewind, 3)),
+                "chup" => Some(Step::Key(app::Key::ChannelUp, 3)),
+                "chdown" => Some(Step::Key(app::Key::ChannelDown, 3)),
                 "wait" => Some(Step::Wait),
                 _ => None,
             }
@@ -371,9 +379,16 @@ fn run() -> anyhow::Result<()> {
         .collect();
     #[cfg(feature = "test-hooks")]
     let mut next_key = Instant::now() + Duration::from_secs(8);
-    let t0 = Instant::now();
+    // {"shot":"name.png","shot_after_s":12}: dump the UI framebuffer to data/<name> once (test builds only).
+    #[cfg(feature = "test-hooks")]
+    let mut shot: Option<(String, Duration)> = params["shot"].as_str().filter(|s| !s.is_empty()).map(|s| {
+        let base = std::path::Path::new(s).file_name().unwrap_or_default().to_string_lossy().into_owned();
+        (base, Duration::from_secs_f64(params["shot_after_s"].as_f64().filter(|v| v.is_finite() && *v >= 0.0).unwrap_or(12.0)))
+    });
+    let ui_started_at = Instant::now();
     let mut last = Instant::now();
     let mut last_status = Instant::now();
+    let mut last_replay_issue = None;
     // Startup ident (ui/trace.rs): traced once at launch, held until the app is ready, then faded.
     let mut splash_fade: Option<Instant> = None;
     let (mut fps_n, mut fps_t, mut fps) = (0u32, Instant::now(), 0.0f32);
@@ -385,16 +400,19 @@ fn run() -> anyhow::Result<()> {
     let mut last_pointer_at: Option<Instant> = None;
     let mut motion = ot_core::pointer::PointerMotion::default();
     let mut visibility = Visibility::default();
+    let mut last_swap = Instant::now();
+    let mut idle_skips = 0u64;
     while !app.quit {
+        let mut invalidate = false;
         let mut ev = SdlEvent([0; 56]);
         while unsafe { SDL_PollEvent(&mut ev) } != 0 {
+            invalidate = true;
             if let Some(active) = visibility.update(&ev) {
                 if active {
                     player.return_to_foreground();
                     last = Instant::now();
                 } else {
-                    app.enter_background(&player);
-                    player.enter_background();
+                    app.enter_background(&mut player);
                     last_pointer_at = None;
                     motion = Default::default();
                     if !cursor_visible {
@@ -415,6 +433,8 @@ fn run() -> anyhow::Result<()> {
                             cursor_visible = false;
                         }
                         app.key_down(k, &mut player, &catalog);
+                    } else if app.channel_switcher_on() {
+                        log(&format!("key: unhandled sc={} sym={:#x}", ev.u32_at(20), ev.u32_at(24)));
                     }
                 }
                 SDL_KEYUP => {
@@ -492,14 +512,12 @@ fn run() -> anyhow::Result<()> {
             }
         }
         while let Ok(m) = catalog.rx.try_recv() {
+            invalidate = true;
             app.on_msg(m);
         }
         player.tick();
         let dt = last.elapsed().as_secs_f32().min(0.1);
         last = Instant::now();
-        if let Some(t) = app.proxy_auth.take() {
-            player.proxy.set_auth(t);
-        }
         app.tick(&mut player, &catalog, dt);
         if !app.can_hide_cursor() && !cursor_visible {
             unsafe { SDL_ShowCursor(SDL_ENABLE) };
@@ -510,16 +528,22 @@ fn run() -> anyhow::Result<()> {
         }
         images.pump(3);
 
-        let splash_el = t0.elapsed();
+        let splash_el = ui_started_at.elapsed();
         let splash_done = splash_fade.is_some_and(|t| t.elapsed() >= Duration::from_millis(450));
+        // Input, chat and media maintenance above keep their normal cadence.
+        // No vsync wait on a skipped swap, so yield for one frame ourselves.
+        if splash_done && !cfg!(feature = "test-hooks")
+            && reuse_clear_layer(invalidate, gfx.draw_calls, last_swap.elapsed()) && app.idle_video(&player) {
+            idle_skips += 1;
+            std::thread::sleep(Duration::from_millis(16));
+            continue;
+        }
         if splash_done {
             gfx.begin(app.clear());
             app.draw(&mut gfx, &mut text, &mut images, &player);
         } else {
-            if splash_fade.is_none()
-                && ((splash_el >= Duration::from_millis(1400) || app.reduced_motion()) && app.ready_for_splash_fade()
-                    || splash_el >= Duration::from_secs(8))
-            {
+            let direct_playback = app.startup_playback();
+            if splash_fade.is_none() && splash_ready(splash_el, direct_playback || app.ready_for_splash_fade(), direct_playback || app.reduced_motion()) {
                 splash_fade = Some(Instant::now());
             }
             let sa = match splash_fade {
@@ -530,8 +554,18 @@ fn run() -> anyhow::Result<()> {
             app.draw_splash(&mut gfx, splash_el, sa);
         }
         gfx.end();
+        #[cfg(feature = "test-hooks")]
+        if let Some((name, after)) = &shot {
+            if ui_started_at.elapsed() >= *after && script.is_empty() {
+                let p = app_dir().join("data").join(name);
+                let ok = gfx.grab_png(&p.to_string_lossy(), surf_w, surf_h);
+                log(&format!("shot {} -> {} ({})", name, p.display(), ok));
+                shot = None;
+            }
+        }
         text.end_frame();
         unsafe { SDL_GL_SwapWindow(win) };
+        last_swap = Instant::now();
 
         fps_n += 1;
         if fps_t.elapsed() >= Duration::from_secs(1) {
@@ -541,12 +575,25 @@ fn run() -> anyhow::Result<()> {
         }
         if last_status.elapsed() >= Duration::from_secs(1) {
             last_status = Instant::now();
+            let playback = player.proxy.playback_state();
+            if playback.replay_issue != last_replay_issue {
+                if let Some(issue) = playback.replay_issue {
+                    log(&format!("break: delayed replay unavailable ({issue})"));
+                }
+                last_replay_issue = playback.replay_issue;
+            }
             let st = serde_json::json!({
                 "version": env!("CARGO_PKG_VERSION"),
                 "debug": cfg!(feature = "debug-log"),
-                "t_s": t0.elapsed().as_secs(), "screen": app.screen_name(), "phase": format!("{:?}", player.phase),
+                "t_s": started_at.elapsed().as_secs(), "screen": app.screen_name(), "phase": format!("{:?}", player.phase),
                 "channel": player.login, "video": player.video, "first_frame_ms": player.first_frame_ms,
-                "buffering": player.buffering, "in_break": player.in_break(), "ui_fps": fps, "draw_calls": gfx.draw_calls,
+                "buffering": player.buffering, "in_break": playback.in_break, "ui_fps": fps, "draw_calls": gfx.draw_calls,
+                "idle_swaps_skipped": idle_skips,
+                "ads_fallback": false, "break_picture": player.break_picture(), "proxy_picture": playback.break_picture,
+                "break_vod": playback.replay, "break_vod_issue": playback.replay_issue, "replaying": player.replaying(),
+                "break_wait_s": player.break_wait_s(),
+                "break_advancing": playback.break_advancing, "playlist_seq": playback.progress.1,
+                "proxy_generation": playback.progress.0, "network_down": playback.network_down,
                 "surf_w": surf_w, "surf_h": surf_h, "scale": scale,
                 "rss_kb": rss_kb(), "pos": player.position, "dur": player.duration, "paused": player.paused,
                 "reloads": player.reloads, "seen_time": player.seen_time, "media_id": player.media_id_present(),
@@ -566,6 +613,18 @@ fn run() -> anyhow::Result<()> {
     std::thread::sleep(Duration::from_millis(300));
     unsafe { SDL_Quit() };
     Ok(())
+}
+
+fn reuse_clear_layer(invalidate: bool, draws: u32, elapsed: Duration) -> bool {
+    !invalidate && draws == 0 && elapsed < Duration::from_millis(200)
+}
+
+#[test]
+fn reuse_only_a_recent_empty_surface_until_the_next_event() {
+    assert!(reuse_clear_layer(false, 0, Duration::from_millis(16)));
+    assert!(!reuse_clear_layer(false, 1, Duration::from_millis(16)));
+    assert!(!reuse_clear_layer(true, 0, Duration::from_millis(16)));
+    assert!(!reuse_clear_layer(false, 0, Duration::from_millis(200)));
 }
 
 /// webOS 5+: the exported window the media pipeline renders into, covering the whole screen.
@@ -595,9 +654,32 @@ fn exported_window(surf_w: i32, surf_h: i32, scale: f32) -> Option<String> {
     }
 }
 
+// Constructing the full App and driving Player replies brings these imports into the
+// Windows test binary through Drop and screensaver dispatch. There is no TV bus or GL
+// context in these tests. Treat any attempt to actually use one as a test failure.
+#[cfg(all(test, windows))]
+mod host_imports {
+    use std::ffi::{c_char, c_int, c_uint, c_void};
+
+    #[export_name = "glDeleteFramebuffers"]
+    extern "C" fn delete_framebuffers(_: c_int, _: *const c_uint) {
+        unreachable!("host tests must not own a GL framebuffer")
+    }
+
+    #[export_name = "dlopen"]
+    extern "C" fn open_library(_: *const c_char, _: c_int) -> *mut c_void {
+        unreachable!("host tests must not load a TV library")
+    }
+
+    #[export_name = "dlsym"]
+    extern "C" fn load_symbol(_: *mut c_void, _: *const c_char) -> *mut c_void {
+        unreachable!("host tests must not resolve a TV symbol")
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::pick_surface;
+    use super::{pick_surface, splash_ready, Duration};
 
     /// The surface asked for: native up to 3840x2160, 1080p below that, never a zero size.
     #[test]
@@ -608,6 +690,15 @@ mod tests {
         assert_eq!(pick_surface(2560, 1440), (1920, 1080));
         assert_eq!(pick_surface(1280, 720), (1280, 720));
         assert_eq!(pick_surface(0, 0), (1920, 1080));
+    }
+
+    #[test]
+    fn animation_floor_can_be_skipped_but_an_unready_browse_still_waits() {
+        assert!(!splash_ready(Duration::from_millis(1399), true, false));
+        assert!(splash_ready(Duration::from_millis(1400), true, false));
+        assert!(splash_ready(Duration::ZERO, true, true));
+        assert!(!splash_ready(Duration::from_secs(7), false, true));
+        assert!(splash_ready(Duration::from_secs(8), false, false));
     }
 }
 

@@ -2,6 +2,57 @@
 //! category, a channel, sign-in and profile.
 
 use super::*;
+use std::borrow::Cow;
+
+/// Conservative range for a uniformly spaced shelf. Keep a neighbour on
+/// each side for fractional scroll and retain the exact draw/hit tests below.
+fn shelf_range(origin: f32, step: f32, lo: f32, hi: f32, count: usize) -> std::ops::Range<usize> {
+    let first = ((lo - origin) / step).floor() as usize;
+    let end = ((hi - origin) / step).ceil() as usize;
+    first.saturating_sub(1).min(count)..end.saturating_add(1).min(count)
+}
+
+#[test]
+fn shelf_iteration_stays_bounded_at_both_ends_and_during_scroll() {
+    for count in [0usize, 1, 100, 10_000] {
+        for offset in [0.0, 3.5, 1400.1, 1_400_000.75, 3_799_000.0] {
+            let origin = 90.0 - offset;
+            let range = shelf_range(origin, 380.0, -400.0, 1960.0, count);
+            assert!(range.len() <= 10);
+            let visible = |i: &usize| (-400.0..=1960.0).contains(&(origin + *i as f32 * 380.0));
+            assert!(range.filter(visible).eq((0..count).filter(visible)));
+        }
+    }
+}
+
+pub(super) struct HeroArtwork {
+    kind: Kind,
+    source: String,
+    url: String,
+}
+
+impl HeroArtwork {
+    fn new(kind: Kind, source: String) -> Self {
+        let url = match kind {
+            Kind::Stream => source.replace("440x248", "1280x720"),
+            Kind::Video | Kind::Clip => ot_core::vod::sized(&source, 1280, 720),
+            _ => source.clone(),
+        };
+        Self { kind, source, url }
+    }
+
+    fn matches(&self, kind: &Kind, source: &str) -> bool {
+        &self.kind == kind && self.source == source
+    }
+}
+
+type ArtUrls<'a> = (Option<(&'a Kind, Cow<'a, str>)>, Option<Cow<'a, str>>);
+
+fn card_art(card: &Card) -> ArtUrls<'_> {
+    let image = Cow::Borrowed(card.image.as_str());
+    let hero = (!matches!(card.kind, Kind::Channel | Kind::Fav)).then(|| (&card.kind, image.clone()));
+    (hero, Some(image))
+}
 
 /// LG Minimal + back affordance: a bare accent arrow at the top-left, no panel and no text
 /// (like the player's Go Back there).
@@ -11,15 +62,7 @@ fn draw_back_arrow(icons: &mut Icons, g: &mut Gfx, col: Color) {
 
 impl App {
     /// Determines the active artwork URL for dynamic palette & hero backdrop on the current screen.
-    pub(super) fn active_art(&self) -> (Option<String>, Option<String>) {
-        let card_art = |c: &Card| -> (Option<String>, Option<String>) {
-            match c.kind {
-                Kind::Stream => (Some(c.image.replace("440x248", "1280x720")), Some(c.image.clone())),
-                Kind::Category => (Some(c.image.clone()), Some(c.image.clone())),
-                Kind::Channel | Kind::Fav => (None, Some(c.image.clone())),
-                Kind::Video | Kind::Clip => (Some(ot_core::vod::sized(&c.image, 1280, 720)), Some(c.image.clone())),
-            }
-        };
+    fn active_art(&self) -> ArtUrls<'_> {
         match self.screen {
             Screen::Home => self.home.focused().map(card_art).unwrap_or((None, None)),
             Screen::Following => self.following.focused().map(card_art).unwrap_or((None, None)),
@@ -32,10 +75,10 @@ impl App {
             Screen::Channel => {
                 if let Some(ch) = &self.channel {
                     if let Some(s) = &ch.live {
-                        let card = catalog::stream_card(s);
-                        return card_art(&card);
+                        let url = catalog::stream_thumbnail(&s.login);
+                        return (Some((&Kind::Stream, Cow::Owned(url.clone()))), Some(Cow::Owned(url)));
                     }
-                    return (None, Some(ch.avatar.clone()));
+                    return (None, Some(Cow::Borrowed(&ch.avatar)));
                 }
                 (None, None)
             }
@@ -57,30 +100,35 @@ impl App {
         if matches!(self.screen, Screen::Player | Screen::Qr | Screen::NotInterested | Screen::ChatSettings) {
             return;
         }
-        let (hero_url, pal_url) = self.active_art();
-        // 1. Update dynamic cover-art accent (Settings' fixed one is held above, players included).
-        if fixed > 0 {
-            // (fixed: the artwork's colours are not looked at)
-        } else if let Some(pu) = &pal_url {
-            let _ = img.get(pu);
-            if let Some(pal) = img.palette(pu) {
-                if let Some(acc) = Accent::from_palette(pal) {
-                    self.accent.set_target(acc);
-                }
+        let (hero, palette) = self.active_art();
+        let accent = if fixed > 0 {
+            None
+        } else if let Some(url) = palette {
+            let _ = img.get(&url);
+            img.palette(&url).and_then(Accent::from_palette)
+        } else {
+            matches!(self.screen, Screen::SignIn | Screen::Profile | Screen::Search).then(Accent::base)
+        };
+        match hero {
+            Some((kind, source)) if self.bg_request.as_ref().is_none_or(|art| !art.matches(kind, &source)) => {
+                self.bg_request = Some(HeroArtwork::new(kind.clone(), source.into_owned()));
             }
-        } else if matches!(self.screen, Screen::SignIn | Screen::Profile | Screen::Search) {
-            self.accent.set_target(Accent::base());
+            None => self.bg_request = None,
+            _ => {}
+        }
+        if let Some(accent) = accent {
+            self.accent.set_target(accent);
         }
 
         // Smooth hero backdrop crossfade (never snap to black while loading the next image).
-        let want_bg = hero_url.unwrap_or_default();
+        let want_bg = self.bg_request.as_ref().map_or("", |art| art.url.as_str());
         if want_bg != self.bg_cur {
             if want_bg.is_empty() {
                 self.bg_cur.clear();
                 self.bg_prev.clear();
                 self.bg_fade = 1.0;
-            } else if img.get(&want_bg).is_some() {
-                self.bg_prev = std::mem::replace(&mut self.bg_cur, want_bg);
+            } else if img.get(want_bg).is_some() {
+                self.bg_prev = std::mem::replace(&mut self.bg_cur, want_bg.to_owned());
                 self.bg_fade = 0.0;
             }
         }
@@ -354,7 +402,8 @@ impl App {
             3
         };
         g.clip_push(0.0, clip_top, W, H - clip_top);
-        for (ri, r) in rows.rows.iter().enumerate() {
+        for ri in shelf_range(row_y - rows.scroll, ROW_STEP, clip_top - 320.0, H + 40.0, rows.rows.len()) {
+            let r = &rows.rows[ri];
             let y = row_y + ri as f32 * ROW_STEP - rows.scroll;
             if y < clip_top - 320.0 || y > H + 40.0 {
                 continue;
@@ -400,7 +449,8 @@ impl App {
             let col = rows.col[ri];
             let (w, h) = r.cards.first().map(Self::card_size).unwrap_or((STREAM_W, STREAM_H));
             let shift = rows.col_scroll.get(ri).copied().unwrap_or(0.0);
-            for (ci, c) in r.cards.iter().enumerate() {
+            for ci in shelf_range(LEFT - shift, w + GAP, -40.0 - w, W + 40.0, r.cards.len()) {
+                let c = &r.cards[ci];
                 let x = LEFT + ci as f32 * (w + GAP) - shift;
                 if x > W + 40.0 || x + w < -40.0 {
                     continue;

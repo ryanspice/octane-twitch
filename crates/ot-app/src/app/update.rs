@@ -33,6 +33,8 @@ pub(super) struct Upd {
     hb: Option<bool>,
     pub(super) installing: bool,
     pub(super) progress: Option<f32>,
+    /// When the install started or last reported progress (a stall with no reply fails the prompt).
+    install_at: Option<Instant>,
     /// What's new: the points, the first one in view, and the screen it covers.
     pub(super) news: Vec<String>,
     pub(super) news_top: usize,
@@ -151,6 +153,24 @@ impl App {
 
     /// The Homebrew Channel's replies (its configuration, an install's steps), as the player hands them on.
     pub(super) fn update_tick(&mut self, player: &mut Player) {
+        // An install whose service stops reporting must not sit on its button-less prompt
+        // forever: after 90 s without progress, fail it like any other refused install.
+        if self.upd.installing && self.upd.install_at.is_some_and(|t| t.elapsed() >= Duration::from_secs(90)) {
+            self.upd.installing = false;
+            self.upd.install_at = None;
+            self.upd.progress = None;
+            crate::log("update: install stalled (no progress for 90 s)");
+            self.prompt = Prompt {
+                title: tr("Update failed").into(),
+                lines: vec![
+                    (tr("The install seems to have stalled.").into(), false),
+                    (tr("Nothing was changed; the version you have keeps working.").into(), false),
+                ],
+                buttons: vec![(tr("OK").into(), Act::ToSettings)],
+                focus: 0,
+                no_art: true,
+            };
+        }
         for (tag, payload) in std::mem::take(&mut player.hb_replies) {
             let v: serde_json::Value = serde_json::from_str(&payload).unwrap_or_default();
             if tag == crate::player::TAG_LOCALE {
@@ -191,9 +211,11 @@ impl App {
             } else if v["finished"].as_bool() == Some(true) {
                 // (the installer closes the app before this, as a rule)
                 self.upd.installing = false;
+                self.upd.install_at = None;
                 self.upd.progress = Some(1.0);
                 self.prompt.lines = vec![(tr("Installed. Open Octane for Twitch again from your TV's apps.").into(), false)];
             } else if let Some(s) = v["statusText"].as_str() {
+                self.upd.install_at = Some(Instant::now());
                 if let Some(p) = v["progress"].as_f64() {
                     self.upd.progress = Some((p as f32 / 100.0).clamp(0.0, 1.0));
                 } else if s.starts_with("Verifying") || s.starts_with("Installing") {
@@ -207,6 +229,7 @@ impl App {
     /// Back on an install's steps (one that stalls): Settings again; the Homebrew Channel may still finish it.
     pub(super) fn leave_install(&mut self) {
         self.upd.installing = false;
+        self.upd.install_at = None;
         self.upd.progress = None;
         self.screen = Screen::Settings;
     }
@@ -218,7 +241,7 @@ impl App {
                 let v = rel.version.clone();
                 self.show_prompt(
                     &trf("Update to version {0}?", &[&v]),
-                    tr("It downloads from GitHub and installs through the Homebrew Channel. The app closes while it installs: open it again from your TV's apps."),
+                    tr("Installing the original Octane release replaces this fork. Reopen Octane from your TV's apps when installation finishes."),
                     vec![(tr("Not now").into(), Act::ToSettings), (tr("Update").into(), Act::Update)],
                 );
                 self.prompt.no_art = true;
@@ -231,12 +254,15 @@ impl App {
     pub(super) fn install_update(&mut self, player: &mut Player) {
         let Some(rel) = self.upd.latest.clone() else { return };
         player.stop();
+        // The preserved stream cannot resume after the app restarts into the new version.
+        self.preserved = None;
         let _ = self.prefs.save(&self.data_dir);
         let p = serde_json::json!({ "id": APP_ID, "ipkUrl": rel.ipk_url, "ipkHash": rel.sha256, "subscribe": true }).to_string();
         crate::log(&format!("update: installing {}", rel.version));
         match Luna::helper_call(&format!("{HB}install"), &p, crate::player::TAG_UPDATE, true) {
             Ok(()) => {
                 self.upd.installing = true;
+                self.upd.install_at = Some(Instant::now());
                 self.upd.progress = Some(0.0);
                 self.enter_prompt(Prompt {
                     title: trf("Updating to version {0}", &[&rel.version]),

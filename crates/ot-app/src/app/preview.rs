@@ -64,7 +64,7 @@ impl App {
         let c = self.focused_card().filter(|c| c.kind == Kind::Video)?;
         let row = self.fav_rows.rows.get(self.fav_rows.row)?;
         // (rested: what OK opens was asked ahead)
-        let rested = self.rest.2 && self.rest.0 == format!("{:?}:{}:{:?}", self.screen, c.id, c.kind);
+        let rested = self.rest.2 && self.rest.0 == Some((self.screen, c.id.clone(), c.kind.clone()));
         (is_grid(&row.title) && rested).then(|| (c.id.clone(), false))
     }
 
@@ -99,12 +99,14 @@ impl App {
             _ => false,
         };
         if !same {
-            self.preserved = None;
+            self.discard_preserved(player);
             if self.preview.take().is_some_and(|p| p.started) {
                 player.stop();
             }
             if let Some((key, live)) = want {
                 if live {
+                    self.stalls.reset_high();
+                    player.proxy.set_max_height(self.effective_max_height());
                     player.play(&key);
                 } else {
                     self.vod_rec = false;
@@ -160,7 +162,7 @@ impl App {
         // quality, or the best, itself.
         let url = if !hls {
             url.to_string()
-        } else if self.qpick.is_some() || self.vod_rec {
+        } else if self.fixed_quality().is_some() || self.vod_rec {
             self.vod_url(player)
         } else {
             self.vod_q.first().map(|q| q.2.clone()).unwrap_or_else(|| url.to_string())
@@ -219,10 +221,7 @@ impl App {
         self.playing_kind_live = p.live;
         let login = if card.login.is_empty() { card.id.clone() } else { card.login.clone() };
         if p.live {
-            if self.stalls.high_off.take().is_some() || self.stalls.high_stay {
-                self.stalls.high_stay = false;
-                player.proxy.set_max_height(self.effective_max_height());
-            }
+            self.stalls.wd.reset_for_channel();
             self.rewind_open(&login, catalog);
         }
         self.ask_follow(&login, catalog);
@@ -241,6 +240,7 @@ impl App {
         }
         self.play_ready = None;
         self.preview = None;
+        self.record_last_stream(&card);
         self.playing = Some(card);
         self.screen = Screen::Player;
         self.start_overlay();
@@ -264,6 +264,8 @@ impl App {
             Kind::Video if page_live.is_none() && self.ch_latest.as_ref().is_some_and(|v| v.id == c.id) => (c.id.clone(), false),
             _ => return false,
         };
+        // Back in the box is leaving the full player: the next launch starts on the Start Page.
+        self.clear_last_stream();
         crate::log(&format!("preview: {key} given back"));
         self.preview = Some(Preview { key, live, started: true, master: self.vod_master.clone(), muted: self.muted.clone(), ready: None, variants: self.vod_q.clone() });
         true

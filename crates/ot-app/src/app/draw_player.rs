@@ -2,6 +2,10 @@
 
 use super::*;
 
+// Channel thumbnails are snapshots. Reuse the same cache entry and keep the
+// last successful image on screen while the worker checks for a new one.
+const BREAK_PREVIEW_INTERVAL: Duration = Duration::from_secs(5);
+
 impl App {
     /// The word the buffering trace spells: the channel's name when Settings › Loading Word says
     /// so and a login is known, else LOADING. A video/clip's `id` is its video id/slug (never the
@@ -26,7 +30,9 @@ impl App {
         let acc = self.accent.cur;
         let chat = self.chat.is_some();
         // The picture's place as the live chat settings leave it (beside the chat, or the screen), black around it.
-        let v = self.video_rect();
+        let look = chat.then(|| self.chat_look());
+        let v = self.video_rect_for(look.as_ref());
+        let picture = self.break_picture(player);
         let (vx, vy, vw, vh) = (v.x, v.y, v.w, v.h);
         if chat {
             g.rect(0.0, 0.0, W, vy, rgba(0, 0, 0, 255));
@@ -37,7 +43,10 @@ impl App {
         // Buffering: the last decoded frame stays on the plane; after a short delay the traced
         // wordmark (ui/trace.rs — the channel's name by default, Settings › Loading Word) fades
         // in over it, and fades straight out on resume.
-        if player.phase == Phase::Loading {
+        if picture == BreakPicture::Waiting {
+            self.loading_since = None;
+            self.loading_fade = None;
+        } else if player.phase == Phase::Loading {
             if self.loading_since.is_none() {
                 self.loading_since = Some(Instant::now());
                 self.loading_fade = None;
@@ -45,7 +54,20 @@ impl App {
         } else if let Some(t0) = self.loading_since.take() {
             self.loading_fade = Some((Instant::now(), t0.elapsed().saturating_sub(Duration::from_millis(250))));
         }
-        if player.phase == Phase::Loading {
+        if picture == BreakPicture::Waiting {
+            self.draw_break_preview(g, t, img, player, v);
+        } else if picture == BreakPicture::Small {
+            // The video is on the TV's separate plane. Leave a transparent
+            // window for it and keep all four surrounding areas opaque.
+            let p = Self::small_video(v);
+            let (right, bottom) = (p.x + p.w, p.y + p.h);
+            g.rect(vx, vy, vw, p.y - vy, BG);
+            g.rect(vx, bottom, vw, vy + vh - bottom, BG);
+            g.rect(vx, p.y, p.x - vx, p.h, BG);
+            g.rect(right, p.y, vx + vw - right, p.h, BG);
+            g.ring_out(p.x, p.y, p.w, p.h, 0.0, 2.0, theme::BORDER);
+            t.draw_centered(g, tr("Live preview"), p.x + p.w * 0.5, bottom + 22.0, 25, Weight::Bold, TEXT);
+        } else if player.phase == Phase::Loading {
             if let Some(t0) = self.loading_since {
                 let el = t0.elapsed();
                 if el.as_millis() >= 250 {
@@ -80,11 +102,10 @@ impl App {
             }
         }
         // The chat over everything of the picture (beside it, or over it as Settings says).
-        let mut look = self.chat_look();
-        if look.over && Instant::now() < self.overlay_until {
-            look.layout.place = crate::chatlayout::lifted(look.layout.place);
-        }
-        if let Some(ch) = self.chat.as_mut() {
+        if let (Some(ch), Some(mut look)) = (self.chat.as_mut(), look) {
+            if look.over && Instant::now() < self.overlay_until {
+                look.layout.place = crate::chatlayout::lifted(look.layout.place);
+            }
             ch.draw(g, t, img, &look);
         }
         let vr = vx + vw;
@@ -120,8 +141,11 @@ impl App {
             }
             t.draw_centered(g, &clock, vr - 56.0 - cw / 2.0, 50.0, 26, Weight::Bold, TEXT);
 
+            let quality = self.playing_quality(player);
+            let buttons = self.ov_layout(t, &quality, vr);
+            let left = buttons.first().map(|(_, x, _)| x - 16.0).unwrap_or(vr - 56.0);
             if c.kind == Kind::Video || c.kind == Kind::Clip {
-                let left = self.draw_ov_buttons(g, t, player, vr, H - 254.0, self.pl_focus == PlFocus::Btn);
+                self.draw_ov_buttons(g, t, buttons, &quality, vr, H - 254.0);
                 self.draw_pl_avatar(g, t, img, LEFT, H - 262.0, 104.0, false);
                 self.draw_track(g, t, &c, player, vr, left - LEFT - 32.0 - 128.0);
                 self.draw_ov_menus(g, t, player, vr, H - 274.0);
@@ -134,10 +158,10 @@ impl App {
             // "game | uptime | viewers", the buttons beside, and the track (its uptime, the knob at live) under them.
             let y = H - 250.0;
             // (beside the chat, five buttons leave the title no room: they go up over the avatar)
-            let up_row = vr - 56.0 - self.ov_buttons_w(t, player) - LEFT - 128.0 - 32.0 < 640.0;
+            let up_row = left - LEFT - 128.0 - 32.0 < 640.0;
             let btn_y = if up_row { H - 350.0 } else { H - 254.0 };
-            let left = if self.compose.is_none() { self.draw_ov_buttons(g, t, player, vr, btn_y, self.pl_focus == PlFocus::Btn) } else { vr - 56.0 };
-            let left = if up_row { vr - 56.0 } else { left };
+            if self.compose.is_none() { self.draw_ov_buttons(g, t, buttons, &quality, vr, btn_y); }
+            let left = if up_row || self.compose.is_some() { vr - 56.0 } else { left };
             self.draw_pl_avatar(g, t, img, LEFT, H - 262.0, 104.0, true);
             let tx = LEFT + 128.0;
             let text_w = (left - LEFT - 32.0 - 128.0).min(1500.0);
@@ -210,7 +234,13 @@ impl App {
             t.draw_centered(g, hint, hx + hw / 2.0, by + 19.0, 20, Weight::Bold, acc.fg);
             self.hit(bx, by, bw, bh, Hit::SkipMuted);
         }
-        if player.in_break() {
+        if picture == BreakPicture::Replay {
+            let label = if chat { tr("Delayed replay · Chat is live") } else { tr("Delayed replay") };
+            let width = t.measure(label, 22, Weight::Bold) + 40.0;
+            let (x, y) = (vr - width - 40.0, vy + vh - 84.0);
+            g.rrect(x, y, width, 46.0, theme::RADIUS, rgba(0, 0, 0, 208));
+            t.draw_centered(g, label, x + width * 0.5, y + 10.0, 22, Weight::Bold, TEXT);
+        } else if matches!(picture, BreakPicture::Small | BreakPicture::Backup) {
             if self.lg_plus() {
                 t.draw_centered(g, tr("Ad-free"), vr - 250.0 + 97.0, H - 83.0, 22, Weight::Bold, acc.acc);
             } else {
@@ -218,6 +248,34 @@ impl App {
                 t.draw_centered(g, tr("Ad-free"), vr - 250.0 + 97.0, H - 83.0, 22, Weight::Bold, acc.fg);
             }
         }
+    }
+
+    /// Leave the last clean frame on the decoder plane. Before the first frame
+    /// there is no video to preserve, so center the thumbnail on a dark field.
+    fn draw_break_preview(&self, g: &mut Gfx, t: &mut Text, img: &mut Images, player: &Player, v: Rect) {
+        let has_frame = player.phase == Phase::Playing && player.media_id_present() && player.played_once;
+        let preview = img.get_refreshing(&player.preview_url, BREAK_PREVIEW_INTERVAL);
+        let elapsed = player.break_wait_s().unwrap_or(0);
+        let caption = format!("{}  ·  {}:{:02}", tr("Ad break"), elapsed / 60, elapsed % 60);
+        let w = (v.w * 0.46).min(if has_frame { 512.0 } else { 640.0 }).min(v.h * 0.8);
+        let h = if preview.is_some() { w * 9.0 / 16.0 } else { 0.0 };
+        let x = if has_frame { v.x + v.w - w - 44.0 } else { v.x + (v.w - w) / 2.0 };
+        let y = if has_frame { v.y + (v.h * 0.16).min(138.0) } else { v.y + (v.h - h - 96.0) * 0.5 };
+        if !has_frame {
+            g.rect(v.x, v.y, v.w, v.h, BG);
+        }
+        g.rrect(x - 6.0, y - 6.0, w + 12.0, h + 102.0, 12.0, rgba(14, 14, 20, 245));
+        if let Some(tex) = preview {
+            g.image(tex, x, y, w, h, 7.0, 0xffff_ffff);
+            let tag = tr("Channel preview");
+            let tw = t.measure(tag, 19, Weight::Bold);
+            g.rrect(x + 10.0, y + 10.0, tw + 24.0, 34.0, 6.0, rgba(10, 10, 16, 219));
+            t.draw(g, tag, x + 22.0, y + 15.0, 19, Weight::Bold, TEXT);
+        }
+        let label = t.fit(&caption, 27, Weight::Bold, w - 30.0);
+        t.draw_centered(g, &label, x + w * 0.5, y + h + 10.0, 27, Weight::Bold, TEXT);
+        let hint = t.fit(tr("Live video resumes automatically"), 21, Weight::Regular, w - 24.0);
+        t.draw_centered(g, &hint, x + w * 0.5, y + h + 50.0, 21, Weight::Regular, rgba(213, 213, 223, 255));
     }
 
     /// The channel's round picture on the player, lit while focused (LIVE under it on a live stream).

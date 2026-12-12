@@ -41,10 +41,10 @@ pub type DebugFn = Arc<dyn Fn() -> String + Send + Sync>;
 
 pub struct State {
     pub session: Option<LiveSession>,
-    pub playlist: String,
+    pub playlist: Arc<str>,
     pub playlist_seq: u64,
     pub last_publish: Option<Instant>,
-    pub last_status: Option<serde_json::Value>,
+    pub last_status: Option<Arc<serde_json::Value>>,
     pub requests: u64,
     pub started: Instant,
     /// Channel to switch to (taken by the refresher).
@@ -60,12 +60,21 @@ pub struct State {
     pub error: Option<String>,
     /// Whether the published timeline is in a break (kept here: the session is lent to the refresher).
     pub in_break: bool,
-    /// Published ads-fallback flag (same lifetime rationale as in_break).
-    pub ads_fallback: bool,
+    break_picture: BreakPicture,
+    last_ad_at: Option<Instant>,
+    // Reuse the proxy's HTTP pools and device ID. Attach the current account
+    // only to a worker's private copy when the attempt actually starts.
+    replay_client: Option<Twitch>,
+    replay: Option<Replay>,
     /// The session's codec family flipped on re-resolve (app must restart).
     pub codec_flipped: bool,
-    /// The channel is not live (usher: "Can not find channel", or no token): the app moves on.
+    /// The channel is not live (confirmed offline evidence, see offline_evidence): the app moves on.
     pub offline: bool,
+    /// Unconfirmed offline evidence since the last successful refresh (reset on success/switch).
+    pub offline_streak: u32,
+    /// The last refresh failed with a network-class error: the proxy is silent because the
+    /// network is down, not because the stream ended (the watchdog must not read Ended).
+    pub network_down: bool,
     pub breaks: u64,
     /// Bumped by stop/switch: a session lent to the refresher before it is not published again.
     epoch: u64,
@@ -83,9 +92,14 @@ pub struct State {
     /// A past broadcast's media playlist served at /vod.m3u8 with an end added (live rewind: the broadcast's
     /// recording, which has none while it records), and whether the last one served still recorded.
     vod: String,
+    /// Bumped for each player load, including a reload of the same source.
+    vod_epoch: u64,
     /// Cached transform of `vod` (body + recording flag), fetched at most
     /// once per VOD_CACHE_TTL so repeated TV polls don't re-download.
-    vod_cache: Option<(Instant, String, bool)>,
+    vod_cache: Option<(Instant, Arc<str>)>,
+    /// Each selection owns a separate miss lock. Slow fetches never block
+    /// live playback or the first request for a newly selected recording.
+    vod_fetch: Arc<Mutex<()>>,
     /// Per-boot token required on /status and /debug/* (the TV player
     /// cannot send headers, so it stays on the URL-token playlist paths).
     pub api_token: String,
@@ -100,6 +114,74 @@ pub struct State {
     pool_login: String,
 }
 
+/// What the last clean publication can supply during a commercial break.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BreakPicture {
+    #[default]
+    Off,
+    Backup,
+    Small,
+    Waiting,
+    /// A temporary recording is on the decoder. The live proxy keeps polling.
+    Replay,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReplayStatus {
+    Idle,
+    Checking,
+    Ready,
+    Unavailable,
+}
+
+/// Each attempt has a separate, expiring loopback address. Never
+/// share the normal VOD cache or overwrite the active live playlist.
+struct Replay {
+    key: String,
+    /// Number of consecutive advancing live publications, not segments.
+    live_polls: u8,
+    issue: Option<&'static str>,
+    status: ReplayStatus,
+    body: Option<Arc<str>>,
+    edge: Option<(u64, Instant)>,
+}
+
+impl Replay {
+    fn disable(&mut self, issue: &'static str) {
+        self.body = None;
+        self.issue = Some(issue);
+        self.status = ReplayStatus::Unavailable;
+    }
+
+    fn publish(&mut self, w: crate::break_vod::Window, now: Instant) {
+        if self.edge.is_none_or(|(seq, _)| w.last > seq) {
+            self.edge = Some((w.last, now));
+            self.body = Some(w.text.into());
+            self.status = ReplayStatus::Ready;
+        } else if self.edge.is_some_and(|(_, at)| now.duration_since(at) >= Duration::from_secs(25)) {
+            self.disable("stale_recording");
+        }
+    }
+}
+
+/// The watchdog's per-tick snapshot of the proxy (see `Proxy::playback_state`).
+pub struct PlaybackState {
+    pub replay: ReplayStatus,
+    pub replay_issue: Option<&'static str>,
+    pub network_down: bool,
+    pub progress: (u64, u64),
+    pub break_picture: BreakPicture,
+    /// Fresh ad-only polls are a live broadcast, even without playable media.
+    pub break_advancing: bool,
+    pub in_break: bool,
+    pub high: bool,
+    pub codec_flipped: bool,
+    pub offline: bool,
+    pub error: Option<String>,
+}
+
 #[derive(Clone)]
 pub struct Proxy {
     pub state: Arc<Mutex<State>>,
@@ -112,7 +194,7 @@ impl State {
     fn new(max_height: u32) -> Self {
         Self {
             session: None,
-            playlist: String::new(),
+            playlist: Arc::from(""),
             playlist_seq: 0,
             last_publish: None,
             last_status: None,
@@ -126,9 +208,14 @@ impl State {
             allow_repeats: false,
             error: None,
             in_break: false,
-            ads_fallback: false,
+            break_picture: BreakPicture::Off,
+            last_ad_at: None,
+            replay_client: None,
+            replay: None,
             codec_flipped: false,
             offline: false,
+            offline_streak: 0,
+            network_down: false,
             breaks: 0,
             epoch: 0,
             max_height,
@@ -138,7 +225,9 @@ impl State {
             high: false,
             auth: None,
             vod: String::new(),
+            vod_epoch: 0,
             vod_cache: None,
+            vod_fetch: Arc::new(Mutex::new(())),
             api_token: random_token_hex(),
             vod_recording: false,
             debug_log: None,
@@ -150,17 +239,26 @@ impl State {
 
     /// Discard all published state for the old live channel, even if the next lookup fails.
     fn reset_live(&mut self, want: Option<String>) {
+        // Only an immediate restart of the same channel can reuse its signed backup URLs.
+        if !want.as_ref().is_some_and(|login| login.eq_ignore_ascii_case(&self.pool_login)) {
+            self.pool_login.clear();
+            self.backup_pool.clear();
+        }
         self.epoch += 1;
         self.want = want;
         self.session = None;
-        self.playlist.clear();
+        self.playlist = Arc::from("");
         self.playlist_seq = 0;
         self.last_publish = None;
         self.last_status = None;
         self.offline = false;
+        self.offline_streak = 0;
+        self.network_down = false;
         self.error = None;
         self.in_break = false;
-        self.ads_fallback = false;
+        self.break_picture = BreakPicture::Off;
+        self.last_ad_at = None;
+        self.replay = None;
         self.codec_flipped = false;
         self.breaks = 0;
         self.qualities.clear();
@@ -168,20 +266,122 @@ impl State {
         self.inf.clear();
         self.high = false;
     }
+
+    /// Publish a terminal account refusal only for the session and credential that produced it.
+    fn reject_expired_auth(&mut self, epoch: u64, auth: Option<&str>) -> bool {
+        if self.epoch != epoch || self.want.is_some() || self.auth.as_deref() != auth {
+            return false;
+        }
+        self.offline = false;
+        self.offline_streak = 0;
+        self.network_down = false;
+        self.error = Some(crate::gate::ACCOUNT_AUTH_EXPIRED.into());
+        true
+    }
+
+    fn publish_playlist(&mut self, seq: u64, playlist: Arc<str>) {
+        if let Some(r) = self.replay.as_mut().filter(|_| seq > self.playlist_seq) {
+            // A newly joined feed can send three buffered segments at once.
+            // Require another advancing poll before leaving a moving replay.
+            r.live_polls = if self.last_publish.is_some_and(|t| t.elapsed() < Duration::from_secs(4)) {
+                r.live_polls.saturating_add(1)
+            } else {
+                1
+            };
+        }
+        if self.playlist.is_empty() {
+            self.generation += 1;
+        }
+        self.playlist = playlist;
+        self.playlist_seq = seq;
+        self.last_publish = Some(Instant::now());
+    }
+
+    /// The small feeds can first resolve on the second normal poll. Refresh
+    /// the restart snapshot while main is clean, then freeze it through the
+    /// whole break, including any same-channel decoder restarts.
+    fn remember_clean_backups(&mut self) {
+        if self.in_break { return; }
+        let Some(s) = self.session.as_mut() else { return };
+        if s.timeline.in_break() || s.timeline.stats.main == 0 { return; }
+        let pool = s.take_backup_pool();
+        if pool.iter().any(|(_, url, _)| url.is_some()) {
+            self.pool_login.clone_from(&s.login);
+            self.backup_pool = pool;
+        }
+    }
+
+    fn publish_break(&mut self, session: &LiveSession) {
+        self.in_break = session.timeline.in_break();
+        self.breaks = session.timeline.stats.breaks;
+        self.last_ad_at = session.last_ad_at;
+        self.break_picture = if !self.in_break {
+            BreakPicture::Off
+        } else if !session.timeline.segments().last().is_some_and(|s| s.source == crate::timeline::Source::Backup) {
+            BreakPicture::Waiting
+        } else if session.small_backup {
+            BreakPicture::Small
+        } else {
+            BreakPicture::Backup
+        };
+        if !self.in_break || self.replay.as_ref().is_some_and(|r| r.live_polls >= 2 && r.status != ReplayStatus::Unavailable) {
+            // Successful temporary handoffs can re-arm after a subsequent gap.
+            // A refused or broken recording stays disabled for this break.
+            self.replay = None;
+        }
+    }
+
+    fn picture_at(&self, now: Instant) -> BreakPicture {
+        // A two-second backup can have an empty poll between consecutive
+        // segments. Switch to stills only once it actually stops advancing.
+        if self.in_break && self.last_publish.is_none_or(|t| now.saturating_duration_since(t) >= Duration::from_secs(4)) {
+            BreakPicture::Waiting
+        } else {
+            self.break_picture
+        }
+    }
+
+    fn break_advancing(&self, now: Instant) -> bool {
+        self.in_break && self.last_ad_at.is_some_and(|t| now.saturating_duration_since(t) < Duration::from_secs(15))
+    }
+
+    fn publish_envelope(&mut self, main: &crate::live::Upstream) {
+        self.codec_flipped = main.codec_flipped;
+        if self.qualities != main.variants {
+            self.qualities.clone_from(&main.variants);
+        }
+        self.quality.clone_from(&main.quality);
+        self.inf.clone_from(&main.inf);
+        self.high = main.playing_high;
+    }
 }
 
 impl Proxy {
     /// Binds 127.0.0.1:`port` and starts the refresher and the server threads.
     pub fn start(tw: Twitch, port: u16, max_height: u32, log: Log) -> anyhow::Result<Proxy> {
+        Self::start_inner(tw, port, max_height, log, false)
+    }
+
+    /// The native player can restart its decoder on a codec change. Standalone proxy
+    /// clients have no such handshake and must continue receiving playlist updates.
+    pub fn start_for_player(tw: Twitch, port: u16, max_height: u32, log: Log) -> anyhow::Result<Proxy> {
+        Self::start_inner(tw, port, max_height, log, true)
+    }
+
+    fn start_inner(tw: Twitch, port: u16, max_height: u32, log: Log, guard_codec: bool) -> anyhow::Result<Proxy> {
         let listener = TcpListener::bind(("127.0.0.1", port))?;
         let port = listener.local_addr()?.port();
-        let state = Arc::new(Mutex::new(State::new(max_height)));
+        let mut initial = State::new(max_height);
+        let mut client = tw.clone();
+        client.auth = None;
+        initial.replay_client = Some(client);
+        let state = Arc::new(Mutex::new(initial));
         let wake = Arc::new(std::sync::Condvar::new());
         let agent = crate::http::agent(&tw.cfg.user_agent);
         let st = state.clone();
         let wk = wake.clone();
         let lg = log.clone();
-        std::thread::Builder::new().name("ot-refresh".into()).spawn(move || refresher(tw, st, wk, lg))?;
+        std::thread::Builder::new().name("ot-refresh".into()).spawn(move || refresher(tw, st, wk, lg, guard_codec))?;
         let st = state.clone();
         let active = Arc::new(AtomicUsize::new(0));
         std::thread::Builder::new().name("ot-http".into()).spawn(move || {
@@ -219,7 +419,18 @@ impl Proxy {
 
     /// The account (None: signed out): a subscribers-only stream is asked again with it.
     pub fn set_auth(&self, token: Option<String>) {
-        self.state.lock().unwrap().auth = token;
+        let mut g = self.state.lock().unwrap();
+        if g.auth != token {
+            g.replay = None;
+            g.auth = token;
+            g.pool_login.clear();
+            g.backup_pool.clear();
+            g.vod_epoch += 1;
+            g.vod.clear();
+            g.vod_cache = None;
+            g.vod_fetch = Arc::new(Mutex::new(()));
+            g.vod_recording = false;
+        }
     }
 
     /// Stop serving the current live channel when leaving the player.
@@ -243,6 +454,10 @@ impl Proxy {
         (g.qualities.clone(), g.quality.clone())
     }
 
+    pub fn current_quality(&self) -> String {
+        self.state.lock().unwrap().quality.clone()
+    }
+
     /// Breaks seen in this session (the player's "ad break skipped" notice counts them).
     pub fn breaks(&self) -> u64 {
         self.state.lock().unwrap().breaks
@@ -258,6 +473,115 @@ impl Proxy {
 
     pub fn offline(&self) -> bool {
         self.state.lock().unwrap().offline
+    }
+
+    /// The last refresh failed network-class and none has succeeded since: a silent proxy
+    /// here is an outage, never evidence the stream ended.
+    pub fn network_down(&self) -> bool {
+        self.state.lock().unwrap().network_down
+    }
+
+    /// Read the decoder, break and watchdog inputs together from one publication.
+    pub fn playback_state(&self) -> PlaybackState {
+        let g = self.state.lock().unwrap();
+        let now = Instant::now();
+        PlaybackState {
+            replay: g.replay.as_ref().map_or(ReplayStatus::Idle, |r| r.status),
+            replay_issue: g.replay.as_ref().and_then(|r| r.issue),
+            network_down: g.network_down,
+            progress: (g.generation, g.playlist_seq),
+            break_picture: g.picture_at(now),
+            break_advancing: g.break_advancing(now),
+            in_break: g.in_break,
+            high: g.high,
+            codec_flipped: g.codec_flipped,
+            offline: g.offline,
+            error: g.error.clone(),
+        }
+    }
+
+    /// Only the foreground player asks, after the decoder's clean buffer drains.
+    /// Even a slow or refused recording lookup never blocks live polling.
+    pub fn request_replay(&self, login: &str) {
+        let (key, tw, height) = {
+            let mut g = self.state.lock().unwrap();
+            let now = Instant::now();
+            if g.replay.is_some() || g.network_down || !g.break_advancing(now)
+                || g.picture_at(now) != BreakPicture::Waiting || g.offline || g.error.is_some() {
+                return;
+            }
+            let Some(mut tw) = g.replay_client.clone() else { return };
+            tw.auth.clone_from(&g.auth);
+            let key = random_token_hex();
+            g.replay = Some(Replay {
+                key: key.clone(), live_polls: 0, status: ReplayStatus::Checking, issue: None,
+                body: None, edge: None,
+            });
+            (key, tw, g.max_height)
+        };
+        let st = self.state.clone();
+        let login = login.to_string();
+        let worker_key = key.clone();
+        let result = std::thread::Builder::new().name("ot-break-vod".into()).spawn(move || {
+            let mut opened = crate::break_vod::Recording::open(&tw, &login, height);
+            // One retry for a transient lookup failure only. Never repeat a
+            // refusal or chase an unavailable archive with more tokens.
+            if matches!(opened, Err("recording_network" | "live_network")) {
+                std::thread::sleep(Duration::from_secs(2));
+                if !update_replay(&st, &worker_key, |_| {}) { return; }
+                opened = crate::break_vod::Recording::open(&tw, &login, height);
+            }
+            let recording = match opened {
+                Ok(recording) => recording,
+                Err(issue) => {
+                    update_replay(&st, &worker_key, |r| r.disable(issue));
+                    return;
+                }
+            };
+            let mut errors = 0;
+            while update_replay(&st, &worker_key, |_| {}) {
+                let result = recording.poll(&tw);
+                if !update_replay(&st, &worker_key, |r| match result {
+                    Ok(Some(window)) => {
+                        errors = 0;
+                        r.publish(window, Instant::now());
+                    }
+                    Err(_) if errors == 0 => errors += 1,
+                    Err(_) => r.disable("playlist_network"),
+                    Ok(None) => r.disable("unusable_window"),
+                }) {
+                    break;
+                }
+                std::thread::sleep(Duration::from_secs(5));
+            }
+        });
+        if result.is_err() {
+            update_replay(&self.state, &key, |r| r.disable("worker_unavailable"));
+        }
+    }
+
+    pub fn replay_url(&self) -> Option<String> {
+        let g = self.state.lock().unwrap();
+        let r = g.replay.as_ref().filter(|r| r.status == ReplayStatus::Ready)?;
+        Some(format!("http://127.0.0.1:{}/break.m3u8?k={}", self.port, r.key))
+    }
+
+    pub fn fail_replay(&self) {
+        if let Some(r) = &mut self.state.lock().unwrap().replay {
+            r.disable("decoder");
+        }
+    }
+
+    pub fn cancel_replay(&self) {
+        let mut g = self.state.lock().unwrap();
+        if g.replay.as_ref().is_some_and(|r| r.status != ReplayStatus::Unavailable) {
+            g.replay = None;
+        }
+    }
+
+    /// Unconfirmed offline evidence since the last successful refresh (diagnostics).
+    pub fn offline_streak(&self) -> u32 {
+        self.state.lock().unwrap().offline_streak
     }
 
     /// Why the last switch found no session ('{login}: {error}'), until the next switch.
@@ -286,15 +610,6 @@ impl Proxy {
         self.state.lock().unwrap().codec_flipped
     }
 
-    /// The session is playing main's ads through a starved break (known
-    /// degraded state: the watchdog must not reload-cut it). Reads the
-    /// published flag on State, which survives the refresher's session
-    /// take (during a refresh `session` is None and this still answers).
-    pub fn ads_fallback(&self) -> bool {
-        let g = self.state.lock().unwrap();
-        g.in_break && g.ads_fallback
-    }
-
     pub fn set_debug(&self, log: DebugFn, status: DebugFn) {
         let mut g = self.state.lock().unwrap();
         g.debug_log = Some(log);
@@ -302,15 +617,31 @@ impl Proxy {
     }
 }
 
-fn status_json(g: &State, s: &LiveSession, refreshing: bool) -> serde_json::Value {
+fn update_replay(st: &Mutex<State>, key: &str, update: impl FnOnce(&mut Replay)) -> bool {
+    let mut g = st.lock().unwrap();
+    // Requiring fresh ads after playback starts can cut a healthy recording
+    // short on a single slow refresh. Its own edge and decoder have timeouts.
+    let expired = !g.in_break || g.offline || g.error.is_some();
+    let fresh_ads = g.break_advancing(Instant::now());
+    let Some(r) = g.replay.as_mut().filter(|r| r.key == key && r.status != ReplayStatus::Unavailable) else {
+        return false;
+    };
+    if expired || (!fresh_ads && r.status == ReplayStatus::Checking) {
+        r.disable("break_expired");
+        return false;
+    }
+    update(r);
+    r.status != ReplayStatus::Unavailable
+}
+
+fn session_status(s: &LiveSession) -> Arc<serde_json::Value> {
     let x = s.timeline.stats;
-    serde_json::json!({
-        "login": s.login, "uptime_s": g.started.elapsed().as_secs(), "requests": g.requests,
-        "generation": g.generation, "in_break": s.timeline.in_break(), "sketch": s.timeline.sketch(),
+    Arc::new(serde_json::json!({
+        "login": s.login, "sketch": s.timeline.sketch(),
         "main": x.main, "backup": x.backup, "ads_dropped": x.ads_dropped, "starved": x.starved,
         "breaks": x.breaks, "repeats": x.repeats, "main_quality": s.main.quality, "main_resets": s.main.resets(),
         "backup_quality": s.backup_quality(), "backup_way": s.backup_way(),
-        "backup_cycles": s.backup_cycles, "ads_fallback": s.timeline.ads_fallback,
+        "backup_cycles": s.backup_cycles, "fresh_backup": s.fresh_status(),
         "ads_played": x.ads_played, "ads_replayed": x.ads_replayed, "starved_refreshes": s.starved_refreshes(),
         "warm_supply": s.warm_supply_len(),
         "backup_sessions": s.backup_report().into_iter().map(|(way, polled, warm, pre, ads, clean, err)| serde_json::json!({
@@ -319,27 +650,176 @@ fn status_json(g: &State, s: &LiveSession, refreshing: bool) -> serde_json::Valu
         })).collect::<Vec<_>>(),
         "last_clean_pdt": s.timeline.last_clean_pdt, "first_ad_pdt": s.timeline.first_ad_pdt,
         "transition_gap_ms": s.timeline.transition_gap_ms, "ads_skipped": s.timeline.ads_skipped,
-        "playlist_seq": g.playlist_seq,
-        "last_publish_age_s": g.last_publish.map(|t| t.elapsed().as_secs()),
-        "refreshing": refreshing,
-        "last_error": s.last_error, "error": g.error, "qualities": g.qualities.len(), "max_height": g.max_height,
-    })
+        "last_error": s.last_error,
+    }))
 }
 
-fn is_offline(e: &anyhow::Error) -> bool {
+#[derive(serde::Serialize)]
+struct StatusCounters {
+    uptime_s: u64,
+    requests: u64,
+    generation: u64,
+    in_break: bool,
+    ads_fallback: bool,
+    break_picture: BreakPicture,
+    playlist_seq: u64,
+    last_publish_age_s: Option<u64>,
+    refreshing: bool,
+    error: Option<String>,
+    qualities: usize,
+    max_height: u32,
+    offline_streak: u32,
+    network_down: bool,
+}
+
+fn status_body(st: &Mutex<State>) -> std::io::Result<Arc<str>> {
+    let (base, counters) = {
+        let g = lock_serving_state(st)?;
+        (g.last_status.clone(), StatusCounters {
+            uptime_s: g.started.elapsed().as_secs(),
+            requests: g.requests,
+            generation: g.generation,
+            in_break: g.in_break,
+            ads_fallback: false,
+            break_picture: g.picture_at(Instant::now()),
+            playlist_seq: g.playlist_seq,
+            last_publish_age_s: g.last_publish.map(|t| t.elapsed().as_secs()),
+            refreshing: g.session.is_none() && g.error.is_none(),
+            error: g.error.clone(),
+            qualities: g.qualities.len(),
+            max_height: g.max_height,
+            offline_streak: g.offline_streak,
+            network_down: g.network_down,
+        })
+    };
+    let mut body = match base.as_deref().and_then(serde_json::Value::as_object) {
+        Some(fields) => fields.clone(),
+        None => return Ok(serde_json::json!({"session": null, "error": counters.error}).to_string().into()),
+    };
+    if let serde_json::Value::Object(fields) = serde_json::to_value(counters)? {
+        body.extend(fields);
+    }
+    Ok(serde_json::Value::Object(body).to_string().into())
+}
+
+/// The clean main timeline can be served while its backup refreshes are still in flight.
+fn publish_clean_main(st: &Mutex<State>, epoch: u64, first_login: Option<&str>, main: &crate::live::Upstream, timeline: &crate::timeline::Timeline) {
+    let playlist = Arc::from(timeline.render());
+    let first_status = first_login.map(|login| Arc::new(serde_json::json!({
+        "login": login, "main": timeline.stats.main, "backup": timeline.stats.backup,
+        "main_quality": main.quality, "breaks": timeline.stats.breaks,
+    })));
+    let mut g = st.lock().unwrap();
+    if g.epoch != epoch || g.want.is_some() {
+        return;
+    }
+    g.publish_playlist(timeline.stats.main + timeline.stats.backup, playlist);
+    g.publish_envelope(main);
+    g.in_break = false;
+    g.replay = None;
+    g.break_picture = BreakPicture::Off;
+    g.last_ad_at = None;
+    g.offline_streak = 0;
+    g.network_down = false;
+    if g.last_status.is_none() {
+        g.last_status = first_status;
+    }
+}
+
+/// How strongly one refresh failure says the channel is no longer live. A bare HTTP 404
+/// can come from any expired edge or transient usher/CDN reset, so on its own it never
+/// latches `offline` (the old substring test ejected live viewers on a single transient
+/// 404); a real end (beastyqt: HTTP 404 every ~2 s refresh) confirms within a few refreshes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum OfflineEvidence {
+    /// Not offline evidence (network/stream failure).
+    None,
+    /// HTTP 404-class (parsed status, via gate::classify_error): weakest evidence.
+    Http404,
+    /// Semantic miss: Twitch returned no playback token / cannot find the channel.
+    Strong,
+}
+
+/// Weighted evidence needed to latch `offline`: Strong + Strong, Strong + Http404, or
+/// Http404 x3 (not necessarily consecutive; any successful refresh resets the streak;
+/// other-class failures neither add nor reset).
+pub(crate) const OFFLINE_CONFIRM: u32 = 3;
+
+pub(crate) fn offline_evidence(e: &anyhow::Error) -> OfflineEvidence {
     let m = format!("{e:#}");
-    m.contains("Can not find channel") || m.contains("offline or no token")
+    if m.contains("offline or no token") || m.contains("Can not find channel") {
+        return OfflineEvidence::Strong;
+    }
+    if crate::gate::classify_error(e, false) == crate::gate::Failure::Offline {
+        OfflineEvidence::Http404
+    } else {
+        OfflineEvidence::None
+    }
 }
 
-fn refresher(mut tw: Twitch, st: Arc<Mutex<State>>, wake: Arc<std::sync::Condvar>, log: Log) {
-    loop {
+pub(crate) fn offline_weight(evidence: OfflineEvidence) -> u32 {
+    match evidence {
+        OfflineEvidence::Strong => 2,
+        OfflineEvidence::Http404 => 1,
+        OfflineEvidence::None => 0,
+    }
+}
+
+pub(crate) fn offline_streak_update(streak: u32, evidence: OfflineEvidence) -> u32 {
+    streak.saturating_add(offline_weight(evidence))
+}
+
+pub(crate) fn offline_confirms(streak: u32) -> bool {
+    streak >= OFFLINE_CONFIRM
+}
+
+/// Network-class failure (the network is down, not the stream): gate's Network class
+/// (HTTP 5xx, DNS/connection words) widened to ureq's compact forms ("TimedOut").
+fn is_network_error(e: &anyhow::Error) -> bool {
+    if crate::gate::classify_error(e, false) == crate::gate::Failure::Network {
+        return true;
+    }
+    let low = format!("{e:#}").to_ascii_lowercase();
+    ["timed out", "timeout", "timedout", "dns", "connection", "network", "unreachable", "broken pipe"]
+        .iter()
+        .any(|n| low.contains(n))
+}
+
+/// Refresh cadence floor: a refresh that fails instantly must not spin the loop.
+const REFRESH_MIN_WAIT_MS: u64 = 200;
+
+/// Sleep until the next refresh is due `interval_ms` after the previous refresh STARTED
+/// (network work counts toward the interval instead of adding a full sleep after it).
+fn cadence_sleep(interval_ms: u64, since_start: Option<Duration>) -> Duration {
+    let interval = Duration::from_millis(interval_ms);
+    match since_start {
+        None => interval,
+        Some(elapsed) => interval.saturating_sub(elapsed).max(Duration::from_millis(REFRESH_MIN_WAIT_MS)),
+    }
+}
+
+/// Switch and stop both advance the epoch. Test it under the same lock as the wait
+/// so a change just before entering the backoff cannot lose its notification.
+fn wait_for_retry(state: std::sync::MutexGuard<'_, State>, wake: &std::sync::Condvar, epoch: u64, delay: Duration) -> bool {
+    let (g, _) = wake.wait_timeout_while(state, delay, |g| g.epoch == epoch).unwrap();
+    g.epoch == epoch
+}
+
+fn refresher(mut tw: Twitch, st: Arc<Mutex<State>>, wake: Arc<std::sync::Condvar>, log: Log, guard_codec: bool) {
+    // Start of the last mid-stream refresh's network work (cadence deadline).
+    let mut cycle_start: Option<Instant> = None;
+    'refresh: loop {
         let init = {
-            let mut g = st.lock().unwrap();
-            tw.auth = g.auth.clone();
+            // Idle, failed or waiting for the decoder to restart: no periodic wakeups.
+            let mut g = wake.wait_while(st.lock().unwrap(), |g| {
+                g.want.is_none() && (g.session.is_none() || g.codec_flipped)
+            }).unwrap();
+            tw.auth.clone_from(&g.auth);
             g.want.take().map(|login| (login, g.epoch, g.max_height, g.fake_break, g.fake_stuck, g.fake_error, g.allow_repeats))
         };
         if let Some((login, want_epoch, max_height, fake_break, fake_stuck, fake_error, allow_repeats)) = init {
             let mut s = LiveSession::new(&tw, &login, max_height);
+            s.guard_codec = guard_codec;
             // Same-login restart (1440p break down/up-switch): restore the
             // pre-break backup pool instead of resolving fresh mid-break.
             // Clone (do not take): the pool must survive multiple restarts
@@ -363,114 +843,160 @@ fn refresher(mut tw: Twitch, st: Arc<Mutex<State>>, wake: Arc<std::sync::Condvar
             // Bounded retry of the FIRST refresh: a transient GQL/usher
             // reset (connection reset by peer) must not end playback —
             // retry the same session up to 3 times with backoff before
-            // declaring failure. True offline strings fail fast below.
+            // declaring failure. Offline evidence must CONFIRM (weighted
+            // streak, see offline_evidence) before the session is declared
+            // offline; a single transient 404 latches nothing.
+            let mut init_streak = 0u32;
             let init_result = {
                 let mut attempt = 0u32;
                 loop {
-                    match s.refresh(&tw) {
-                        Ok(()) => break Ok(()),
+                    let mut early = false;
+                    cycle_start = Some(Instant::now());
+                    match s.refresh_with_main(&tw, |main, timeline| {
+                        publish_clean_main(&st, want_epoch, Some(&login), main, timeline);
+                        early = true;
+                    }) {
+                        Ok(()) => break Ok(early),
                         Err(e) => {
                             attempt += 1;
-                            if attempt >= 3 || is_offline(&e) {
+                            init_streak = offline_streak_update(init_streak, offline_evidence(&e));
+                            if attempt >= 3 || offline_confirms(init_streak) || e.to_string() == crate::gate::ACCOUNT_AUTH_EXPIRED {
                                 break Err(e);
                             }
                             log(&format!("session {login}: init refresh attempt {attempt} failed ({e:#}); retrying"));
-                            std::thread::sleep(Duration::from_millis(400 * attempt as u64));
+                            if !wait_for_retry(st.lock().unwrap(), &wake, want_epoch, Duration::from_millis(400 * attempt as u64)) {
+                                continue 'refresh;
+                            }
                         }
                     }
                 }
             };
             match init_result {
-                Ok(()) => {
+                Ok(early) => {
                     log(&format!("session {login}: main {} {}, backup {}, [{}]", s.main.way.player_type, s.main.quality, s.backup_quality(), s.timeline.sketch()));
+                    let playlist = (!early && !s.timeline.segments().is_empty()).then(|| Arc::from(s.timeline.render()));
+                    let status = session_status(&s);
                     let mut g = st.lock().unwrap();
                     if g.epoch == want_epoch && g.want.is_none() {
-                        if !s.timeline.segments().is_empty() {
-                            g.playlist = s.timeline.render();
-                            g.playlist_seq = s.timeline.stats.main + s.timeline.stats.backup;
-                            g.last_publish = Some(Instant::now());
-                            g.generation += 1;
+                        if let Some(playlist) = playlist {
+                            g.publish_playlist(s.timeline.stats.main + s.timeline.stats.backup, playlist);
                         }
-                        g.in_break = s.timeline.in_break();
-                        g.ads_fallback = s.timeline.ads_fallback;
-                        g.codec_flipped = s.main.codec_flipped;
-                        g.breaks = s.timeline.stats.breaks;
-                        g.qualities = s.main.variants.clone();
-                        g.quality = s.main.quality.clone();
-                        g.inf = s.main.inf.clone();
-                        g.high = s.main.playing_high;
-                        g.last_status = Some(status_json(&g, &s, false));
+                        g.publish_break(&s);
+                        if !early {
+                            g.publish_envelope(&s.main);
+                        }
+                        g.last_status = Some(status);
                         g.session = Some(s);
                         g.error = None;
+                        g.offline_streak = 0;
+                        g.network_down = false;
                     }
                 }
                 Err(e) => {
                     log(&format!("session {login} failed: {e:#}"));
                     let mut g = st.lock().unwrap();
                     if g.epoch == want_epoch && g.want.is_none() {
-                        g.offline = is_offline(&e);
-                        g.error = Some(format!("{login}: {e:#}"));
+                        if e.to_string() == crate::gate::ACCOUNT_AUTH_EXPIRED {
+                            if !g.reject_expired_auth(want_epoch, tw.auth.as_deref()) {
+                                g.want = Some(login);
+                            }
+                        } else {
+                            g.offline = offline_confirms(init_streak);
+                            g.offline_streak = init_streak;
+                            g.network_down = is_network_error(&e);
+                            g.error = Some(format!("{login}: {e:#}"));
+                        }
                     }
                 }
             }
         }
         // Inter-refresh wait: 1.9s steady-state, 1.0s in a break (Neon #10:
         // halves break detection/splice latency). Wakes instantly on switch.
-        let wait_ms = if st.lock().unwrap().in_break { 1000 } else { 1900 };
+        // The interval runs from the previous refresh's START, so network
+        // work counts toward it instead of adding a full sleep after it.
         {
             let g = st.lock().unwrap();
-            let _ = wake.wait_timeout(g, Duration::from_millis(wait_ms));
-        }
-        if st.lock().unwrap().want.is_some() {
-            continue;
-        }
-        // Keep the backup pool fresh for a possible restart: snapshot
-        // resolved URLs/cursors while the session is published. NEVER
-        // overwrite a pooled session with one born after a same-login
-        // restart (its URLs are mid-break resolves, worthless as
-        // pre-break sessions): the pre-break pool survives until a
-        // different login (or a fresh non-break session) replaces it.
-        {
-            let mut g = st.lock().unwrap();
-            let cur_login = g.session.as_ref().map(|s| s.login.clone());
-            let keep_existing = match &cur_login {
-                Some(l) => g.pool_login == *l && !g.backup_pool.is_empty(),
-                None => false,
-            };
-            // Only a non-break snapshot is a pre-break pool. A session born
-            // into a break resolves stitched tokens; storing them as
-            // "pre-break" would hand those stitched sessions the whole-break
-            // policy on restore (restore_backup_pool trusts the snapshot).
-            if let (Some(login), false, false) = (cur_login, keep_existing, g.in_break) {
-                let pool = g.session.as_mut().map(|s| s.take_backup_pool());
-                if let Some(pool) = pool {
-                    g.pool_login = login;
-                    g.backup_pool = pool;
-                }
+            if g.session.is_none() || g.want.is_some() {
+                continue;
+            }
+            let wait_ms = if g.in_break { 1000 } else { 1900 };
+            let sleep_for = cadence_sleep(wait_ms, cycle_start.map(|t| t.elapsed()));
+            let (g, _) = wake.wait_timeout_while(g, sleep_for, |g| g.session.is_some() && g.want.is_none()).unwrap();
+            if g.session.is_none() || g.want.is_some() {
+                continue;
             }
         }
         // Refresh outside the lock (network), then publish.
         let (mut taken, lent_at) = {
             let mut g = st.lock().unwrap();
+            g.remember_clean_backups();
             (g.session.take(), g.epoch)
         };
+        let mut playlist = None;
+        let mut status = None;
+        let mut early = false;
         if let Some(s) = taken.as_mut() {
             let before = s.timeline.stats;
-            let r = s.refresh(&tw);
+            cycle_start = Some(Instant::now());
+            let previous_trial = s.fresh_status();
+            let r = s.refresh_with_main(&tw, |main, timeline| {
+                publish_clean_main(&st, lent_at, None, main, timeline);
+                early = true;
+            });
+            if previous_trial != s.fresh_status() {
+                log(&format!("break: fresh live feed {}", s.fresh_status()));
+            }
+            let refresh_ok = r.is_ok();
             let after = s.timeline.stats;
+            // Every change to the served window appends a segment and advances these counters.
+            if !early && (before.main != after.main || before.backup != after.backup) {
+                playlist = Some(Arc::from(s.timeline.render()));
+            }
             match r {
+                Err(e) if e.to_string() == crate::gate::ACCOUNT_AUTH_EXPIRED => {
+                    let mut g = st.lock().unwrap();
+                    if g.reject_expired_auth(lent_at, tw.auth.as_deref()) {
+                        // Keep the last playlist available until the player consumes the error.
+                        continue;
+                    }
+                }
                 Err(e) => {
-                    log(&format!("refresh failed: {e:#}"));
-                    if is_offline(&e) {
+                    // Record the failure's class before deciding anything: offline
+                    // evidence only latches once CONFIRMED (a single transient 404
+                    // must not eject a live viewer); a network-class failure marks
+                    // the proxy silent-by-outage so the watchdog never reads Ended.
+                    let evidence = offline_evidence(&e);
+                    let weight = offline_weight(evidence);
+                    let network = is_network_error(&e);
+                    let streak_now = {
                         let mut g = st.lock().unwrap();
                         if g.epoch == lent_at && g.want.is_none() {
-                            g.offline = true;
+                            // Sticky until a successful refresh: a non-network error
+                            // right after an outage must not clear the mark and let
+                            // the watchdog read the aged silence as Ended before
+                            // offline evidence has confirmed or a success landed.
+                            if network {
+                                g.network_down = true;
+                            }
+                            if weight > 0 {
+                                g.offline_streak = offline_streak_update(g.offline_streak, evidence);
+                                if offline_confirms(g.offline_streak) {
+                                    g.offline = true;
+                                }
+                            }
+                            g.offline_streak
+                        } else {
+                            0
                         }
-                    }
+                    };
+                    log(&format!(
+                        "refresh failed: {e:#}{}",
+                        if weight > 0 { format!(" (offline evidence {evidence:?}, streak {streak_now})") } else { String::new() }
+                    ));
                 }
                 Ok(()) if after.main != before.main || after.backup != before.backup || after.ads_dropped != before.ads_dropped || after.repeats != before.repeats => {
                     log(&format!(
-                        "[{}]{} main={} backup={} ads={} starved={} breaks={} repeats={}",
+                        "[{}]{} main={} backup={} ads={} starved={} breaks={} repeats={} ads_played={} ads_replayed={}",
                         s.timeline.sketch(),
                         if s.timeline.in_break() { " BREAK" } else { "" },
                         after.main,
@@ -478,14 +1004,16 @@ fn refresher(mut tw: Twitch, st: Arc<Mutex<State>>, wake: Arc<std::sync::Condvar
                         after.ads_dropped,
                         after.starved,
                         after.breaks,
-                        after.repeats
+                        after.repeats,
+                        after.ads_played,
+                        after.ads_replayed
                     ));
-                    // A starved break is playing ads: say what every polled
+                    // While waiting for clean video, say what every polled
                     // backup way last brought (throttled to the 1st, 11th, ...
                     // starved refresh) so an "ads got through" report can be
                     // diagnosed from app.log alone, without the tokened /status.
                     let starved = s.starved_refreshes();
-                    if s.timeline.in_break() && starved >= 1 && starved % 10 == 1 {
+                    if s.timeline.in_break() && starved % 10 == 1 && after.ads_dropped > before.ads_dropped {
                         let ways: Vec<String> = s
                             .backup_report()
                             .iter()
@@ -498,31 +1026,30 @@ fn refresher(mut tw: Twitch, st: Arc<Mutex<State>>, wake: Arc<std::sync::Condvar
                 }
                 Ok(()) => {}
             }
+            if refresh_ok {
+                // A successful refresh clears unconfirmed evidence and the outage mark.
+                let mut g = st.lock().unwrap();
+                if g.epoch == lent_at && g.want.is_none() {
+                    g.offline_streak = 0;
+                    g.network_down = false;
+                }
+            }
+            status = Some(session_status(s));
         }
         let mut g = st.lock().unwrap();
         if g.session.is_none() && g.want.is_none() && g.epoch == lent_at {
             if let Some(s) = taken {
-                if !s.timeline.segments().is_empty() {
-                    let was_empty = g.playlist.is_empty();
-                    g.playlist = s.timeline.render();
-                    g.playlist_seq = s.timeline.stats.main + s.timeline.stats.backup;
-                    g.last_publish = Some(Instant::now());
-                    if was_empty {
-                        g.generation += 1;
-                    }
+                if let Some(playlist) = playlist {
+                    g.publish_playlist(s.timeline.stats.main + s.timeline.stats.backup, playlist);
                 }
-                g.in_break = s.timeline.in_break();
-                g.ads_fallback = s.timeline.ads_fallback;
-                g.codec_flipped = s.main.codec_flipped;
-                g.breaks = s.timeline.stats.breaks;
+                g.publish_break(&s);
                 // Republish the envelope every refresh: an in-session
                 // re-resolve can change the pick (1440p HEVC <-> 1080p H.264)
                 // and a stale master would strand the TV decoder.
-                g.qualities = s.main.variants.clone();
-                g.quality = s.main.quality.clone();
-                g.inf = s.main.inf.clone();
-                g.high = s.main.playing_high;
-                g.last_status = Some(status_json(&g, &s, false));
+                if !early {
+                    g.publish_envelope(&s.main);
+                }
+                g.last_status = status;
                 g.session = Some(s);
             }
         }
@@ -536,6 +1063,42 @@ fn read_line_limited<R: BufRead>(reader: &mut R, buf: &mut String, max: usize) -
         return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "HTTP line too long"));
     }
     Ok(n)
+}
+
+fn lock_serving_state(st: &Mutex<State>) -> std::io::Result<std::sync::MutexGuard<'_, State>> {
+    // A request can stop safely here. A poisoned state may contain a partially published session.
+    st.lock().map_err(|_| std::io::Error::other("proxy state lock poisoned"))
+}
+
+fn vod_playlist(st: &Mutex<State>, epoch: Option<u64>, fetch: impl FnOnce(&str) -> anyhow::Result<String>) -> anyhow::Result<Option<Arc<str>>> {
+    // A recording grows; refresh it at the next expiry instead of on every player poll.
+    const VOD_CACHE_TTL: Duration = Duration::from_secs(30);
+    let (fetch_lock, epoch) = {
+        let g = lock_serving_state(st)?;
+        if epoch.is_some_and(|n| n != g.vod_epoch) {
+            return Ok(None);
+        }
+        (g.vod_fetch.clone(), g.vod_epoch)
+    };
+    let _fetching = fetch_lock.lock().unwrap_or_else(|e| e.into_inner());
+    let src = {
+        let g = lock_serving_state(st)?;
+        if g.vod_epoch != epoch { return Ok(None); }
+        if let Some((at, body)) = &g.vod_cache {
+            if at.elapsed() < VOD_CACHE_TTL {
+                return Ok(Some(body.clone()));
+            }
+        }
+        g.vod.clone()
+    };
+    let (body, recording) = crate::hls::past_broadcast(&fetch(&src)?, &src);
+    let body: Arc<str> = body.into();
+    let mut g = lock_serving_state(st)?;
+    if g.vod_epoch == epoch {
+        g.vod_recording = recording;
+        g.vod_cache = Some((Instant::now(), body.clone()));
+    }
+    Ok(Some(body))
 }
 
 fn serve(mut stream: TcpStream, st: &Arc<Mutex<State>>, port: u16, agent: &ureq::Agent) -> anyhow::Result<()> {
@@ -555,7 +1118,6 @@ fn serve(mut stream: TcpStream, st: &Arc<Mutex<State>>, port: u16, agent: &ureq:
             Some((p, q)) => (p.to_string(), q.to_string()),
             None => (raw_path.clone(), String::new()),
         };
-        let token_ok = query.split('&').any(|kv| kv == format!("t={}", st.lock().unwrap().api_token));
         let mut headers_ok = false;
         let mut close = false;
         let mut host_ok = false;
@@ -590,74 +1152,58 @@ fn serve(mut stream: TcpStream, st: &Arc<Mutex<State>>, port: u16, agent: &ureq:
             stream.flush()?;
             return Ok(());
         }
-        let (status, ctype, body) = if path.starts_with("/master.m3u8") {
+        let token_ok = if path.starts_with("/status") || path.starts_with("/debug/") {
+            let g = lock_serving_state(st)?;
+            query.split('&').filter_map(|kv| kv.strip_prefix("t=")).any(|token| token == g.api_token)
+        } else {
+            false
+        };
+        let (status, ctype, body): (_, _, Arc<str>) = if path.starts_with("/master.m3u8") {
             // One variant, declared as the main stream's so the decoder is set up for it (the backup's 360p fits
             // inside the same envelope); until it is known, 1080p60 H.264. Twitch's 1440p is HEVC: declared as
             // H.264 the TV's player fails at once ("Playing error").
-            let inf = st.lock().unwrap().inf.clone();
+            let inf = lock_serving_state(st)?.inf.clone();
             let inf = if inf.is_empty() { "BANDWIDTH=8000000,RESOLUTION=1920x1080,CODECS=\"avc1.4D401F,mp4a.40.2\",FRAME-RATE=60.000".to_string() } else { inf };
             let b = format!("#EXTM3U\n#EXT-X-STREAM-INF:{inf}\nhttp://127.0.0.1:{port}/live.m3u8\n");
-            ("200 OK", "application/vnd.apple.mpegurl", b)
-        } else if path.starts_with("/vod.m3u8") {
-            // Cached transform (a recording broadcast grows; the TTL picks
-            // that up on the next expiry instead of per-poll re-downloads).
-            const VOD_CACHE_TTL: Duration = Duration::from_secs(30);
-            let cached = {
-                let g = st.lock().unwrap();
-                g.vod_cache.as_ref().filter(|(at, _, _)| at.elapsed() < VOD_CACHE_TTL).map(|(_, b, _)| b.clone())
-            };
-            if let Some(b) = cached {
-                ("200 OK", "application/vnd.apple.mpegurl", b)
-            } else {
-            let src = st.lock().unwrap().vod.clone();
-            match crate::http::get_text(agent, &src) {
-                Ok(text) => {
-                    let (b, recording) = crate::hls::past_broadcast(&text, &src);
-                    {
-                        let mut g = st.lock().unwrap();
-                        g.vod_recording = recording;
-                        g.vod_cache = Some((Instant::now(), b.clone(), recording));
-                    }
-                    ("200 OK", "application/vnd.apple.mpegurl", b)
-                }
-                Err(e) => ("502 Bad Gateway", "text/plain", format!("{e:#}
-")),
+            ("200 OK", "application/vnd.apple.mpegurl", b.into())
+        } else if path == "/break.m3u8" {
+            let g = lock_serving_state(st)?;
+            let replay = g.replay.as_ref().filter(|r| query.strip_prefix("k=") == Some(r.key.as_str()));
+            match replay.and_then(|r| r.body.clone()) {
+                Some(body) => ("200 OK", "application/vnd.apple.mpegurl", body),
+                None => ("410 Gone", "text/plain", "Replay expired\n".into()),
             }
+        } else if path.starts_with("/vod.m3u8") {
+            let epoch = query.split('&').find_map(|kv| kv.strip_prefix("n=")).map(|n| n.parse::<u64>());
+            let result = match epoch.transpose() {
+                Ok(epoch) => vod_playlist(st, epoch, |src| crate::http::get_text(agent, src)),
+                Err(_) => Ok(None),
+            };
+            match result {
+                Ok(Some(body)) => ("200 OK", "application/vnd.apple.mpegurl", body),
+                Ok(None) => ("410 Gone", "text/plain", "VOD selection expired\n".into()),
+                Err(e) => ("502 Bad Gateway", "text/plain", format!("{e:#}\n").into()),
             }
         } else if path.starts_with("/live.m3u8") {
-            let mut g = st.lock().unwrap();
+            let mut g = lock_serving_state(st)?;
             g.requests += 1;
             if g.playlist.is_empty() {
-                ("503 Service Unavailable", "text/plain", "starting\n".to_string())
+                ("503 Service Unavailable", "text/plain", "starting\n".into())
             } else {
                 ("200 OK", "application/vnd.apple.mpegurl", g.playlist.clone())
             }
         } else if path.starts_with("/status") && token_ok {
-            let g = st.lock().unwrap();
-            let b = match &g.session {
-                Some(s) => status_json(&g, s, false).to_string(),
-                None => match g.last_status.clone() {
-                    Some(mut v) => {
-                        v["refreshing"] = serde_json::json!(true);
-                        v["requests"] = serde_json::json!(g.requests);
-                        v["uptime_s"] = serde_json::json!(g.started.elapsed().as_secs());
-                        v["last_publish_age_s"] = serde_json::json!(g.last_publish.map(|t| t.elapsed().as_secs()));
-                        v.to_string()
-                    }
-                    None => serde_json::json!({ "session": null, "error": g.error }).to_string(),
-                },
-            };
-            ("200 OK", "application/json", b)
+            ("200 OK", "application/json", status_body(st)?)
         } else if path.starts_with("/debug/log") && token_ok {
-            let f = st.lock().unwrap().debug_log.clone();
+            let f = lock_serving_state(st)?.debug_log.clone();
             match f {
-                Some(f) => ("200 OK", "text/plain; charset=utf-8", f()),
+                Some(f) => ("200 OK", "text/plain; charset=utf-8", f().into()),
                 None => ("404 Not Found", "text/plain", "not found\n".into()),
             }
         } else if path.starts_with("/debug/status") && token_ok {
-            let f = st.lock().unwrap().debug_status.clone();
+            let f = lock_serving_state(st)?.debug_status.clone();
             match f {
-                Some(f) => ("200 OK", "application/json", f()),
+                Some(f) => ("200 OK", "application/json", f().into()),
                 None => ("404 Not Found", "text/plain", "not found\n".into()),
             }
         } else {
@@ -690,12 +1236,15 @@ impl Proxy {
     pub fn vod_url(&self, src: &str) -> String {
         let mut g = self.state.lock().unwrap();
         g.vod = src.to_string();
+        g.vod_epoch += 1;
         g.vod_cache = None;
+        g.vod_fetch = Arc::new(Mutex::new(()));
+        g.vod_recording = false;
         g.requests += 1;
-        format!("http://127.0.0.1:{}/vod.m3u8?n={}", self.port, g.requests)
+        format!("http://127.0.0.1:{}/vod.m3u8?n={}", self.port, g.vod_epoch)
     }
 
-    /// The last past broadcast served still recorded (its end was added).
+    /// The current VOD was still recording when fetched (its end was added).
     pub fn vod_recording(&self) -> bool {
         self.state.lock().unwrap().vod_recording
     }
@@ -737,6 +1286,286 @@ mod tests {
     }
 
     #[test]
+    fn replay_survives_cached_bursts_and_ad_silence_then_rearms_after_a_handoff() {
+        use super::{Duration, Instant, Mutex, Replay, ReplayStatus, update_replay};
+        let tw = crate::twitch::Twitch::new(Default::default(), None);
+        let mut s = crate::live::LiveSession::new(&tw, "test", 1080);
+        let ad = crate::hls::parse_media("#EXTINF:2,ad\nad.ts", "https://example.test/main.m3u8", "").segments;
+        s.timeline.push(&ad, &[], "live");
+        s.last_ad_at = Some(Instant::now() - Duration::from_secs(16));
+        let mut state = State::new(1080);
+        state.publish_break(&s);
+        state.replay = Some(Replay { key: "valid".into(), status: ReplayStatus::Ready, live_polls: 0,
+            body: Some("current".into()), edge: Some((12, Instant::now())), issue: None });
+        let st = Mutex::new(state);
+        assert!(update_replay(&st, "valid", |r| {
+            r.publish(crate::break_vod::Window { last: 13, text: "new".into() }, Instant::now());
+        }));
+        let mut g = st.lock().unwrap();
+        g.publish_playlist(3, "joined".into());
+        g.publish_break(&s);
+        g.publish_break(&s);
+        assert_eq!(g.replay.as_ref().unwrap().live_polls, 1);
+        g.last_publish = Some(Instant::now() - Duration::from_secs(5));
+        g.publish_playlist(4, "isolated".into());
+        g.publish_break(&s);
+        assert_eq!(g.replay.as_ref().unwrap().body.as_deref(), Some("new"));
+        g.publish_playlist(5, "sustained".into());
+        g.publish_break(&s);
+        assert!(g.replay.is_none());
+        drop(g);
+        assert!(!update_replay(&st, "valid", |_| panic!("expired writer")));
+    }
+
+    #[test]
+    fn replay_is_scoped_to_one_break_and_only_moves_forward() {
+        use super::{Duration, Instant, Replay, ReplayStatus, update_replay};
+        let tw = crate::twitch::Twitch::new(Default::default(), None);
+        let proxy = Proxy::start_for_player(tw, 0, 1080, Arc::new(|_| {})).unwrap();
+        let now = Instant::now();
+        let arm = |key: &str| {
+            let mut g = proxy.state.lock().unwrap();
+            g.in_break = true;
+            g.last_ad_at = Some(now);
+            g.replay = Some(Replay { key: key.into(), live_polls: 0, body: None, edge: None, status: ReplayStatus::Checking, issue: None });
+        };
+        let publish = |key: &str, last: u64, seconds| update_replay(&proxy.state, key, |r| {
+            r.publish(crate::break_vod::Window { last, text: format!("window {last}") }, now + Duration::from_secs(seconds));
+        });
+        arm("one");
+        assert!(publish("one", 12, 0));
+        assert!(publish("one", 11, 5));
+        assert_eq!(http_get(proxy.port, "/break.m3u8?k=one"), (200, "window 12".into()));
+        assert_eq!(http_get(proxy.port, "/break.m3u8").0, 410);
+        assert_eq!(http_get(proxy.port, "/live.m3u8").0, 503);
+        assert!(publish("one", 13, 10));
+        assert!(!publish("one", 13, 35));
+        assert!(!publish("one", 14, 36));
+        assert_eq!(proxy.playback_state().replay, ReplayStatus::Unavailable);
+        arm("two");
+        assert!(!publish("one", 15, 37));
+        assert!(publish("two", 22, 38));
+        assert_eq!(http_get(proxy.port, "/break.m3u8?k=one").0, 410);
+        proxy.set_auth(Some("test".into()));
+        assert!(!publish("two", 23, 39));
+        assert_eq!(http_get(proxy.port, "/break.m3u8?k=two").0, 410);
+        arm("three");
+        proxy.stop();
+        assert!(!publish("three", 24, 40));
+        assert_eq!(proxy.playback_state().replay, ReplayStatus::Idle);
+    }
+
+    /// Opt-in integration exercise. No account or TV. A synthetic break holds
+    /// the loopback window open while a real guest recording advances.
+    #[test]
+    #[ignore = "requires a live OT_RECORDING_TEST_CHANNEL and ffmpeg"]
+    fn guest_recording_decodes_and_advances_during_simulated_break() {
+        use super::{Duration, Instant, ReplayStatus};
+        let login = std::env::var("OT_RECORDING_TEST_CHANNEL").unwrap();
+        let tw = crate::twitch::Twitch::new(Default::default(), None);
+        let proxy = Proxy::start_for_player(tw, 0, 1080, Arc::new(|_| {})).unwrap();
+        let start = Instant::now();
+        let mut first = None;
+        loop {
+            {
+                let mut g = proxy.state.lock().unwrap();
+                g.in_break = true;
+                g.last_ad_at = Some(Instant::now());
+            }
+            proxy.request_replay(&login);
+            assert_ne!(proxy.playback_state().replay, ReplayStatus::Unavailable);
+            assert!(start.elapsed().as_secs() < 38, "no advancing recording");
+            if let Some(url) = proxy.replay_url() {
+                let path = url.split_once(&format!(":{}", proxy.port)).unwrap().1;
+                let (code, body) = http_get(proxy.port, path);
+                assert_eq!(code, 200);
+                let p = crate::hls::parse_media(&body, &url, "");
+                assert_eq!(p.segments.len(), 4);
+                if let Some(seq) = first {
+                    if p.media_sequence > seq {
+                        println!("recording moved forward by {} segment(s)", p.media_sequence - seq);
+                        proxy.stop();
+                        assert_eq!(http_get(proxy.port, path).0, 410);
+                        break;
+                    }
+                } else {
+                    first = Some(p.media_sequence);
+                    let output = std::process::Command::new("ffmpeg")
+                        .args(["-v","error","-nostdin","-rw_timeout","6000000","-i",&url,"-map","0:v:0",
+                            "-map","0:a:0","-t","1","-progress","pipe:1","-f","null","-"])
+                        .output().unwrap();
+                    // Never print ffmpeg diagnostics, which can include signed CDN URLs.
+                    let decoded = String::from_utf8_lossy(&output.stdout).lines().filter_map(|s|
+                        s.strip_prefix("frame=")?.trim().parse::<usize>().ok()).max().unwrap_or(0);
+                    assert!(output.status.success() && decoded > 0, "recording failed to decode");
+                    println!("decoded {decoded} video frames with audio from the loopback recording");
+                }
+            }
+            std::thread::sleep(Duration::from_millis(250));
+        }
+    }
+
+    #[test]
+    fn concurrent_vod_requests_share_a_single_refresh() {
+        use std::sync::{Barrier, Mutex, atomic::{AtomicUsize, Ordering}};
+        let state = Mutex::new(State::new(720));
+        state.lock().unwrap().vod = "https://example.test/archive/index.m3u8".into();
+        let start = Barrier::new(4);
+        let calls = AtomicUsize::new(0);
+        std::thread::scope(|scope| {
+            let handles: Vec<_> = (0..4).map(|_| scope.spawn(|| {
+                start.wait();
+                super::vod_playlist(&state, Some(0), |_| {
+                    calls.fetch_add(1, Ordering::Relaxed);
+                    std::thread::sleep(std::time::Duration::from_millis(30));
+                    Ok("#EXTM3U\nfirst.ts\n#EXT-X-ENDLIST\n".into())
+                }).unwrap().unwrap()
+            })).collect();
+            let bodies: Vec<_> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+            assert!(bodies.iter().all(|body| Arc::ptr_eq(body, &bodies[0])));
+        });
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn superseded_vod_fetch_cannot_overwrite_the_current_cache() {
+        let proxy = Proxy { state: Arc::new(std::sync::Mutex::new(State::new(720))), wake: Arc::new(std::sync::Condvar::new()), port: 0 };
+        let old = "https://example.test/old/index.m3u8";
+        for next in ["https://example.test/new/index.m3u8", old] {
+            proxy.vod_url(old);
+            let old_body = super::vod_playlist(&proxy.state, None, |src| {
+                assert_eq!(src, old);
+                proxy.vod_url(next);
+                super::vod_playlist(&proxy.state, None, |src| {
+                    assert_eq!(src, next);
+                    Ok("#EXTM3U\nnew.ts\n#EXT-X-ENDLIST\n".into())
+                }).unwrap();
+                Ok("#EXTM3U\nold.ts\n".into())
+            }).unwrap().unwrap();
+            assert!(old_body.contains("/old/old.ts"));
+            assert!(!proxy.vod_recording());
+            let current = super::vod_playlist(&proxy.state, None, |_| panic!("current playlist should be cached")).unwrap().unwrap();
+            assert!(current.contains("new.ts"));
+            assert!(!current.contains("old.ts"));
+        }
+    }
+
+    #[test]
+    fn delayed_request_for_old_vod_url_is_gone() {
+        let tw = crate::twitch::Twitch::new(Default::default(), None);
+        let proxy = Proxy::start(tw, 0, 720, Arc::new(|_| {})).unwrap();
+        let old = proxy.vod_url("http://127.0.0.1:1/old");
+        proxy.vod_url("http://127.0.0.1:1/new");
+        let path = old.split_once("/vod.m3u8").unwrap().1;
+        let (status, _) = http_get(proxy.port, &format!("/vod.m3u8{path}"));
+        assert_eq!(status, 410);
+        assert_eq!(http_get(proxy.port, "/vod.m3u8?n=invalid").0, 410);
+    }
+
+    #[test]
+    fn ad_only_polls_never_reach_the_player_and_clean_video_recovers() {
+        use super::{BreakPicture, Duration, Instant};
+        let tw = crate::twitch::Twitch::new(Default::default(), None);
+        let mut session = crate::live::LiveSession::new(&tw, "test", 1080);
+        let proxy = Proxy::start_for_player(tw, 0, 1080, Arc::new(|_| {})).unwrap();
+        let media = |body| crate::hls::parse_media(body, "https://example.test/media.m3u8", "twitch-stitched-ad").segments;
+        let ad = media("#EXT-X-CUE-OUT:30\n#EXT-X-MAP:URI=\"commercial-init.mp4\"\n#EXTINF:2,live\ncommercial.mp4\n");
+        let clean = media("#EXT-X-MAP:URI=\"picture-init.mp4\"\n#EXTINF:2,live\nbackup.mp4\n");
+        let publish = |s: &crate::live::LiveSession| {
+            let mut g = proxy.state.lock().unwrap();
+            let seq = s.timeline.stats.main + s.timeline.stats.backup;
+            if seq > g.playlist_seq {
+                g.publish_playlist(seq, Arc::from(s.timeline.render()));
+            }
+            g.publish_break(s);
+        };
+        session.timeline.push(&ad, &ad, "live");
+        session.last_ad_at = Some(Instant::now());
+        publish(&session);
+        let snapshot = proxy.playback_state();
+        assert_eq!(snapshot.break_picture, BreakPicture::Waiting);
+        assert!(snapshot.break_advancing);
+        assert_eq!(http_get(proxy.port, "/live.m3u8").0, 503);
+        session.timeline.push(&ad, &clean, "live");
+        session.small_backup = true;
+        publish(&session);
+        let (code, body) = http_get(proxy.port, "/live.m3u8");
+        assert_eq!(code, 200);
+        assert!(body.contains("backup.mp4") && !body.contains("commercial"));
+        let now = Instant::now();
+        {
+            let g = proxy.state.lock().unwrap();
+            assert_eq!(g.picture_at(now + Duration::from_secs(1)), BreakPicture::Small);
+            assert_eq!(g.picture_at(now + Duration::from_secs(5)), BreakPicture::Waiting);
+            assert!(!g.break_advancing(now + Duration::from_secs(20)));
+        }
+        for _ in 0..320 {
+            session.timeline.push(&ad, &ad, "live");
+            publish(&session);
+        }
+        assert_eq!(http_get(proxy.port, "/live.m3u8").1, body);
+        session.timeline.push(&media("#EXTINF:2,live\nmain.mp4\n"), &[], "live");
+        publish(&session);
+        assert_eq!(proxy.playback_state().break_picture, BreakPicture::Off);
+        let body = http_get(proxy.port, "/live.m3u8").1;
+        assert!(body.contains("main.mp4") && !body.contains("commercial"));
+        proxy.stop();
+        assert_eq!(proxy.playback_state().break_picture, BreakPicture::Off);
+    }
+
+    #[test]
+    fn early_publication_updates_status_and_cannot_outlive_a_channel_switch() {
+        let tw = crate::twitch::Twitch::new(Default::default(), None);
+        let mut session = crate::live::LiveSession::new(&tw, "first", 720);
+        let segments = crate::hls::parse_media("#EXTM3U\n#EXTINF:2,live\nfirst.ts\n", "https://example.test/master.m3u8", "ads").segments;
+        session.timeline.push(&segments, &[], "live");
+        let state = std::sync::Mutex::new(State::new(720));
+        super::publish_clean_main(&state, 0, Some("first"), &session.main, &session.timeline);
+        state.lock().unwrap().requests = 4;
+        let status = super::status_body(&state).unwrap();
+        let status: serde_json::Value = serde_json::from_str(&status).unwrap();
+        assert_eq!(status["requests"], 4);
+        assert_eq!(status["generation"], 1);
+        assert_eq!(status["playlist_seq"], 1);
+        assert_eq!(status["refreshing"], true);
+
+        state.lock().unwrap().reset_live(Some("second".into()));
+        super::publish_clean_main(&state, 0, Some("first"), &session.main, &session.timeline);
+        let state = state.lock().unwrap();
+        assert!(state.playlist.is_empty() && state.last_status.is_none());
+        assert_eq!(state.generation, 1);
+    }
+
+    #[test]
+    fn auth_failure_applies_only_to_the_current_live_session_and_credential() {
+        use crate::gate::{classify_error, Failure};
+        let mut state = State::new(720);
+        state.auth = Some("new-fixture".into());
+        assert!(!state.reject_expired_auth(0, Some("old-fixture")));
+        state.reset_live(Some("new-channel".into()));
+        assert!(!state.reject_expired_auth(0, Some("new-fixture")));
+        assert!(!state.reject_expired_auth(1, Some("new-fixture")));
+        state.want = None;
+        state.offline_streak = 2;
+        assert!(state.reject_expired_auth(1, Some("new-fixture")));
+        assert_eq!(state.offline_streak, 0);
+        assert!(!state.offline);
+        let err = anyhow::anyhow!(state.error.unwrap());
+        assert_eq!(classify_error(&err, false), Failure::SignInRequired);
+    }
+
+    #[test]
+    fn poisoned_vod_state_fails_without_fetching_or_panicking_in_the_request() {
+        let state = std::sync::Mutex::new(State::new(720));
+        let _ = std::panic::catch_unwind(|| {
+            let _guard = state.lock().unwrap();
+            panic!("poison the fixture lock");
+        });
+        let error = super::vod_playlist(&state, None, |_| panic!("must not fetch from a poisoned state")).unwrap_err();
+        assert_eq!(error.to_string(), "proxy state lock poisoned");
+    }
+
+    #[test]
     fn read_line_limited_rejects_oversized_line() {
         let mut ok = BufReader::new(&b"GET /live.m3u8 HTTP/1.1\r\n"[..]);
         let mut buf = String::new();
@@ -749,6 +1578,67 @@ mod tests {
     }
 
     #[test]
+    fn retry_wait_is_cancelled_by_switch_and_stop_even_before_waiting() {
+        use std::time::Duration;
+        let proxy = Proxy { state: Arc::new(std::sync::Mutex::new(State::new(720))), wake: Arc::new(std::sync::Condvar::new()), port: 0 };
+        assert!(super::wait_for_retry(proxy.state.lock().unwrap(), &proxy.wake, 0, Duration::ZERO));
+        proxy.switch("other");
+        assert!(!super::wait_for_retry(proxy.state.lock().unwrap(), &proxy.wake, 0, Duration::from_secs(1)));
+        let waiting = proxy.clone();
+        // Taking the state lock here lets the test force a change during the wait,
+        // without depending on a timing race or a wall-clock threshold.
+        let (tx, rx) = std::sync::mpsc::channel();
+        let task = std::thread::spawn(move || {
+            let g = waiting.state.lock().unwrap();
+            tx.send(()).unwrap();
+            super::wait_for_retry(g, &waiting.wake, 1, Duration::from_secs(5))
+        });
+        rx.recv().unwrap();
+        proxy.stop();
+        assert!(!task.join().unwrap());
+    }
+
+    #[test]
+    fn restart_pool_learns_late_feeds_but_never_replaces_them_during_a_break() {
+        let tw = crate::twitch::Twitch::new(Default::default(), None);
+        let mut state = State::new(1080);
+        let mut session = crate::live::LiveSession::new(&tw, "channel", 1080);
+        let mut pool = session.take_backup_pool();
+        pool[0].1 = Some("full".into());
+        session.restore_backup_pool(pool.clone());
+        session.timeline.stats.main = 1;
+        state.session = Some(session);
+        state.remember_clean_backups();
+        assert!(state.backup_pool[1].1.is_none());
+        pool[1].1 = Some("small".into());
+        state.session.as_mut().unwrap().restore_backup_pool(pool.clone());
+        state.remember_clean_backups();
+        assert_eq!(state.backup_pool[1].1.as_deref(), Some("small"));
+        state.in_break = true;
+        pool[1].1 = Some("during-break".into());
+        state.session.as_mut().unwrap().restore_backup_pool(pool);
+        state.remember_clean_backups();
+        assert_eq!(state.backup_pool[1].1.as_deref(), Some("small"));
+    }
+
+    #[test]
+    fn only_same_channel_restarts_reuse_backups_and_account_changes_expire_vod() {
+        let tw = crate::twitch::Twitch::new(Default::default(), None);
+        let mut state = State::new(1080);
+        state.pool_login = "channel".into();
+        state.backup_pool = crate::live::LiveSession::new(&tw, "channel", 1080).take_backup_pool();
+        let proxy = Proxy { state: Arc::new(std::sync::Mutex::new(state)), wake: Arc::new(std::sync::Condvar::new()), port: 0 };
+        proxy.switch("CHANNEL");
+        assert!(!proxy.state.lock().unwrap().backup_pool.is_empty());
+        proxy.switch("next");
+        assert!(proxy.state.lock().unwrap().backup_pool.is_empty());
+        proxy.vod_url("https://example.test/vod");
+        let epoch = proxy.state.lock().unwrap().vod_epoch;
+        proxy.set_auth(Some("new-fixture".into()));
+        assert!(super::vod_playlist(&proxy.state, Some(epoch), |_| panic!("stale VOD must not fetch")).unwrap().is_none());
+    }
+
+    #[test]
     fn switching_or_stopping_discards_the_old_live_channel() {
         let tw = crate::twitch::Twitch::new(Default::default(), None);
         for next in [Some("next_channel"), None] {
@@ -757,7 +1647,7 @@ mod tests {
             old.playlist = "previous playlist".into();
             old.playlist_seq = 42;
             old.last_publish = Some(std::time::Instant::now());
-            old.last_status = Some(serde_json::json!({"login": "previous_channel"}));
+            old.last_status = Some(Arc::new(serde_json::json!({"login": "previous_channel"})));
             old.in_break = true;
             old.breaks = 4;
             old.offline = true;
@@ -803,5 +1693,74 @@ mod tests {
         let tok = proxy.state.lock().unwrap().api_token.clone();
         assert_eq!(http_get(proxy.port, &format!("/debug/log?t={tok}")), (200, "line1\n".into()));
         assert_eq!(http_get(proxy.port, &format!("/debug/status?t={tok}")), (200, r#"{"ok":true}"#.into()));
+    }
+
+    #[test]
+    fn offline_evidence_requires_confirmation() {
+        use super::{offline_confirms, offline_evidence, offline_streak_update, OfflineEvidence};
+        let http404 = anyhow::anyhow!("HTTP 404");
+        let strong = anyhow::anyhow!("offline or no token for x (popout/lg_web_tv)");
+        let network = anyhow::anyhow!("HTTP 502");
+        assert_eq!(offline_evidence(&http404), OfflineEvidence::Http404);
+        assert_eq!(offline_evidence(&strong), OfflineEvidence::Strong);
+        assert_eq!(offline_evidence(&network), OfflineEvidence::None);
+        // The old substring test latched on "HTTP 404" anywhere: a parsed status of
+        // 4040 (or a 404 mentioned after a real 502) is not offline evidence.
+        assert_eq!(offline_evidence(&anyhow::anyhow!("HTTP 4040")), OfflineEvidence::None);
+        assert_eq!(offline_evidence(&anyhow::anyhow!("HTTP 502: see HTTP 404")), OfflineEvidence::None);
+
+        // One transient 404 confirms nothing; the beastyqt pattern (404 every refresh)
+        // confirms promptly at the third.
+        let mut streak = offline_streak_update(0, OfflineEvidence::Http404);
+        assert!(!offline_confirms(streak));
+        streak = offline_streak_update(streak, OfflineEvidence::None);
+        assert_eq!(streak, 1, "other-class failures neither add nor reset");
+        streak = offline_streak_update(streak, OfflineEvidence::Http404);
+        assert!(!offline_confirms(streak));
+        streak = offline_streak_update(streak, OfflineEvidence::Http404);
+        assert!(offline_confirms(streak));
+
+        // Semantic misses weigh double: one alone is not enough, two confirm, and
+        // Strong + Http404 confirms.
+        let s1 = offline_streak_update(0, OfflineEvidence::Strong);
+        assert!(!offline_confirms(s1));
+        assert!(offline_confirms(offline_streak_update(s1, OfflineEvidence::Http404)));
+        assert!(offline_confirms(offline_streak_update(s1, OfflineEvidence::Strong)));
+    }
+
+    #[test]
+    fn network_class_errors_are_recognized() {
+        use super::is_network_error;
+        assert!(is_network_error(&anyhow::anyhow!("HTTP 502")));
+        assert!(is_network_error(&anyhow::anyhow!("HTTP 500")));
+        assert!(is_network_error(&anyhow::anyhow!("Dns Failed: lookup")));
+        assert!(is_network_error(&anyhow::anyhow!("CONNECTION reset by peer")));
+        assert!(is_network_error(&anyhow::anyhow!("TimedOut")));
+        assert!(!is_network_error(&anyhow::anyhow!("HTTP 404")));
+        assert!(!is_network_error(&anyhow::anyhow!("offline or no token for x")));
+        assert!(!is_network_error(&anyhow::anyhow!("master without variants")));
+    }
+
+    #[test]
+    fn cadence_sleep_counts_refresh_work_toward_the_interval() {
+        use super::cadence_sleep;
+        use std::time::Duration;
+        assert_eq!(cadence_sleep(1900, None), Duration::from_millis(1900));
+        assert_eq!(cadence_sleep(1900, Some(Duration::from_millis(500))), Duration::from_millis(1400));
+        // Work longer than the interval: floor wait, never a spin.
+        assert_eq!(cadence_sleep(1900, Some(Duration::from_secs(5))), Duration::from_millis(super::REFRESH_MIN_WAIT_MS));
+        assert_eq!(cadence_sleep(1000, Some(Duration::from_millis(999))), Duration::from_millis(super::REFRESH_MIN_WAIT_MS));
+    }
+
+    #[test]
+    fn switching_clears_offline_streak_and_network_mark() {
+        let mut state = State::new(1080);
+        state.offline_streak = 2;
+        state.network_down = true;
+        state.offline = true;
+        state.reset_live(Some("next".into()));
+        assert_eq!(state.offline_streak, 0);
+        assert!(!state.network_down);
+        assert!(!state.offline);
     }
 }

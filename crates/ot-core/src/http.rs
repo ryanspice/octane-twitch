@@ -10,6 +10,29 @@ const MAX_BYTES: u64 = 16 * 1024 * 1024;
 /// anything past this is truncated garbage or a hostile response.
 const MAX_TEXT_BYTES: u64 = 1024 * 1024;
 
+#[derive(Debug)]
+struct StatusError(u16, String);
+
+impl std::fmt::Display for StatusError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "HTTP {}", self.0)?;
+        if !self.1.is_empty() {
+            write!(f, ": {}", self.1)?;
+        }
+        Ok(())
+    }
+}
+
+impl std::error::Error for StatusError {}
+
+pub(crate) fn unauthorized(e: &anyhow::Error) -> bool {
+    status(e) == Some(401)
+}
+
+pub(crate) fn status(e: &anyhow::Error) -> Option<u16> {
+    e.downcast_ref::<StatusError>().map(|e| e.0)
+}
+
 pub fn strip_query(url: &str) -> &str {
     url.split('?').next().unwrap_or(url)
 }
@@ -30,10 +53,7 @@ fn error_body(r: ureq::Response) -> String {
 
 pub fn sanitize_error(e: ureq::Error) -> anyhow::Error {
     match e {
-        ureq::Error::Status(code, r) => {
-            let body = error_body(r);
-            anyhow::anyhow!("HTTP {code}{}", if body.is_empty() { String::new() } else { format!(": {body}") })
-        }
+        ureq::Error::Status(code, r) => StatusError(code, error_body(r)).into(),
         ureq::Error::Transport(t) => {
             let mut msg = String::new();
             if let Some(url) = t.url() {
@@ -60,6 +80,7 @@ pub fn agent(user_agent: &str) -> Agent {
         .timeout_connect(Duration::from_secs(8))
         .timeout_read(Duration::from_secs(10))
         .timeout_write(Duration::from_secs(10))
+        .timeout(Duration::from_secs(30))
         .max_idle_connections_per_host(4)
         .redirects(3)
         .build()
@@ -73,7 +94,10 @@ pub fn agent_fast(user_agent: &str) -> Agent {
         .timeout_connect(Duration::from_millis(900))
         .timeout_read(Duration::from_millis(1500))
         .timeout_write(Duration::from_millis(900))
-        .max_idle_connections_per_host(2)
+        .timeout(Duration::from_secs(3))
+        // Room for every concurrent backup way on one host (polls up to 4 ways): an idle limit
+        // below the poll count discards half the connections to a TLS handshake every refresh.
+        .max_idle_connections_per_host(8)
         .redirects(3)
         .build()
 }
@@ -84,7 +108,11 @@ pub fn capped_text(r: ureq::Response, cap: u64) -> anyhow::Result<String> {
     let mut v = Vec::new();
     r.into_reader().take(cap + 1).read_to_end(&mut v)?;
     anyhow::ensure!(v.len() as u64 <= cap, "response exceeds {cap} bytes");
-    Ok(String::from_utf8_lossy(&v).into_owned())
+    // Valid UTF-8 (the playlist/GQL norm) moves the buffer with no second copy.
+    Ok(match String::from_utf8(v) {
+        Ok(s) => s,
+        Err(e) => String::from_utf8_lossy(&e.into_bytes()).into_owned(),
+    })
 }
 
 pub fn get_bytes(a: &Agent, url: &str) -> anyhow::Result<Vec<u8>> {
@@ -110,14 +138,7 @@ pub fn get_text(a: &Agent, url: &str) -> anyhow::Result<String> {
 /// Fetch a signed HLS playlist. Usher's error body can echo the signed URL
 /// before the error code, so retain the code alone for classification and logs.
 pub fn get_hls(a: &Agent, url: &str) -> anyhow::Result<String> {
-    match a.get(url).call() {
-        Ok(r) => Ok(r.into_string()?),
-        Err(ureq::Error::Status(status, r)) => {
-            let body = error_body(r);
-            anyhow::bail!("HTTP {status}: {body}");
-        }
-        Err(e) => Err(sanitize_error(e)),
-    }
+    get_text(a, url)
 }
 
 #[cfg(test)]

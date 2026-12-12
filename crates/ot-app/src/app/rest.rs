@@ -30,23 +30,26 @@ impl App {
 
     /// Every frame: focus resting long enough on a tile asks ahead what opening it asks.
     pub(super) fn rest_tick(&mut self, catalog: &Catalog) {
-        let card = self.focused_card().filter(|_| self.hold.menu.is_none() && self.hold.moving.is_none()).cloned();
-        let key = card.as_ref().map(|c| format!("{:?}:{}:{:?}", self.screen, c.id, c.kind)).unwrap_or_default();
-        if self.rest.0 != key {
-            self.rest = (key, Instant::now(), false);
+        let focused = self.focused_card().filter(|_| self.hold.menu.is_none() && self.hold.moving.is_none());
+        let unchanged = match (self.rest.0.as_ref(), focused) {
+            (Some((screen, id, kind)), Some(card)) => *screen == self.screen && *id == card.id && *kind == card.kind,
+            (None, None) => true,
+            _ => false,
+        };
+        if !unchanged {
+            self.rest = (focused.map(|c| (self.screen, c.id.clone(), c.kind.clone())), Instant::now(), false);
         }
-        let Some(c) = card else { return };
-        let c = &c;
-        let wait = if c.kind == Kind::Category { REST_LONG_MS } else { REST_MS };
+        let Some((_, id, kind)) = &self.rest.0 else { return };
+        let wait = if *kind == Kind::Category { REST_LONG_MS } else { REST_MS };
         if self.rest.2 || self.rest.1.elapsed().as_millis() < wait {
             return;
         }
         self.rest.2 = true;
-        let asks = match c.kind {
-            Kind::Channel | Kind::Fav => vec![Ask::Channel(c.id.clone()), Ask::ChannelRows(c.id.clone())],
-            Kind::Video => vec![Ask::PlayVideo(c.id.clone(), None)],
-            Kind::Clip => vec![Ask::PlayClip(c.id.clone())],
-            Kind::Category => vec![Ask::Category(c.id.clone())],
+        let asks = match kind {
+            Kind::Channel | Kind::Fav => vec![Ask::Channel(id.clone()), Ask::ChannelRows(id.clone())],
+            Kind::Video => vec![Ask::PlayVideo(id.clone(), None)],
+            Kind::Clip => vec![Ask::PlayClip(id.clone())],
+            Kind::Category => vec![Ask::Category(id.clone())],
             Kind::Stream => return,
         };
         catalog.ahead(asks);

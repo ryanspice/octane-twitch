@@ -1,0 +1,201 @@
+//! Short, independent live-style window on the current broadcast's recording.
+//! The recording's clock, target duration and container can all differ from
+//! live. Never insert these segments into the live timeline.
+
+use crate::{favorites::parse_iso_ms, hls, http, twitch::Twitch, vod, vodplay};
+use std::fmt::Write;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+pub(crate) struct Recording {
+    uri: String,
+    created_ms: u64,
+}
+
+pub(crate) struct Window {
+    pub last: u64,
+    pub text: String,
+}
+
+fn current(info: &vod::LiveUpdate) -> Option<(&str, u64)> {
+    let archive = info.archive.as_ref()?;
+    let start = parse_iso_ms(&info.started_at);
+    let created = parse_iso_ms(&archive.created_at);
+    // LiveInfo lists the newest RECORDING separately from the live stream.
+    // In particular it can still point to the previous stream after a restart.
+    if start == 0 || created == 0 || start.abs_diff(created) > 60_000
+        || archive.id.is_empty() || !archive.id.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    Some((&archive.id, created))
+}
+
+impl Recording {
+    /// Report only fixed categories. Raw upstream messages may contain signed URLs.
+    pub fn open(tw: &Twitch, login: &str, height: u32) -> Result<Self, &'static str> {
+        use crate::gate::{classify_error, Failure};
+        let info = vod::live_info(tw, login).map_err(|e| match classify_error(&e, false) {
+            Failure::Network => "live_network",
+            _ => "live_lookup",
+        })?.ok_or("offline")?;
+        let (id, created_ms) = current(&info).ok_or("no_current_recording")?;
+        // As in normal VOD playback, ask as a guest first. A restricted
+        // recording needs the viewer's own account to grant access.
+        let resolve = |guest| {
+            let token = vodplay::vod_token(tw, id, "popout", &tw.cfg.platform, guest)
+                .map_err(|e| classify_error(&e, false))?;
+            if vodplay::token_refuses(&token) {
+                return Err(Failure::Forbidden);
+            }
+            let master = vodplay::vod_master_url(id, &token, false);
+            let text = http::get_hls(tw.fast_agent(), &master).map_err(|e| classify_error(&e, false))?;
+            Ok((master, text))
+        };
+        let (master, text) = match resolve(true) {
+            Err(Failure::SubOnly | Failure::Forbidden) if tw.auth.is_some() => resolve(false),
+            r => r,
+        }.map_err(|reason| match reason {
+            Failure::Forbidden | Failure::SubOnly | Failure::SignInRequired => "recording_restricted",
+            Failure::Network => "recording_network",
+            _ => "recording_lookup",
+        })?;
+        let variant = hls::parse_master(&text, &master).into_iter().find(|v|
+            v.height <= height.min(720) && v.uri.starts_with("https://")
+                && (v.codecs.is_empty() || v.codecs.contains("avc1"))).ok_or("no_compatible_quality")?;
+        Ok(Self { uri: variant.uri, created_ms })
+    }
+
+    pub fn poll(&self, tw: &Twitch) -> anyhow::Result<Option<Window>> {
+        let text = http::get_hls(tw.fast_agent(), &self.uri)?;
+        let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_millis() as u64;
+        Ok(self.window(&tw.cfg, &text, now))
+    }
+
+    fn window(&self, cfg: &crate::config::Config, text: &str, now: u64) -> Option<Window> {
+        // Twitch's growing recordings are full EVENT playlists, starting at
+        // sequence zero. Reject features the shortened playlist cannot retain.
+        if !text.starts_with("#EXTM3U") || text.contains("BYTERANGE") || text.contains("#EXT-X-KEY:")
+            || text.contains("#EXT-X-GAP") || text.contains("#EXT-X-SKIP:") || text.contains("#EXT-X-PLAYLIST-TYPE:VOD") {
+            return None;
+        }
+        // A multi-hour recording has thousands of entries. Count their
+        // durations without allocating a resolved URL and title for each.
+        let (mut count, mut duration, mut longest) = (0u64, 0.0, 0.0f64);
+        let (mut disc, mut pending_disc, mut pending_duration) = (0u64, false, None);
+        for line in text.lines().map(str::trim) {
+            if let Some(value) = line.strip_prefix("#EXTINF:") {
+                if pending_duration.is_some() { return None; }
+                let seconds = value.split(',').next()?.parse::<f64>().ok()?;
+                if !seconds.is_finite() || seconds <= 0.0 { return None; }
+                pending_duration = Some(seconds);
+            } else if line == "#EXT-X-DISCONTINUITY" {
+                pending_disc = true;
+            } else if let Some(value) = line.strip_prefix("#EXT-X-DISCONTINUITY-SEQUENCE:") {
+                disc = value.parse().ok()?;
+            } else if !line.is_empty() && !line.starts_with('#') {
+                let seconds = pending_duration.take()?;
+                duration += seconds;
+                longest = longest.max(seconds);
+                count += 1;
+                if std::mem::take(&mut pending_disc) { disc = disc.checked_add(1)?; }
+            }
+        }
+        if count < 3 || pending_duration.is_some() { return None; }
+        // VOD playlists often have no program dates. Bound the age using
+        // the recording's creation time and its complete duration.
+        let edge = self.created_ms.checked_add((duration * 1000.0).round() as u64)?;
+        if now.saturating_sub(edge) > 90_000 || edge.saturating_sub(now) > 15_000 {
+            return None;
+        }
+        // Parse the full cue and map history but materialize only the tail.
+        let first = count.saturating_sub(4);
+        let (media, _) = hls::parse_media_since(text, &self.uri, &cfg.ad_class, Some(first));
+        let tail = media.segments.as_slice();
+        if media.ended || media.ad_daterange || media.media_sequence != 0 || tail.len() as u64 != count - first
+            || !(1.0..=20.0).contains(&media.target_duration) || longest.round() > media.target_duration {
+            return None;
+        }
+        let disc = disc.checked_sub(tail.iter().filter(|s| s.discontinuity).count() as u64)?;
+        let mut text = format!("#EXTM3U\n#EXT-X-VERSION:6\n#EXT-X-TARGETDURATION:{}\n#EXT-X-MEDIA-SEQUENCE:{}\n#EXT-X-DISCONTINUITY-SEQUENCE:{disc}\n",
+            media.target_duration.ceil() as u64, tail[0].seq);
+        let mut map = None;
+        for s in tail {
+            // Empty titles are normal for recordings. Explicit markers win.
+            if s.ad_marker || (!s.title.is_empty() && s.title != cfg.live_title) || !s.uri.starts_with("https://") {
+                return None;
+            }
+            if s.discontinuity {
+                text.push_str("#EXT-X-DISCONTINUITY\n");
+            }
+            if s.map.as_deref() != map {
+                map = s.map.as_deref();
+                let line = map.filter(|m| m.starts_with("#EXT-X-MAP:URI=\"https://"))?;
+                writeln!(text, "{line}").ok()?;
+            }
+            writeln!(text, "#EXTINF:{:.3},\n{}", s.duration, s.uri).ok()?;
+        }
+        Some(Window { last: tail.last()?.seq, text })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const RAW: &str = "#EXTM3U\n#EXT-X-PLAYLIST-TYPE:EVENT\n#EXT-X-TARGETDURATION:10\n#EXT-X-DISCONTINUITY\n#EXTINF:10,\n0.ts\n#EXT-X-MAP:URI=\"init.mp4\"\n#EXTINF:10,\n1.m4s\n#EXTINF:10,\n2.m4s\n#EXT-X-DISCONTINUITY\n#EXTINF:10,\n3.m4s\n#EXTINF:10,\n4.m4s\n";
+
+    fn window(text: &str, now: u64) -> Option<Window> {
+        Recording { uri: "https://cdn.test/v/index.m3u8".into(), created_ms: 100_000 }
+            .window(&Default::default(), text, now)
+    }
+
+    #[test]
+    fn recording_rolls_forward_with_its_own_map_and_clock() {
+        let w = window(RAW, 180_000).unwrap();
+        assert_eq!(w.last, 4);
+        assert!(w.text.contains("#EXT-X-MEDIA-SEQUENCE:1\n#EXT-X-DISCONTINUITY-SEQUENCE:1"));
+        assert!(w.text.contains("#EXT-X-MAP:URI=\"https://cdn.test/v/init.mp4\""));
+        assert!(!w.text.contains("0.ts") && !w.text.contains("ENDLIST"));
+        assert_eq!(w.text.matches("#EXTINF:").count(), 4);
+        assert!(w.text.contains("#EXT-X-DISCONTINUITY\n#EXTINF:10.000,\nhttps://cdn.test/v/3.m4s"));
+        let w = window(&format!("{RAW}#EXTINF:10,\n5.m4s\n"), 190_000).unwrap();
+        assert!(w.text.contains("#EXT-X-MEDIA-SEQUENCE:2\n"));
+        assert!(w.text.contains("init.mp4"));
+    }
+
+    #[test]
+    fn long_recording_retains_only_four_urls_and_respects_earlier_cue_state() {
+        let mut text = String::from("#EXTM3U\n#EXT-X-TARGETDURATION:10\n#EXT-X-DISCONTINUITY-SEQUENCE:7\n");
+        for i in 0..2200 {
+            if i == 1700 { text.push_str("#EXT-X-DISCONTINUITY\n"); }
+            writeln!(text, "#EXTINF:10,\n{i}.ts").unwrap();
+        }
+        let w = window(&text, 22_120_000).unwrap();
+        assert_eq!(w.text.matches("https://").count(), 4);
+        assert!(w.text.contains("#EXT-X-MEDIA-SEQUENCE:2196\n#EXT-X-DISCONTINUITY-SEQUENCE:8\n"));
+        let ad = text.replace("2194.ts\n", "2194.ts\n#EXT-X-CUE-OUT:60\n");
+        assert!(window(&ad, 22_120_000).is_none());
+        let missing = text.replacen("#EXTINF:10,\n", "", 1);
+        assert!(window(&missing, 22_120_000).is_none());
+    }
+
+    #[test]
+    fn reject_stale_finished_unsupported_or_ad_windows() {
+        assert!(window(RAW, 241_000).is_none());
+        assert!(window(RAW, 110_000).is_none());
+        for line in ["#EXT-X-ENDLIST", "#EXT-X-KEY:METHOD=AES-128", "#EXT-X-BYTERANGE:10",
+            "#EXT-X-GAP", "#EXT-X-MEDIA-SEQUENCE:99", "#EXTINF:NaN,\n5.ts", "#EXTINF:10,stitched-ad\n5.ts",
+            "#EXT-X-CUE-OUT:30\n#EXTINF:10,live\n5.ts"] {
+            assert!(window(&format!("{RAW}{line}\n"), 175_000).is_none(), "{line}");
+        }
+    }
+
+    #[test]
+    fn a_previous_broadcast_is_never_a_fallback() {
+        let mut info = vod::LiveUpdate { started_at: "2026-12-11T12:10:00Z".into(), ..Default::default() };
+        assert!(current(&info).is_none());
+        info.archive = Some(crate::history::Recording { id: "123".into(), created_at: "2026-12-11T12:00:05Z".into() });
+        assert!(current(&info).is_none());
+        info.started_at = "2026-12-11T12:00:00Z".into();
+        assert_eq!(current(&info).unwrap().0, "123");
+    }
+}

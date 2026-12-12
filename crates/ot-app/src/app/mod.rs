@@ -22,6 +22,7 @@ use std::time::{Duration, Instant};
 use ot_core::browse::{ChannelInfo, SuggestKind, Suggestion};
 use ot_core::gate::{self, Failure, GateInfo};
 use ot_core::i18n::{self, tr, trf, Lang};
+use ot_core::server::BreakPicture;
 use ot_core::vodplay::{self, ResumeEntry, SeekTrack};
 use ot_core::favorites::{self as favcore, FavoriteState, FavoritesList, FeedCache, LatestFeed};
 use ot_core::history::{self as hist, HistoryAnswer, WatchHistory};
@@ -60,6 +61,7 @@ const KEEP_EVERY_S: u64 = 15;
 
 /// The top menu (bolli menu.ts): Favorites after Home, and History before it with Watch History on its own page.
 const MENU_ALL: [&str; 6] = ["Home", "History", "Favorites", "Following", "Browse", "Search"];
+const MENU_WITHOUT_HISTORY: [&str; 5] = ["Home", "Favorites", "Following", "Browse", "Search"];
 /// A favorite's round card (bolli tiles.ts FAVORITE_CHANNEL, 148 px at 1280).
 const FAV_W: f32 = 222.0;
 const LEFT: f32 = 96.0;
@@ -111,6 +113,8 @@ pub enum Key {
     PlayPause,
     Rewind,
     FastForward,
+    ChannelUp,
+    ChannelDown,
 }
 
 #[derive(PartialEq, Clone, Copy, Debug)]
@@ -160,6 +164,8 @@ enum Set {
     ResumeStream,
     ReducedMotion,
     LoadingWord,
+    AutoNextOnEnd,
+    ChannelSwitcher,
     Language,
     Mature,
     Quality,
@@ -177,7 +183,7 @@ enum Set {
     Updates,
     Version,
 }
-const SETTINGS: [Set; 30] = [
+const SETTINGS: [Set; 32] = [
     Set::Profile,
     Set::StartPage,
     Set::Accent,
@@ -192,6 +198,8 @@ const SETTINGS: [Set; 30] = [
     Set::ResumeStream,
     Set::ReducedMotion,
     Set::LoadingWord,
+    Set::AutoNextOnEnd,
+    Set::ChannelSwitcher,
     Set::Language,
     Set::WatchHistory,
     Set::ClearHistory,
@@ -249,6 +257,8 @@ enum Act {
     Again,
     WatchLive,
     Back,
+    /// Return to `back_to` and refresh the list we came from (e.g., after clicking an ended stream).
+    BackRefresh,
     Reload,
     Unfollow,
     Cancel,
@@ -371,8 +381,14 @@ struct Toast {
 /// in resumes it without reloading the stream (no fresh ad break).
 struct Preserved {
     id: String,
-    live: bool,
+    kind: Kind,
     until: Instant,
+}
+
+impl Preserved {
+    fn matches(&self, card: &Card, now: Instant) -> bool {
+        self.kind == card.kind && self.id == card.id && now < self.until
+    }
 }
 
 /// Favorites' Latest Broadcasts as a grid (bolli favorites.ts: four past broadcasts a row): its first row's title, and
@@ -483,13 +499,24 @@ impl Rows {
     }
 }
 
+/// Kept independently of the visible screen's pager. Home can finish behind
+/// release notes, a direct playback launch, or another tab.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum HomeLoad {
+    Pending(Instant),
+    /// The first rows are usable while the worker fetches recommendations.
+    Enriching(Instant),
+    Ready,
+    Failed(bool),
+}
+
 pub struct App {
     /// The Octane mark in the menu's brand pill (made on first draw, once GL is up).
     logo: Option<crate::ui::gfx::Texture>,
     icons: Icons,
     sys_lang: Lang,
     menu_refresh: bool,
-    home_keep: bool,
+    home_load: HomeLoad,
     ov_drawn: std::cell::Cell<bool>,
     screen: Screen,
     home: Rows,
@@ -503,6 +530,7 @@ pub struct App {
     accent: AccentTheme,
     bg_cur: String,
     bg_prev: String,
+    bg_request: Option<draw_screens::HeroArtwork>,
     bg_fade: f32,
     // The top bar's sliding focus pill (flat accent fill, gentle stretch)
     nav_px: f32,
@@ -597,7 +625,7 @@ pub struct App {
     /// OK held on a tile: the press, the channel's menu, a favorite being moved.
     hold: hold::Hold,
     /// Focus resting on a tile: its key, since when, and whether it was asked ahead.
-    rest: (String, Instant, bool),
+    rest: (Option<(Screen, String, Kind)>, Instant, bool),
     /// Stalls of the playback on screen, and Auto's ceiling for the run.
     stalls: stall::Stalls,
     hist_answer: HistoryAnswer,
@@ -612,6 +640,18 @@ pub struct App {
     gate_answer: Option<(String, Option<GateInfo>)>,
     /// Live rewind: the live line, and the live stream to come back to while its recording plays.
     rw: rewind::Rewind,
+    /// A live stream that just ended while playing: waiting for `Ask::RaidTarget` before auto-advancing.
+    end_advance_for: Option<String>,
+    /// When the raid ask went out (a lost ask resolves as "no raid" after 10 s instead of waiting forever).
+    end_advance_at: Option<Instant>,
+    /// The one Home retry after an end-advance found no followed list loaded yet has been spent.
+    end_retried: bool,
+    /// The channel that triggered Auto-Next. The first target can be skipped once if already ended.
+    auto_next_from: Option<String>,
+    /// Home has answered at least once this run (and account): an empty followed list is then
+    /// truthful, so Auto-Next must not burn the 10 s raid timeout on a Home retry.
+    home_answered: bool,
+    raid_answer: Option<(String, Instant, Option<(String, String)>)>,
     /// Favorites Previews: the past broadcast whose picture moves in its tile.
     fav_pv: Option<String>,
     failed: Option<(String, Failure, bool)>,
@@ -687,13 +727,8 @@ pub struct App {
     list_fail: Option<(catalog::ListKey, bool)>,
     retry_due: Option<Instant>,
     retry_ms: u64,
-    /// The account changed (signed in / out): main hands it to the proxy.
-    pub proxy_auth: Option<Option<String>>,
     auth_token: Option<String>,
     qmenu: Option<usize>,
-    qpick: Option<u32>,
-    /// Remembered "Auto (max)": no fixed height, always the best available (and no stall step-down).
-    qauto_max: bool,
     pub quit: bool,
     upd: update::Upd,
 }
@@ -701,6 +736,10 @@ pub struct App {
 impl App {
     pub fn new(catalog: &Catalog, data_dir: &std::path::Path, account: Option<String>, auth_token: Option<String>) -> App {
         catalog.ask(Ask::Home);
+        Self::from_saved(data_dir, account, auth_token)
+    }
+
+    fn from_saved(data_dir: &std::path::Path, account: Option<String>, auth_token: Option<String>) -> App {
         let prefs = Prefs::load(data_dir);
         let chat_on = prefs.chat_shown;
         let recent = std::fs::read_to_string(data_dir.join("recent.json")).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default();
@@ -709,7 +748,7 @@ impl App {
             icons: Icons::default(),
             sys_lang: Lang::En,
             menu_refresh: false,
-            home_keep: false,
+            home_load: HomeLoad::Pending(Instant::now()),
             ov_drawn: std::cell::Cell::new(false),
             screen: Screen::Home,
             home: Rows::default(),
@@ -721,6 +760,7 @@ impl App {
             accent: AccentTheme::new(),
             bg_cur: String::new(),
             bg_prev: String::new(),
+            bg_request: None,
             bg_fade: 1.0,
             nav_px: 0.0,
             nav_pw: 0.0,
@@ -789,7 +829,7 @@ impl App {
             fav_touched: false,
             history: WatchHistory::load(&data_dir),
             hold: Default::default(),
-            rest: (String::new(), Instant::now(), false),
+            rest: (None, Instant::now(), false),
             stalls: Default::default(),
             hist_answer: HistoryAnswer::load(&data_dir),
             hist_asked: None,
@@ -799,6 +839,12 @@ impl App {
             gating: Gating::Open,
             gate_answer: None,
             rw: Default::default(),
+            end_advance_for: None,
+            end_advance_at: None,
+            end_retried: false,
+            auto_next_from: None,
+            home_answered: false,
+            raid_answer: None,
             fav_pv: None,
             failed: None,
             gate_ok: Default::default(),
@@ -843,11 +889,8 @@ impl App {
             list_fail: None,
             retry_due: None,
             retry_ms: pager::RETRY_FIRST_MS,
-            proxy_auth: None,
             auth_token,
             qmenu: None,
-            qpick: None,
-            qauto_max: false,
             chat_on,
             quit: false,
             upd: Default::default(),
@@ -903,13 +946,47 @@ impl App {
     pub fn on_msg(&mut self, m: Msg) {
         match m {
             Msg::Update(r) => self.on_update(r),
-            Msg::Home(rows) => {
-                self.list_answered();
-                self.home_keep = false;
+            Msg::HomeBase(epoch, base) => {
+                // During refresh keep the old rows and focus until the complete set arrives.
+                if self.home.rows.is_empty() && !base.rows.is_empty() {
+                    self.on_msg(Msg::Home(epoch, Ok(base)));
+                    if epoch == self.following_refresh.session() {
+                        self.home_load = HomeLoad::Enriching(Instant::now());
+                    }
+                }
+            }
+            Msg::Home(epoch, result) => {
+                if epoch != self.following_refresh.session() {
+                    crate::log(&format!("home: answer dropped: epoch {epoch} != session {} (screen {})", self.following_refresh.session(), self.screen_name()));
+                    return;
+                }
+                let catalog::HomeData { mut rows, followed_known } = match result {
+                    Ok(home) => home,
+                    Err(refused) => {
+                        self.home_load = HomeLoad::Failed(refused);
+                        self.list_failed(catalog::ListKey::Home, refused);
+                        return;
+                    }
+                };
+                self.home_answered |= followed_known;
+                if !followed_known {
+                    if let Some(prior) = self.home.rows.iter().find(|row| row.followed_live) {
+                        if let Some(discovery) = rows.iter_mut().find(|r| r.title == "Live channels we think you'll like") {
+                            discovery.cards.retain(|card| !prior.cards.iter().any(|followed| followed.id.eq_ignore_ascii_case(&card.id)));
+                        }
+                        rows.retain(|r| !r.cards.is_empty());
+                        rows.insert(0, prior.clone());
+                    }
+                }
+                self.home_load = HomeLoad::Ready;
+                crate::log(&format!("home: {} rows ready (epoch {epoch}, followed known: {followed_known})", rows.len()));
                 push_row_preview_images(&mut self.refresh_images, &rows);
                 self.home.keep(rows);
-                self.loading = false;
-                self.error = None;
+                if self.screen == Screen::Home {
+                    self.list_answered();
+                    self.loading = false;
+                    self.error = None;
+                }
             }
             Msg::Browse(cards) => {
                 self.list_answered();
@@ -964,8 +1041,23 @@ impl App {
                     self.play_ready = Some((id, url, hls));
                 }
             }
-            Msg::Gate(id, g) => self.gate_answer = Some((id, g)),
+            Msg::Gate(epoch, id, g) => {
+                if epoch != self.following_refresh.session() {
+                    crate::log(&format!("gate: answer for {id} dropped: epoch {epoch} != session {}", self.following_refresh.session()));
+                    return;
+                }
+                crate::log(&format!("gate: answer for {id} arrived ({})", g.is_some()));
+                self.gate_answer = Some((id, g));
+            }
             Msg::LiveInfo(login, u) => self.rw.answer = Some((login, u)),
+            Msg::RaidTarget(from, asked_at, target) => {
+                if self.end_advance_at == Some(asked_at)
+                    && self.end_advance_for.as_deref().is_some_and(|l| l.eq_ignore_ascii_case(&from))
+                    && !self.end_retried
+                {
+                    self.raid_answer = Some((from, asked_at, target));
+                }
+            }
             Msg::Failed(id, f, watch_live) => {
                 if self.playing.as_ref().is_some_and(|c| c.id == id && matches!(c.kind, Kind::Video | Kind::Clip)) {
                     self.failed = Some((id, f, watch_live));
@@ -1105,7 +1197,6 @@ impl App {
                 self.error = Some(e);
                 self.loading = false;
                 self.searching = false;
-                self.home_keep = false;
             }
         }
     }
@@ -1122,8 +1213,8 @@ impl App {
     }
 
     /// The top menu as Settings leave it (bolli menu.ts: History's item with Watch History on its own page).
-    fn menu_items(&self) -> Vec<&'static str> {
-        MENU_ALL.iter().copied().filter(|m| *m != "History" || self.prefs.history_mode == HistoryMode::Page).collect()
+    fn menu_items(&self) -> &'static [&'static str] {
+        if self.prefs.history_mode == HistoryMode::Page { &MENU_ALL } else { &MENU_WITHOUT_HISTORY }
     }
 
     fn menu_index(&self, name: &str) -> usize {
@@ -1178,6 +1269,16 @@ impl App {
                 self.screen = self.back_to;
                 self.playing = None;
             }
+            Act::BackRefresh => {
+                // The stream already ended: stop it outright (preserving would keep a dead
+                // stream loaded, and reopening it would only land on this prompt again).
+                player.stop();
+                self.preserved = None;
+                let target = self.back_to;
+                self.screen = target;
+                self.playing = None;
+                self.refresh_screen(target, catalog);
+            }
             Act::Unfollow => {
                 catalog.ask(Ask::Follow(self.ch_login.clone(), false));
                 self.screen = Screen::Channel;
@@ -1221,10 +1322,8 @@ impl App {
         }
     }
 
-    /// The preview pictures of the rows of the screen being shown: let go, so each is fetched again instead of
-    /// keeping the picture it had when the screen was left (pictures are kept by URL and never refresh by
-    /// themselves, so a stream that changed or ended would look as it did).
-    fn forget_screen_previews(&self, img: &mut Images) {
+    /// Refresh stale previews on returning to a list.
+    fn refresh_screen_previews(&self, img: &mut Images) {
         let mut urls = Vec::new();
         match self.screen {
             Screen::Home => push_row_preview_images(&mut urls, &self.home.rows),
@@ -1238,7 +1337,7 @@ impl App {
             _ => {}
         }
         for url in &urls {
-            img.forget(url);
+            img.forget_stale_preview(url);
         }
     }
 
@@ -1300,13 +1399,127 @@ impl App {
         if self.minimal_view_on() { 348.0 } else { 0.0 }
     }
 
-    pub(super) fn refresh_home(&mut self, catalog: &Catalog) {
-        if self.loading {
+    fn ask_home(&mut self, catalog: &Catalog) {
+        if matches!(self.home_load, HomeLoad::Enriching(_)) {
             return;
         }
-        self.loading = true;
-        self.home_keep = true;
+        if self.screen == Screen::Home {
+            self.loading = true;
+        }
+        if matches!(self.home_load, HomeLoad::Pending(_)) {
+            return;
+        }
+        self.home_load = HomeLoad::Pending(Instant::now());
         catalog.ask(Ask::Home);
+    }
+
+    /// Re-fetches the list screen we returned to (used when backing out of an already-ended stream).
+    fn refresh_screen(&mut self, screen: Screen, catalog: &Catalog) {
+        match screen {
+            Screen::Home => self.ask_home(catalog),
+            Screen::Following => self.refresh_following(catalog, true),
+            // Go Back from an ended stream must really refresh: drop the stale stamps so the
+            // ordinary loaders ask Twitch afresh instead of serving the last minute's answer.
+            Screen::Favorites => {
+                self.fav_asked = None;
+                self.ask_favorites(catalog);
+            }
+            Screen::History => {
+                self.hist_asked = None;
+                self.ask_history(catalog);
+                self.rebuild_history();
+            }
+            Screen::Browse => {
+                self.loading = true;
+                catalog.ask(Ask::Browse);
+            }
+            Screen::Category if !self.cat_name.is_empty() => {
+                self.loading = true;
+                catalog.ask(Ask::Category(self.cat_name.clone()));
+            }
+            Screen::Channel if !self.ch_login.is_empty() => {
+                catalog.ask(Ask::Channel(self.ch_login.clone()));
+                catalog.ask(Ask::ChannelRows(self.ch_login.clone()));
+            }
+            Screen::Search if !self.text.is_empty() => {
+                catalog.ask(Ask::Search(self.text.clone()));
+            }
+            _ => {}
+        }
+    }
+
+    /// Live followed channels in the exact Home screen order ("Live channels you follow"),
+    /// falling back to the Following tab's live row if Home hasn't loaded yet.
+    pub(super) fn followed_live_cards(&self) -> Vec<Card> {
+        followed_live_in(&self.home.rows).or_else(|| followed_live_in(&self.following.rows)).unwrap_or_default()
+    }
+
+    /// Picks the next (`delta = +1`) or previous (`delta = -1`) live followed channel in Home order,
+    /// skipping `current_login` when another live followed channel exists.
+    pub(super) fn next_followed_card(&self, current_login: &str, delta: isize) -> Option<Card> {
+        next_in_cards(&self.followed_live_cards(), current_login, delta)
+    }
+
+    /// Switches live playback directly to a target channel card (used by raid/auto-next and remote CH+/CH-).
+    pub(super) fn switch_live_card(&mut self, card: Card, player: &mut Player, catalog: &Catalog) {
+        self.record_last_stream(&card);
+        self.play_live(&card.id, player, catalog);
+        self.playing = Some(card);
+        self.screen = Screen::Player;
+        self.start_overlay();
+    }
+
+    /// A stream that was playing has ended, and its raid check came back (or timed out): follow the
+    /// raid target, else (Auto-Next on) the next live followed channel, else the ended screen (whose
+    /// Go Back refreshes the list the stream was opened from). Does nothing once the viewer has left
+    /// the player or switched channel meanwhile.
+    pub(super) fn resolve_end_advance(&mut self, from: &str, target: Option<(String, String)>, player: &mut Player, catalog: &Catalog) {
+        self.end_advance_for = None;
+        self.end_advance_at = None;
+        if !self.playing.as_ref().is_some_and(|c| c.id.eq_ignore_ascii_case(from)) {
+            return;
+        }
+        if let Some((target_login, target_name)) = target.filter(|(l, _)| !l.eq_ignore_ascii_case(from)) {
+            crate::log(&format!("player: {from} raided {target_login}; switching"));
+            self.toast(&trf("Raiding {0}…", &[&target_name]));
+            let card = Card { kind: Kind::Stream, id: target_login.clone(), login: target_login, title: target_name, ..Default::default() };
+            self.switch_live_card(card, player, catalog);
+            self.auto_next_from = Some(from.to_string());
+        } else if let Some(next) = self.next_followed_card(from, 1) {
+            crate::log(&format!("player: {from} ended; switching to next followed {}", next.id));
+            self.toast(&trf("Stream ended — switching to {0}", &[&next.id]));
+            self.switch_live_card(next, player, catalog);
+            self.auto_next_from = Some(from.to_string());
+        } else if !self.end_retried && !self.home_answered && self.account.is_some() && self.followed_live_cards().is_empty() {
+            // Neither Home nor Following has loaded this run (a History/Favorites start page, or
+            // a deep link straight into the stream): ask Home once and resolve as soon as it answers.
+            self.end_retried = true;
+            crate::log(&format!("player: {from} ended; no followed list loaded, asking Home once"));
+            self.ask_home(catalog);
+            self.end_advance_for = Some(from.to_string());
+            self.end_advance_at = Some(Instant::now());
+        } else {
+            self.show_stream_ended_prompt(from);
+        }
+    }
+
+    /// One fallback for a raid or Auto-Next target that ends before it plays.
+    fn retry_auto_next(&mut self, ended: &str, player: &mut Player, catalog: &Catalog) -> bool {
+        let Some(from) = self.auto_next_from.take() else { return false };
+        let Some(next) = next_after_unavailable(&self.followed_live_cards(), ended, &from) else { return false };
+        crate::log(&format!("player: auto-next target {ended} already ended; switching to {}", next.id));
+        self.toast(&trf("Stream ended — switching to {0}", &[&next.id]));
+        self.switch_live_card(next, player, catalog);
+        true
+    }
+
+    /// Shows the stream-ended prompt with Go Back (refreshes the originating list) as the primary button.
+    pub(super) fn show_stream_ended_prompt(&mut self, name: &str) {
+        self.show_prompt(
+            tr("This stream has ended."),
+            &trf("{0} is offline now.", &[name]),
+            vec![(tr("Go Back").into(), Act::BackRefresh), (trf("Go to {0}'s profile", &[name]), Act::Profile)],
+        );
     }
 
     fn go(&mut self, i: usize, catalog: &Catalog) {
@@ -1314,7 +1527,6 @@ impl App {
         self.menu = i;
         self.in_menu = false;
         self.menu_refresh = false;
-        self.home_keep = false;
         if self.background_animation() {
             self.orbs.push(if i >= prev { OrbPush::TabRight } else { OrbPush::TabLeft }, 0.85);
         }
@@ -1337,8 +1549,7 @@ impl App {
             }
             "Home" => {
                 self.screen = Screen::Home;
-                self.loading = true;
-                catalog.ask(Ask::Home);
+                self.ask_home(catalog);
             }
             "Following" => {
                 if self.account.is_none() {
@@ -1399,22 +1610,37 @@ impl App {
         // in this stream. (Reopening it within the preservation window records it again.)
         self.clear_last_stream();
         let secs = self.prefs.preserve_secs;
-        let keep = secs > 0 && self.playing.as_ref().is_some_and(|c| matches!(c.kind, Kind::Stream | Kind::Video | Kind::Clip));
+        // Only a pipeline actually playing can be preserved: pausing an idle/loading/dead
+        // player and resuming it later would restore nothing (no gate, no address).
+        let keep = secs > 0
+            && player.phase == Phase::Playing
+            && player.media_id_present()
+            && self.playing.as_ref().is_some_and(|c| matches!(c.kind, Kind::Stream | Kind::Video | Kind::Clip));
         if keep {
             let c = self.playing.as_ref().unwrap();
             player.pause();
-            self.preserved = Some(Preserved { id: c.id.clone(), live: c.kind == Kind::Stream, until: Instant::now() + Duration::from_secs(secs as u64) });
+            self.preserved = Some(Preserved { id: c.id.clone(), kind: c.kind.clone(), until: Instant::now() + Duration::from_secs(secs as u64) });
         } else {
+            self.preserved = None;
             player.stop();
         }
     }
 
-    /// The left stream is still loaded (paused) for this card: take it back without a reload.
-    /// Any other card clears the preservation (its play path replaces the player anyway).
+    /// Dropping the timer alone strands a paused pipeline and its live refresh worker.
+    fn discard_preserved(&mut self, player: &mut Player) {
+        if self.preserved.take().is_some() {
+            player.stop();
+        }
+    }
+
     /// The startup ident (ui/trace.rs) is ready to fade: the first frame is up and the first list
     /// has been answered (or the start page needed no ask).
     pub fn ready_for_splash_fade(&self) -> bool {
-        self.started && !self.loading
+        self.started && (!self.loading || matches!(self.screen, Screen::Favorites | Screen::History | Screen::Search))
+    }
+
+    pub fn startup_playback(&self) -> bool {
+        self.playing.is_some() && matches!(self.screen, Screen::Player | Screen::Ended)
     }
 
     pub fn reduced_motion(&self) -> bool {
@@ -1432,17 +1658,21 @@ impl App {
         }
     }
 
-    fn take_preserved(&mut self, card: &Card) -> bool {
-        let Some(p) = self.preserved.take() else { return false };
-        p.live == (card.kind == Kind::Stream) && p.id == card.id && Instant::now() < p.until
-    }
-
     pub(crate) fn toast(&mut self, s: &str) {
         self.toast = Some(Toast { text: s.to_string(), until: Instant::now() + Duration::from_secs(4) });
     }
 
+    /// Whether the experimental Channel Switcher is on (Settings): the remote's Channel Up/Down
+    /// buttons cycle live followed channels while watching. Read by `main` for the unhandled-key log.
+    pub fn channel_switcher_on(&self) -> bool {
+        self.prefs.channel_switcher
+    }
+
     pub fn enter_background(&mut self, player: &mut Player) {
         self.clear_held_key();
+        // Preserve Stream is for browsing inside Octane. A paused stream cannot qualify
+        // for Background Keep and must not be reloaded behind Home on foreground return.
+        self.discard_preserved(player);
         self.stalls.wd.reset_for_channel();
         if let Some(watch) = &self.watch {
             watch.playing.store(false, std::sync::atomic::Ordering::Relaxed);
@@ -1475,14 +1705,13 @@ impl App {
     pub fn draw(&mut self, g: &mut Gfx, t: &mut Text, img: &mut Images, player: &Player) {
         self.hits.borrow_mut().clear();
         self.ov_drawn.set(false);
-        // Back at a screen (from the player or a channel, or by the menu): its rows' preview pictures are
-        // fetched again, and so are those of a list that was just answered while this screen stayed up.
+        // Refresh stale previews on returning to a list or when a list is answered.
         if self.screen != self.drawn_screen {
             self.drawn_screen = self.screen;
-            self.forget_screen_previews(img);
+            self.refresh_screen_previews(img);
         }
         for url in self.refresh_images.drain(..) {
-            img.forget(&url);
+            img.forget_stale_preview(&url);
         }
         if matches!(self.screen, Screen::Category | Screen::Channel | Screen::SignIn) {
             self.hit(56.0, 34.0, 180.0, 60.0, Hit::Back);
@@ -1587,6 +1816,37 @@ fn local_clock() -> String {
     format!("{:02}:{:02}", (s / 3600) % 24, (s / 60) % 60)
 }
 
+/// The tagged live followed row's stream cards in display order, if populated.
+fn followed_live_in(rows: &[Row]) -> Option<Vec<Card>> {
+    rows.iter()
+        .find(|r| r.followed_live)
+        .map(|r| r.cards.iter().filter(|c| c.kind == Kind::Stream && !c.id.is_empty()).cloned().collect::<Vec<_>>())
+        .filter(|v| !v.is_empty())
+}
+
+/// The next (`delta = +1`) or previous (`delta = -1`) card after `current_login` in `cards`, wrapping
+/// at both ends; the first (or last) card when the current channel is not in the list. `None` for an
+/// empty list, or when the list holds only the current channel.
+fn next_in_cards(cards: &[Card], current_login: &str, delta: isize) -> Option<Card> {
+    if cards.is_empty() {
+        return None;
+    }
+    let cur = cards.iter().position(|c| c.id.eq_ignore_ascii_case(current_login));
+    let idx = match cur {
+        Some(_) if cards.len() == 1 => return None,
+        Some(i) => (i as isize + delta).rem_euclid(cards.len() as isize) as usize,
+        None => if delta >= 0 { 0 } else { cards.len() - 1 },
+    };
+    cards.get(idx).cloned()
+}
+
+fn next_after_unavailable(cards: &[Card], ended: &str, from: &str) -> Option<Card> {
+    let start = cards.iter().position(|c| c.id.eq_ignore_ascii_case(ended)).map_or(0, |i| i + 1);
+    cards[start..].iter().chain(&cards[..start])
+        .find(|c| !c.id.eq_ignore_ascii_case(ended) && !c.id.eq_ignore_ascii_case(from))
+        .cloned()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1599,8 +1859,8 @@ mod tests {
     #[test]
     fn row_preview_images_cover_every_row_and_skip_empty() {
         let rows = vec![
-            Row { title: "Live".into(), cards: vec![card("a.jpg"), card("")] },
-            Row { title: "Later".into(), cards: vec![card("b.jpg"), card("a.jpg")] },
+            Row { title: "Live".into(), cards: vec![card("a.jpg"), card("")], ..Default::default() },
+            Row { title: "Later".into(), cards: vec![card("b.jpg"), card("a.jpg")], ..Default::default() },
         ];
         let mut urls = Vec::new();
         push_row_preview_images(&mut urls, &rows);
@@ -1608,5 +1868,156 @@ mod tests {
         let mut urls = Vec::new();
         push_preview_images(&mut urls, &rows[0].cards);
         assert_eq!(urls, ["a.jpg"]);
+    }
+
+    fn live_card(id: &str) -> Card {
+        Card { kind: Kind::Stream, id: id.to_string(), ..Default::default() }
+    }
+
+    #[test]
+    fn break_video_fits_beside_chat_and_keeps_its_aspect_ratio() {
+        for v in [Rect::new(0., 0., W, H), Rect::new(480., 135., 1440., 810.), Rect::new(320., 0., 1280., 720.)] {
+            let p = App::small_video(v);
+            assert_eq!(p.w * 9.0, p.h * 16.0);
+            assert!(p.w <= 768.0 && p.x >= v.x && p.x + p.w <= v.x + v.w);
+            assert!(p.y >= v.y && p.y + p.h + 54.0 <= v.y + v.h);
+        }
+    }
+
+    #[test]
+    fn direct_launch_uses_saved_quality_before_the_first_tick() {
+        let dir = std::env::temp_dir().join(format!("octane-quality-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        for (choice, expected) in [
+            (Some(QualityPref::auto_max()), u32::MAX),
+            (Some(QualityPref { height: 720, fps: 60 }), 720),
+            (None, 1080),
+        ] {
+            let mut prefs = Prefs::default();
+            prefs.remembered_quality = choice;
+            prefs.save(&dir).unwrap();
+            let mut app = App::from_saved(&dir, None, None);
+            assert!(!app.started);
+            assert_eq!(app.effective_max_height(), expected);
+            app.stalls.cap = Some(480);
+            assert_eq!(app.effective_max_height(), if choice.is_some() { expected } else { 480 });
+        }
+    }
+
+    #[test]
+    fn startup_home_epoch_offscreen_failure_retry_and_late_success() {
+        // The real queues and handlers, with failures injected before any network I/O.
+        catalog::FAIL_LISTS.store(2, std::sync::atomic::Ordering::Relaxed);
+        let catalog = Catalog::start(Some("fixture".into()));
+        let dir = std::env::temp_dir().join(format!("octane-home-{}", std::process::id()));
+        let mut app = App::new(&catalog, &dir, Some("fixture".into()), Some("fixture".into()));
+        let first = catalog.rx.recv_timeout(Duration::from_secs(3)).unwrap();
+        assert!(matches!(first, Msg::Home(0, Err(false))));
+        assert_eq!(app.following_refresh.session(), 0);
+        app.screen = Screen::News;
+        app.on_msg(first);
+        app.screen = Screen::Home;
+        app.tick_retry(&catalog);
+        assert!(app.failed_shown() && !app.loading && app.retry_due.is_some());
+        app.retry_now(&catalog);
+        assert!(app.loading);
+        let retry = catalog.rx.recv_timeout(Duration::from_secs(3)).unwrap();
+        assert!(matches!(retry, Msg::Home(0, Err(false))));
+        app.home_load = HomeLoad::Pending(Instant::now() - Duration::from_secs(30));
+        assert!(app.retry_due.is_none());
+        app.tick_retry(&catalog);
+        assert!(app.failed_shown() && !app.loading && app.retry_due.is_some());
+        let deadline = app.retry_due;
+        app.tick_retry(&catalog);
+        assert_eq!(app.retry_due, deadline);
+        let data = catalog::HomeData {
+            rows: vec![Row { title: "Live".into(), cards: vec![live_card("sample")], followed_live: true }],
+            followed_known: true,
+        };
+        app.on_msg(Msg::Home(0, Ok(data.clone())));
+        assert!(!app.loading && !app.failed_shown() && app.retry_due.is_none());
+        assert_eq!(app.home.focused().unwrap().id, "sample");
+        catalog.ask(Ask::SetToken(None));
+        app.following_refresh.change_account();
+        app.home = Rows::default();
+        app.home_load = HomeLoad::Pending(Instant::now());
+        app.on_msg(Msg::HomeBase(0, data.clone()));
+        app.on_msg(retry);
+        assert!(app.home.rows.is_empty() && matches!(app.home_load, HomeLoad::Pending(_)));
+        app.on_msg(Msg::HomeBase(1, data.clone()));
+        assert_eq!(app.home.focused().unwrap().id, "sample");
+        app.ask_home(&catalog);
+        app.tick_retry(&catalog);
+        assert!(matches!(app.home_load, HomeLoad::Enriching(_)) && !app.loading);
+        app.on_msg(Msg::Home(1, Ok(data)));
+        assert_eq!(app.home_load, HomeLoad::Ready);
+        app.home_load = HomeLoad::Enriching(Instant::now() - Duration::from_secs(30));
+        app.tick_retry(&catalog);
+        assert_eq!(app.home_load, HomeLoad::Ready);
+        assert!(!app.loading && !app.failed_shown());
+    }
+
+    #[test]
+    fn preserved_playback_requires_the_same_media_kind_id_and_unexpired_window() {
+        let now = Instant::now();
+        let p = Preserved { id: "123".into(), kind: Kind::Video, until: now + Duration::from_secs(15) };
+        let mut card = Card { id: "123".into(), kind: Kind::Video, ..Default::default() };
+        assert!(p.matches(&card, now));
+        assert!(!p.matches(&card, p.until));
+        card.id = "456".into();
+        assert!(!p.matches(&card, now));
+        card.id = "123".into();
+        for kind in [Kind::Clip, Kind::Category, Kind::Channel, Kind::Fav, Kind::Stream] {
+            card.kind = kind;
+            assert!(!p.matches(&card, now));
+        }
+    }
+
+    #[test]
+    fn next_in_cards_wraps_both_ways_and_matches_case_insensitively() {
+        let cards = vec![live_card("alpha"), live_card("Beta"), live_card("gamma")];
+        assert_eq!(next_in_cards(&cards, "alpha", 1).unwrap().id, "Beta");
+        assert_eq!(next_in_cards(&cards, "BETA", 1).unwrap().id, "gamma");
+        assert_eq!(next_in_cards(&cards, "gamma", 1).unwrap().id, "alpha");
+        assert_eq!(next_in_cards(&cards, "alpha", -1).unwrap().id, "gamma");
+        assert_eq!(next_in_cards(&cards, "gamma", -1).unwrap().id, "Beta");
+    }
+
+    #[test]
+    fn next_in_cards_edges() {
+        let cards = vec![live_card("alpha"), live_card("beta")];
+        // Current not in the list: forward takes the first, back the last.
+        assert_eq!(next_in_cards(&cards, "zzz", 1).unwrap().id, "alpha");
+        assert_eq!(next_in_cards(&cards, "zzz", -1).unwrap().id, "beta");
+        // Only the current channel live: nowhere to switch to.
+        assert!(next_in_cards(&cards[..1], "alpha", 1).is_none());
+        assert!(next_in_cards(&cards[..1], "alpha", -1).is_none());
+        assert!(next_in_cards(&[], "alpha", 1).is_none());
+    }
+
+    #[test]
+    fn auto_next_fallback_skips_both_ended_channels_in_home_order() {
+        let cards = vec![live_card("alpha"), live_card("beta"), live_card("gamma"), live_card("delta")];
+        assert_eq!(next_after_unavailable(&cards, "BETA", "alpha").unwrap().id, "gamma");
+        assert_eq!(next_after_unavailable(&cards, "DELTA", "alpha").unwrap().id, "beta");
+        assert_eq!(next_after_unavailable(&cards, "raid_target", "alpha").unwrap().id, "beta");
+        assert!(next_after_unavailable(&cards[..2], "BETA", "ALPHA").is_none());
+        assert!(next_after_unavailable(&[], "beta", "alpha").is_none());
+    }
+
+    #[test]
+    fn followed_live_in_matches_home_and_following_rows_only() {
+        let vod = Card { kind: Kind::Video, id: "123".to_string(), ..Default::default() };
+        let rows = vec![
+            Row { title: "Live channels you follow".into(), cards: vec![live_card("discovery")], ..Default::default() },
+            Row { title: "Canales que sigues en directo".into(), cards: vec![live_card("alpha"), vod, live_card("")], followed_live: true },
+            Row { title: "Following".into(), cards: vec![live_card("beta")], followed_live: true },
+        ];
+        let ids: Vec<String> = followed_live_in(&rows).unwrap().iter().map(|c| c.id.clone()).collect();
+        assert_eq!(ids, ["alpha"]);
+        // The Following tab supplies its own tagged row while Home loads.
+        let ids: Vec<String> = followed_live_in(&rows[2..]).unwrap().iter().map(|c| c.id.clone()).collect();
+        assert_eq!(ids, ["beta"]);
+        assert!(followed_live_in(&rows[..1]).is_none());
     }
 }

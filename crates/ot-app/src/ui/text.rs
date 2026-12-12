@@ -39,7 +39,43 @@ pub enum Weight {
 /// The TV's fonts for what Inter lacks, the first that exists.
 const FALLBACKS: [&str; 3] = ["/usr/share/fonts/DroidSansFallback.ttf", "/usr/share/fonts/LG_Display_JP.ttf", "/usr/share/fonts/LG_Smart_UI_SC.ttf"];
 
-pub struct Text {
+// Cache final layouts, never binary-search or word-wrap probes. Keep the previous
+// batch on rotation so a new tile doesn't cause a full screen of cache misses.
+type LayoutKey = (i32, Weight, u32, usize); // layout pixels, weight, exact width bits, line count
+type Layouts<T> = HashMap<LayoutKey, HashMap<String, T>>;
+
+#[derive(Default)]
+struct LayoutCache<T> {
+    recent: Layouts<T>,
+    previous: Layouts<T>,
+    count: usize,
+}
+
+impl<T: Clone> LayoutCache<T> {
+    const BATCH: usize = 128;
+
+    fn get_or_make(&mut self, key: LayoutKey, s: &str, make: impl FnOnce() -> T) -> T {
+        // Don't retain arbitrarily large descriptions.
+        if s.len() > 2048 {
+            return make();
+        }
+        for batch in [&self.recent, &self.previous] {
+            if let Some(value) = batch.get(&key).and_then(|bucket| bucket.get(s)) {
+                return value.clone();
+            }
+        }
+        let value = make();
+        if self.count == Self::BATCH {
+            self.previous = std::mem::take(&mut self.recent);
+            self.count = 0;
+        }
+        self.recent.entry(key).or_default().insert(s.to_owned(), value.clone());
+        self.count += 1;
+        value
+    }
+}
+
+struct Fonts {
     /// Rasterisation scale: glyphs are rendered at `px * density` and drawn back at `px` layout units,
     /// so a 3840x2160 surface (density 2) gets native-resolution glyphs instead of a blurry 1080p upscale.
     /// Fixed once at start-up from the surface size (main.rs); changing it clears every cache.
@@ -47,13 +83,19 @@ pub struct Text {
     path: CString,
     fallback: Option<CString>,
     /// (size, weight, fallback font)
-    fonts: HashMap<(i32, Weight, bool), *mut c_void>,
+    handles: HashMap<(i32, Weight, bool), *mut c_void>,
     /// Whether Inter has a character (else the fallback draws it).
     has: HashMap<char, bool>,
-    cache: HashMap<(i32, Weight), HashMap<String, (Texture, u64)>>,
-    cache_len: usize,
     widths: HashMap<(i32, Weight), HashMap<String, f32>>,
     widths_len: usize,
+}
+
+pub struct Text {
+    fonts: Fonts,
+    fitted: LayoutCache<String>,
+    wrapped: LayoutCache<Vec<String>>,
+    cache: HashMap<(i32, Weight), HashMap<String, (Texture, u64)>>,
+    cache_len: usize,
     frame: u64,
     /// Twemoji pictures for emoji in any text (ui/emoji.rs): a small loader of their own.
     emoji: super::images::Images,
@@ -64,15 +106,19 @@ impl Text {
         anyhow::ensure!(unsafe { TTF_Init() } == 0, "TTF_Init failed");
         let fallback = FALLBACKS.iter().find(|p| std::path::Path::new(p).exists()).and_then(|p| CString::new(*p).ok());
         Ok(Text {
-            density: 1.0,
-            path: CString::new(font_path)?,
-            fallback,
-            fonts: HashMap::new(),
-            has: HashMap::new(),
+            fonts: Fonts {
+                density: 1.0,
+                path: CString::new(font_path)?,
+                fallback,
+                handles: HashMap::new(),
+                has: HashMap::new(),
+                widths: HashMap::new(),
+                widths_len: 0,
+            },
+            fitted: LayoutCache::default(),
+            wrapped: LayoutCache::default(),
             cache: HashMap::new(),
             cache_len: 0,
-            widths: HashMap::new(),
-            widths_len: 0,
             frame: 0,
             emoji: super::images::Images::new(1),
         })
@@ -82,24 +128,33 @@ impl Text {
     /// glyphs and widths, which were rasterised at the old scale. Called once, before the first draw.
     pub fn set_density(&mut self, density: f32) {
         let density = density.clamp(1.0, 2.0);
-        if (density - self.density).abs() < f32::EPSILON {
+        if (density - self.fonts.density).abs() < f32::EPSILON {
             return;
         }
-        self.density = density;
-        self.fonts.clear();
+        self.fonts.density = density;
+        self.fonts.handles.clear();
+        self.fitted = LayoutCache::default();
+        self.wrapped = LayoutCache::default();
         self.cache.clear();
         self.cache_len = 0;
-        self.widths.clear();
-        self.widths_len = 0;
+        self.fonts.widths.clear();
+        self.fonts.widths_len = 0;
     }
 
+    /// Width in layout units.
+    pub fn measure(&mut self, s: &str, px: i32, w: Weight) -> f32 {
+        self.fonts.measure(s, px, w, true)
+    }
+}
+
+impl Fonts {
     /// A layout size as a raster size at this density.
     fn raster_px(&self, px: i32) -> i32 {
         ((px as f32 * self.density).round() as i32).max(1)
     }
 
     fn font_of(&mut self, px: i32, w: Weight, fb: bool) -> *mut c_void {
-        if let Some(&f) = self.fonts.get(&(px, w, fb)) {
+        if let Some(&f) = self.handles.get(&(px, w, fb)) {
             return f;
         }
         let path = if fb {
@@ -117,7 +172,7 @@ impl Text {
             }
             f
         };
-        self.fonts.insert((px, w, fb), f);
+        self.handles.insert((px, w, fb), f);
         f
     }
 
@@ -154,15 +209,13 @@ impl Text {
         tw as f32
     }
 
-    /// Width in layout units.
-    pub fn measure(&mut self, s: &str, px: i32, w: Weight) -> f32 {
-        if super::emoji::has_emoji(s) {
-            return self.pieces(s, px, w).iter().map(|p| p.1).sum();
-        }
-        self.measure_plain(s, px, w)
+    /// Fit and wrap probes use the same emoji advances and spacing as the draw path,
+    /// without inserting temporary prefixes into the persistent width cache.
+    fn measure(&mut self, s: &str, px: i32, w: Weight, insert: bool) -> f32 {
+        measure_text(s, px, |t| self.measure_inner(t, px, w, insert))
     }
 
-    fn measure_plain(&mut self, s: &str, px: i32, w: Weight) -> f32 {
+    fn measure_inner(&mut self, s: &str, px: i32, w: Weight, insert: bool) -> f32 {
         let s = displayable(s);
         if s.is_empty() {
             return 0.0;
@@ -177,12 +230,18 @@ impl Text {
         } else {
             self.runs(&s).iter().map(|(r, fb)| self.size_of(r, raster, w, *fb)).sum::<f32>()
         }) / self.density;
-        if self.widths_len >= 2000 {
-            self.widths.clear();
-            self.widths_len = 0;
+        if insert {
+            if self.widths_len >= 2000 {
+                // Evict the largest bucket only: clearing everything makes the next frames
+                // re-measure every string on screen at once.
+                if let Some(k) = self.widths.iter().max_by_key(|(_, m)| m.len()).map(|(k, _)| *k) {
+                    let removed = self.widths.remove(&k).map(|m| m.len()).unwrap_or(0);
+                    self.widths_len -= removed;
+                }
+            }
+            self.widths.entry((px, w)).or_default().insert(s.into_owned(), width);
+            self.widths_len += 1;
         }
-        self.widths.entry((px, w)).or_default().insert(s.into_owned(), width);
-        self.widths_len += 1;
         width
     }
 
@@ -215,48 +274,85 @@ impl Text {
             Some((a, sw, sh, TTF_FontAscent(f)))
         }
     }
+}
 
+fn measure_text(s: &str, px: i32, mut plain: impl FnMut(&str) -> f32) -> f32 {
+    if super::emoji::has_emoji(s) {
+        pieces(s, px, plain).iter().map(|p| p.1).sum()
+    } else {
+        plain(s)
+    }
+}
+
+fn wrap_text(s: &str, max_w: f32, max_lines: usize, mut measure: impl FnMut(&str) -> f32) -> Vec<String> {
+    let mut lines = Vec::new();
+    if max_lines == 0 {
+        return lines;
+    }
+    let mut cur = String::new();
+    for word in s.split_whitespace() {
+        let cand = if cur.is_empty() { word.to_string() } else { format!("{cur} {word}") };
+        if cur.is_empty() || measure(&cand) <= max_w {
+            cur = cand;
+        } else if lines.len() + 1 == max_lines {
+            lines.push(fit_text(&(cur + " …"), max_w, measure));
+            return lines;
+        } else {
+            lines.push(fit_text(&cur, max_w, &mut measure));
+            cur = word.to_string();
+        }
+    }
+    if !cur.is_empty() {
+        lines.push(fit_text(&cur, max_w, measure));
+    }
+    lines
+}
+
+fn fit_text(s: &str, max_w: f32, mut measure: impl FnMut(&str) -> f32) -> String {
+    if measure(s) <= max_w {
+        return s.to_string();
+    }
+    if measure("…") > max_w {
+        return String::new();
+    }
+    // Only cut between complete pictures, including joined emoji, modifiers and paired flags.
+    let mut cuts = vec![0];
+    let mut regional = false;
+    let mut joined = false;
+    for (i, c) in s.char_indices() {
+        let flag = ('\u{1f1e6}'..='\u{1f1ff}').contains(&c);
+        let modifier = matches!(c, '\u{fe0f}' | '\u{200d}' | '\u{20e3}' | '\u{1f3fb}'..='\u{1f3ff}');
+        if i > 0 && !joined && !modifier && !(flag && regional) {
+            cuts.push(i);
+        }
+        regional = flag && !regional;
+        joined = c == '\u{200d}';
+    }
+    let (mut lo, mut hi) = (0, cuts.len() - 1);
+    while lo < hi {
+        let mid = (lo + hi).div_ceil(2);
+        if measure(&format!("{}…", &s[..cuts[mid]])) <= max_w {
+            lo = mid;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    format!("{}…", s[..cuts[lo]].trim_end())
+}
+
+impl Text {
     /// Word-wrapped lines of at most `max_w`, at most `max_lines` (the last one cut with an ellipsis).
     pub fn wrap(&mut self, s: &str, px: i32, w: Weight, max_w: f32, max_lines: usize) -> Vec<String> {
-        let mut lines: Vec<String> = Vec::new();
-        let mut cur = String::new();
-        for word in s.split_whitespace() {
-            let cand = if cur.is_empty() { word.to_string() } else { format!("{cur} {word}") };
-            if self.measure(&cand, px, w) <= max_w || cur.is_empty() {
-                cur = cand;
-            } else {
-                lines.push(std::mem::replace(&mut cur, word.to_string()));
-                if lines.len() == max_lines {
-                    break;
-                }
-            }
-        }
-        if lines.len() < max_lines && !cur.is_empty() {
-            lines.push(cur);
-        } else if lines.len() == max_lines {
-            let last = lines.pop().unwrap_or_default();
-            lines.push(self.fit(&(last + " …"), px, w, max_w));
-        }
-        lines
+        self.wrapped.get_or_make((px, w, max_w.to_bits(), max_lines), s, || {
+            wrap_text(s, max_w, max_lines, |t| self.fonts.measure(t, px, w, false))
+        })
     }
 
     /// `s` cut with an ellipsis to fit `max_w`.
     pub fn fit(&mut self, s: &str, px: i32, w: Weight, max_w: f32) -> String {
-        if self.measure(s, px, w) <= max_w {
-            return s.to_string();
-        }
-        let chars: Vec<char> = s.chars().collect();
-        let (mut lo, mut hi) = (0usize, chars.len());
-        while lo < hi {
-            let mid = (lo + hi + 1) / 2;
-            let t: String = chars[..mid].iter().collect::<String>() + "…";
-            if self.measure(&t, px, w) <= max_w {
-                lo = mid;
-            } else {
-                hi = mid - 1;
-            }
-        }
-        chars[..lo].iter().collect::<String>().trim_end().to_string() + "…"
+        self.fitted.get_or_make((px, w, max_w.to_bits(), 1), s, || {
+            fit_text(s, max_w, |t| self.fonts.measure(t, px, w, false))
+        })
     }
 
     fn texture(&mut self, s: &str, px: i32, w: Weight) -> Option<&Texture> {
@@ -269,8 +365,8 @@ impl Text {
             entry.1 = self.frame;
             return Some(&entry.0);
         }
-        let raster = self.raster_px(px);
-        let parts: Vec<(Vec<u8>, i32, i32, i32)> = self.runs(&s).iter().filter_map(|(r, fb)| self.render(r, raster, w, *fb)).collect();
+        let raster = self.fonts.raster_px(px);
+        let parts: Vec<(Vec<u8>, i32, i32, i32)> = self.fonts.runs(&s).iter().filter_map(|(r, fb)| self.fonts.render(r, raster, w, *fb)).collect();
         if parts.is_empty() {
             return None;
         }
@@ -297,7 +393,7 @@ impl Text {
             x0 += pw;
         }
         // `density` tells alpha_tex to draw the raster texture at layout size (texels / density).
-        let tex = Texture::upload(&a, tw, th, true, self.density);
+        let tex = Texture::upload(&a, tw, th, true, self.fonts.density);
         let key = s.into_owned();
         let map = self.cache.entry((px, w)).or_default();
         map.insert(key.clone(), (tex, self.frame));
@@ -305,37 +401,12 @@ impl Text {
         Some(&map.get(&key).unwrap().0)
     }
 
-    /// A string with emoji in pieces: each text (its edge spaces as gaps) or emoji with its width.
-    fn pieces(&mut self, s: &str, px: i32, w: Weight) -> Vec<(Option<String>, f32, f32)> {
-        let gap = px as f32 * 0.28;
-        let em = px as f32 * 1.2;
-        let mut out = Vec::new();
-        for p in super::emoji::split(s) {
-            match p {
-                super::emoji::Piece::Text(t) => {
-                    let lead = if t.starts_with(char::is_whitespace) { gap } else { 0.0 };
-                    let trail = if t.ends_with(char::is_whitespace) && !t.trim().is_empty() { gap } else { 0.0 };
-                    let inner = displayable(&t).into_owned();
-                    let tw = if inner.is_empty() { 0.0 } else { self.measure_plain(&inner, px, w) };
-                    // (a piece of spaces only is one gap)
-                    let width = if inner.is_empty() { if t.is_empty() { 0.0 } else { gap } } else { lead + tw + trail };
-                    out.push((None, width, lead));
-                    if let Some(last) = out.last_mut() {
-                        last.0 = (!inner.is_empty()).then_some(inner);
-                    }
-                }
-                super::emoji::Piece::Emoji(u) => out.push((Some(u), em, -1.0)),
-            }
-        }
-        out
-    }
-
     /// Draws `s` with its top-left at (x, y); returns its width.
     pub fn draw(&mut self, g: &mut Gfx, s: &str, x: f32, y: f32, px: i32, w: Weight, c: Color) -> f32 {
         if super::emoji::has_emoji(s) {
             let mut cx = x;
             let size = px as f32 * 1.08;
-            for (what, width, lead) in self.pieces(s, px, w) {
+            for (what, width, lead) in pieces(s, px, |t| self.fonts.measure_inner(t, px, w, true)) {
                 match what {
                     // an emoji: its picture (white: drawn as it is), centred in its room on the text's line
                     Some(u) if lead < 0.0 => {
@@ -373,7 +444,7 @@ impl Text {
         } else if let Some(t) = self.texture(s, px, w) {
             t.w as f32 / t.density
         } else {
-            self.measure_plain(s, px, w)
+            self.fonts.measure_inner(s, px, w, true)
         };
         self.draw(g, s, cx - tw / 2.0, y, px, w, c);
     }
@@ -383,7 +454,7 @@ impl Text {
         self.frame += 1;
         self.emoji.pump(2);
         // (at density 2 each glyph texture carries 4x the texels, so the cache is kept smaller)
-        let limit = if self.density > 1.25 { 400 } else { 600 };
+        let limit = if self.fonts.density > 1.25 { 400 } else { 600 };
         if self.cache_len > limit {
             let now = self.frame;
             let mut n = 0usize;
@@ -394,6 +465,26 @@ impl Text {
             self.cache_len = n;
         }
     }
+}
+
+/// Text and emoji advances shared by drawing and all width probes.
+fn pieces(s: &str, px: i32, mut plain: impl FnMut(&str) -> f32) -> Vec<(Option<String>, f32, f32)> {
+    let gap = px as f32 * 0.28;
+    let em = px as f32 * 1.2;
+    let mut out = Vec::new();
+    for p in super::emoji::split(s) {
+        match p {
+            super::emoji::Piece::Text(t) => {
+                let lead = if t.starts_with(char::is_whitespace) { gap } else { 0.0 };
+                let trail = if t.ends_with(char::is_whitespace) && !t.trim().is_empty() { gap } else { 0.0 };
+                let inner = displayable(&t).into_owned();
+                let width = if inner.is_empty() { gap } else { lead + plain(&inner) + trail };
+                out.push(((!inner.is_empty()).then_some(inner), width, lead));
+            }
+            super::emoji::Piece::Emoji(u) => out.push((Some(u), em, -1.0)),
+        }
+    }
+    out
 }
 
 /// What Inter can draw: emoji and pictographs are left out (they drew as boxes) until an emoji font is bundled.
@@ -414,4 +505,68 @@ fn displayable(s: &str) -> Cow<'_, str> {
         })
         .collect();
     Cow::Owned(out.split_whitespace().collect::<Vec<_>>().join(" "))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // A 5-unit monospace font and the actual Twemoji spacing, without the SDL runtime.
+    fn width(s: &str) -> f32 {
+        measure_text(s, 10, |t| t.chars().count() as f32 * 5.0)
+    }
+
+    #[test]
+    fn emoji_advance_and_joined_sequences_survive_fit_and_wrap() {
+        for icon in ["🔥", "🏳️‍🌈", "👍🏽", "🇪🇸", "❤️"] {
+            assert_eq!(width(icon), 12.0);
+            assert_eq!(fit_text(&format!("A{icon}BC"), 22.0, width), format!("A{icon}…"));
+            assert_eq!(fit_text(&format!("A{icon}BC"), 21.0, width), "A…");
+            assert_eq!(wrap_text(&format!("A {icon}"), 18.0, 2, width), ["A", icon]);
+        }
+        assert_eq!(wrap_text("🔥🔥🔥", 17.0, 2, width), ["🔥…"]);
+        assert!(fit_text("🔥", 4.0, width).is_empty());
+        assert!(wrap_text("A", 10.0, 0, width).is_empty());
+    }
+
+    #[test]
+    fn repeated_title_layouts_need_no_more_measurements() {
+        let mut fitted = LayoutCache::default();
+        let mut wrapped = LayoutCache::default();
+        let key = (10, Weight::Regular, 25f32.to_bits(), 1);
+        let title = "Alpha Beta Gamma";
+        let mut probes = 0;
+        let mut cold = 0;
+        for frame in 0..60 {
+            let mut probe = |s: &str| {
+                probes += 1;
+                width(s)
+            };
+            assert_eq!(fitted.get_or_make(key, title, || fit_text(title, 25.0, &mut probe)), "Alph…");
+            let wrap_key = (key.0, key.1, key.2, 2);
+            assert_eq!(wrapped.get_or_make(wrap_key, title, || wrap_text(title, 25.0, 2, probe)), ["Alpha", "Beta…"]);
+            if frame == 0 {
+                cold = probes;
+                assert!(cold > 0);
+            }
+            assert_eq!(probes, cold);
+        }
+    }
+
+    #[test]
+    fn layout_cache_is_bounded_and_keys_include_layout_constraints() {
+        let mut cache = LayoutCache::default();
+        let key = (10, Weight::Regular, 25f32.to_bits(), 2);
+        cache.get_or_make(key, "A", || 1);
+        for other in [(11, key.1, key.2, 2), (10, Weight::Bold, key.2, 2), (10, key.1, 25.5f32.to_bits(), 2), (10, key.1, key.2, 1)] {
+            assert_eq!(cache.get_or_make(other, "A", || 2), 2);
+        }
+        let batch = LayoutCache::<i32>::BATCH;
+        for n in 0..2 * batch {
+            cache.get_or_make(key, &n.to_string(), || 3);
+        }
+        assert_eq!(cache.get_or_make(key, "A", || 4), 4);
+        assert_eq!(cache.get_or_make(key, "0", || 5), 5);
+        assert_eq!(cache.get_or_make(key, &batch.to_string(), || 5), 3);
+    }
 }

@@ -5,6 +5,8 @@ use crate::twitch::Twitch;
 use anyhow::Context;
 use serde_json::{json, Value};
 use std::collections::HashMap;
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Provider {
@@ -60,40 +62,43 @@ fn ffz_sets(v: &Value, out: &mut HashMap<String, Emote>) {
     }
 }
 
-/// Every third-party emote usable in `channel_id`'s chat (channel sets win over global ones).
-/// Providers that fail are skipped (each is optional).
-pub fn load(tw: &Twitch, channel_id: &str) -> HashMap<String, Emote> {
+type Emotes = HashMap<String, Emote>;
+type GlobalCache = Mutex<Option<(Instant, Emotes)>>;
+const GLOBAL_TTL: Duration = Duration::from_secs(15 * 60);
+
+/// Cache only parsed public sets. Missing providers are retried on the next
+/// chat setup and no provider lock is held over a network request.
+fn load_with(cache: &GlobalCache, channel_id: &str, fetch: impl Fn(&str) -> Option<Value> + Sync) -> Emotes {
+    let cached = cache.lock().unwrap_or_else(|e| e.into_inner()).as_ref()
+        .filter(|(at, _)| at.elapsed() < GLOBAL_TTL).map(|(_, set)| set.clone());
     let ffz_c_url = format!("https://api.frankerfacez.com/v1/room/id/{channel_id}");
     let bttv_c_url = format!("https://api.betterttv.net/3/cached/users/twitch/{channel_id}");
     let stv_c_url = format!("https://7tv.io/v3/users/twitch/{channel_id}");
 
-    let (ffz_g, bttv_g, stv_g, ffz_c, bttv_c, stv_c) = std::thread::scope(|s| {
-        let h1 = s.spawn(|| get(tw, "https://api.frankerfacez.com/v1/set/global"));
-        let h2 = s.spawn(|| get(tw, "https://api.betterttv.net/3/cached/emotes/global"));
-        let h3 = s.spawn(|| get(tw, "https://7tv.io/v3/emote-sets/global"));
-        let h4 = s.spawn(|| get(tw, &ffz_c_url));
-        let h5 = s.spawn(|| get(tw, &bttv_c_url));
-        let h6 = s.spawn(|| get(tw, &stv_c_url));
-        (
-            h1.join().ok().flatten(),
-            h2.join().ok().flatten(),
-            h3.join().ok().flatten(),
-            h4.join().ok().flatten(),
-            h5.join().ok().flatten(),
-            h6.join().ok().flatten(),
-        )
+    let (mut m, ffz_c, bttv_c, stv_c) = std::thread::scope(|s| {
+        let ffz = s.spawn(|| fetch(&ffz_c_url));
+        let bttv = s.spawn(|| fetch(&bttv_c_url));
+        let stv = s.spawn(|| fetch(&stv_c_url));
+        let globals = cached.unwrap_or_else(|| {
+            let a = s.spawn(|| fetch("https://api.frankerfacez.com/v1/set/global"));
+            let b = s.spawn(|| fetch("https://api.betterttv.net/3/cached/emotes/global"));
+            let c = s.spawn(|| fetch("https://7tv.io/v3/emote-sets/global"));
+            let mut m = Emotes::new();
+            let mut complete = true;
+            for (task, parse) in [(a, ffz_sets as fn(&Value, &mut Emotes)), (b, bttv_list), (c, seventv_set)] {
+                if let Some(v) = task.join().ok().flatten() {
+                    parse(&v, &mut m);
+                } else {
+                    complete = false;
+                }
+            }
+            if complete && !m.is_empty() {
+                *cache.lock().unwrap_or_else(|e| e.into_inner()) = Some((Instant::now(), m.clone()));
+            }
+            m
+        });
+        (globals, ffz.join().ok().flatten(), bttv.join().ok().flatten(), stv.join().ok().flatten())
     });
-
-    let mut m = HashMap::new();
-    if let Some(v) = ffz_g {
-        ffz_sets(&v, &mut m);
-    }
-    if let Some(v) = bttv_g {
-        bttv_list(&v, &mut m);
-    }
-    if let Some(v) = stv_g {
-        seventv_set(&v, &mut m);
-    }
     if let Some(v) = ffz_c {
         ffz_sets(&v, &mut m);
     }
@@ -105,6 +110,34 @@ pub fn load(tw: &Twitch, channel_id: &str) -> HashMap<String, Emote> {
         seventv_set(&v["emote_set"], &mut m);
     }
     m
+}
+
+/// Channel sets override global names and never enter the shared cache.
+pub fn load(tw: &Twitch, channel_id: &str) -> HashMap<String, Emote> {
+    static GLOBAL: GlobalCache = Mutex::new(None);
+    load_with(&GLOBAL, channel_id, |url| get(tw, url))
+}
+
+#[test]
+fn cache_only_global_sets_and_expire_them() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let cache = Mutex::new(None);
+    let calls = AtomicUsize::new(0);
+    let fetch = |url: &str| {
+        calls.fetch_add(1, Ordering::Relaxed);
+        Some(if url.ends_with("emotes/global") {
+            json!([{"code":"Same","id":"global"}])
+        } else if url.ends_with("users/twitch/1") {
+            json!({"channelEmotes":[{"code":"Same","id":"local"}]})
+        } else { json!({}) })
+    };
+    assert!(load_with(&cache, "1", fetch)["Same"].url.contains("/local/"));
+    assert_eq!(calls.load(Ordering::Relaxed), 6);
+    assert!(load_with(&cache, "2", fetch)["Same"].url.contains("/global/"));
+    assert_eq!(calls.load(Ordering::Relaxed), 9);
+    cache.lock().unwrap().as_mut().unwrap().0 -= GLOBAL_TTL;
+    load_with(&cache, "3", fetch);
+    assert_eq!(calls.load(Ordering::Relaxed), 15);
 }
 
 /// Chat badges (bolli chat/assets.ts): Twitch's global list and the channel's own (subscriber months, bits) in one

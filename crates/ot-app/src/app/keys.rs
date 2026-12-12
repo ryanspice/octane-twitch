@@ -20,8 +20,8 @@ impl App {
             let orb_k = match k {
                 Key::Left | Key::Rewind => OrbPush::Left,
                 Key::Right | Key::FastForward => OrbPush::Right,
-                Key::Up => OrbPush::Up,
-                Key::Down => OrbPush::Down,
+                Key::Up | Key::ChannelUp => OrbPush::Up,
+                Key::Down | Key::ChannelDown => OrbPush::Down,
                 Key::Ok | Key::Play | Key::Pause | Key::PlayPause => OrbPush::Ok,
                 Key::Back => OrbPush::Back,
             };
@@ -41,7 +41,7 @@ impl App {
                 Key::Left => self.menu = self.menu.saturating_sub(1),
                 Key::Right if self.menu_refresh => self.menu_refresh = false,
                 Key::Right => self.menu = (self.menu + 1).min(self.menu_items().len()),
-                Key::Ok if self.menu_refresh => self.refresh_home(catalog),
+                Key::Ok if self.menu_refresh => self.ask_home(catalog),
                 Key::Ok => self.go(self.menu, catalog),
                 Key::Down => {
                     self.in_menu = false;
@@ -166,7 +166,7 @@ impl App {
                     }
                     Key::Back => {
                         // Back answers as the prompt's way out does (Cancel, Go Back, Go to home).
-                        let way = self.prompt.buttons.iter().map(|b| b.1).find(|a| matches!(a, Act::Cancel | Act::Back | Act::Home | Act::ToSettings)).unwrap_or(Act::Home);
+                        let way = self.prompt.buttons.iter().map(|b| b.1).find(|a| matches!(a, Act::Cancel | Act::BackRefresh | Act::Back | Act::Home | Act::ToSettings)).unwrap_or(Act::Home);
                         self.act(way, player, catalog);
                     }
                     _ => {}
@@ -213,6 +213,7 @@ impl App {
                                 let card = catalog::stream_card(&s);
                                 self.back_to = Screen::Channel;
                                 self.preview = None;
+                                self.record_last_stream(&card);
                                 self.play_live(&card.id, player, catalog);
                                 self.playing = Some(card);
                                 self.screen = Screen::Player;
@@ -265,7 +266,7 @@ impl App {
             Screen::Profile => match k {
                 Key::Up => self.prof_focus = 0,
                 Key::Down => self.prof_focus = 1,
-                Key::Ok if self.prof_focus == 0 => self.sign_out(catalog),
+                Key::Ok if self.prof_focus == 0 => self.sign_out(player, catalog),
                 Key::Ok | Key::Back => self.go(0, catalog),
                 _ => {}
             },

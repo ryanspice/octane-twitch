@@ -1,5 +1,7 @@
 //! HLS playlists as Twitch serves them (live: fMP4/CMAF with one EXT-X-MAP, 2 s segments).
 
+use std::sync::Arc;
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct Variant {
     pub bandwidth: u64,
@@ -18,9 +20,11 @@ pub struct Segment {
     pub duration: f64,
     /// EXTINF title: "live" for the broadcast's own segments, something else for stitched ones.
     pub title: String,
+    /// Explicit cues and timed ad ranges take precedence over a generic "live" title.
+    pub ad_marker: bool,
     pub uri: String,
     /// The EXT-X-MAP line in force (fMP4 init segment), as it came.
-    pub map: Option<String>,
+    pub map: Option<Arc<str>>,
     pub program_date_time: Option<String>,
     pub discontinuity: bool,
 }
@@ -147,11 +151,61 @@ pub fn pick(variants: &[Variant], max_height: u32) -> Option<&Variant> {
 }
 
 pub fn parse_media(text: &str, base: &str, ad_class: &str) -> MediaPlaylist {
-    let mut p = MediaPlaylist::default();
+    parse_media_since(text, base, ad_class, None).0
+}
+
+/// A range can be declared after the media it describes. Only compare confirmed
+/// time spans, since an old ad tag can outlive the ad in a sliding playlist.
+fn ad_ranges(text: &str, ad_class: &str) -> (bool, Vec<(u64, u64)>) {
+    let mut seen = false;
+    let mut ranges = Vec::new();
+    if ad_class.is_empty() || !text.contains("#EXT-X-DATERANGE:") {
+        return (seen, ranges);
+    }
+    for attrs in text.lines().filter_map(|l| l.trim().strip_prefix("#EXT-X-DATERANGE:")) {
+        if !attr(attrs, "CLASS").is_some_and(|c| c.contains(ad_class)) {
+            continue;
+        }
+        seen = true;
+        let start = attr(attrs, "START-DATE").map_or(0, crate::favorites::parse_iso_ms);
+        if start == 0 {
+            continue;
+        }
+        let end = if let Some(end) = attr(attrs, "END-DATE") {
+            crate::favorites::parse_iso_ms(end)
+        } else {
+            let Some(secs) = attr(attrs, "DURATION").and_then(|d| d.parse::<f64>().ok()) else { continue };
+            if !secs.is_finite() || secs <= 0.0 {
+                continue;
+            }
+            let Some(end) = start.checked_add((secs * 1000.0).round() as u64) else { continue };
+            end
+        };
+        if end > start {
+            ranges.push((start, end));
+        }
+    }
+    (seen, ranges)
+}
+
+/// Parse playlist metadata and the requested segment tail, returning the actual edge even when
+/// every segment was skipped. The caller uses that edge to detect a sequence reset and rejoin.
+pub(crate) fn parse_media_since(text: &str, base: &str, ad_class: &str, next: Option<u64>) -> (MediaPlaylist, Option<u64>) {
+    parse_rolling_media(text, base, ad_class, next, &mut 0.0)
+}
+
+/// The cursor's cue duration belongs at the first *new* segment. Replaying
+/// overlapping segments against that duration would expire it twice.
+pub(crate) fn parse_rolling_media(text: &str, base: &str, ad_class: &str, next: Option<u64>, remaining: &mut f64) -> (MediaPlaylist, Option<u64>) {
+    let (ad_daterange, ranges) = ad_ranges(text, ad_class);
+    let mut p = MediaPlaylist { ad_daterange, ..Default::default() };
+    let mut cue = None;
+    let mut clock = None;
     let mut seq = 0u64;
-    let (mut dur, mut title) = (0.0, String::new());
-    let mut map: Option<String> = None;
-    let mut pdt: Option<String> = None;
+    let mut edge = None;
+    let (mut dur, mut title) = (0.0, "");
+    let mut map: Option<Arc<str>> = None;
+    let mut pdt = None;
     let mut disc = false;
     for line in text.lines() {
         let line = line.trim();
@@ -163,36 +217,79 @@ pub fn parse_media(text: &str, base: &str, ad_class: &str) -> MediaPlaylist {
             p.target_duration = if td.is_finite() && (0.5..=600.0).contains(&td) { td } else { 6.0 };
         } else if let Some(v) = line.strip_prefix("#EXT-X-MAP:") {
             let uri = attr(v, "URI").map(|u| resolve(base, u)).unwrap_or_default();
-            map = Some(format!("#EXT-X-MAP:URI=\"{uri}\""));
+            map = Some(format!("#EXT-X-MAP:URI=\"{uri}\"").into());
         } else if line.starts_with("#EXT-X-PROGRAM-DATE-TIME:") {
-            pdt = Some(line.to_string());
+            pdt = Some(line);
         } else if line == "#EXT-X-DISCONTINUITY" {
             disc = true;
         } else if line == "#EXT-X-ENDLIST" {
             p.ended = true;
-        } else if line.starts_with("#EXT-X-DATERANGE:") {
-            if attr(&line[17..], "CLASS").is_some_and(|c| c.contains(ad_class)) {
-                p.ad_daterange = true;
+        } else if let Some(tag) = line.strip_prefix("#EXT-X-CUE-") {
+            let (kind, value) = tag.split_once(':').unwrap_or((tag, ""));
+            match kind {
+                "OUT" | "OUT-CONT" => {
+                    let seconds = |v: &str| v.parse::<f64>().ok().filter(|v| v.is_finite() && *v >= 0.0);
+                    let total = seconds(value).or_else(|| attr(value, "Duration").and_then(seconds))
+                        .or_else(|| attr(value, "DURATION").and_then(seconds));
+                    let elapsed = attr(value, "ElapsedTime").and_then(seconds).unwrap_or(0.0);
+                    cue = Some(total.filter(|&d| d > 0.0).unwrap_or(f64::INFINITY) - elapsed);
+                }
+                "IN" => cue = Some(0.0),
+                _ => {}
             }
         } else if let Some(v) = line.strip_prefix("#EXTINF:") {
             let (d, t) = v.split_once(',').unwrap_or((v, ""));
             let parsed: f64 = d.parse().unwrap_or(0.0);
             dur = if parsed.is_finite() && (0.0..=600.0).contains(&parsed) { parsed } else { 0.0 };
-            title = t.to_string();
+            title = t;
         } else if !line.is_empty() && !line.starts_with('#') {
-            p.segments.push(Segment {
-                seq,
-                duration: dur,
-                title: std::mem::take(&mut title),
-                uri: resolve(base, line),
-                map: map.clone(),
-                program_date_time: pdt.take(),
-                discontinuity: std::mem::take(&mut disc),
-            });
-            seq += 1;
+            // Advance through skipped segments too. Do not carry an inferred
+            // program date through a discontinuity without a fresh anchor.
+            if next == Some(seq) && cue.is_none() {
+                cue = Some(*remaining);
+            }
+            let mut ad_marker = cue.is_some_and(|left| left > 0.000_001);
+            if let Some(left) = &mut cue {
+                *left = (*left - dur).max(0.0);
+            }
+            if !ranges.is_empty() {
+                if let Some(date) = pdt {
+                    clock = Some(crate::favorites::parse_iso_ms(date.trim_start_matches("#EXT-X-PROGRAM-DATE-TIME:")))
+                        .filter(|&ms| ms > 0);
+                } else if disc {
+                    clock = None;
+                }
+                if let Some(start) = clock {
+                    let end = start.saturating_add((dur * 1000.0).round() as u64);
+                    ad_marker |= ranges.iter().any(|&(a, b)| start < b && end > a);
+                    clock = (end > start).then_some(end);
+                }
+            }
+            if next.is_none_or(|next| seq >= next) {
+                p.segments.push(Segment {
+                    seq,
+                    duration: dur,
+                    title: title.to_string(),
+                    ad_marker,
+                    uri: resolve(base, line),
+                    map: map.clone(),
+                    program_date_time: pdt.map(str::to_string),
+                    discontinuity: disc,
+                });
+            }
+            dur = 0.0;
+            title = "";
+            pdt = None;
+            disc = false;
+            edge = Some(seq);
+            seq = seq.saturating_add(1);
         }
     }
-    p
+    // A trailing cue (including CUE-IN) can precede its media by one poll.
+    if !p.segments.is_empty() || cue.is_some() && edge.is_some_and(|n| Some(n.saturating_add(1)) == next) {
+        *remaining = cue.unwrap_or(0.0);
+    }
+    (p, edge)
 }
 
 /// A past broadcast's media playlist for the TV's player (bolli master.ts pastBroadcast): its addresses made whole
@@ -233,7 +330,7 @@ pub fn past_broadcast(text: &str, base: &str) -> (String, bool) {
 
 impl Segment {
     pub fn is_ad(&self, live_title: &str) -> bool {
-        self.title != live_title
+        self.ad_marker || self.title != live_title
     }
 }
 
@@ -283,6 +380,47 @@ https://b/1440.m3u8
         assert!(p.segments[0].is_ad("live") && !p.segments[1].is_ad("live"));
         assert!(p.segments[0].discontinuity && p.segments[1].discontinuity);
         assert_eq!(p.segments[1].map.as_deref(), Some("#EXT-X-MAP:URI=\"https://c/init.mp4\""));
+    }
+
+    #[test]
+    fn explicit_cues_override_live_titles_and_survive_skipping() {
+        for cue in ["#EXT-X-CUE-OUT:6", "#EXT-X-CUE-OUT-CONT:ElapsedTime=2,Duration=6"] {
+            let text = format!("#EXT-X-MEDIA-SEQUENCE:10\n#EXTINF:2,live\nbefore\n{cue}\n\
+#EXTINF:2,live\nad1\n#EXT-X-DISCONTINUITY\n#EXTINF:2,live\nad2\n#EXT-X-CUE-IN\n#EXTINF:2,live\nafter\n");
+            let (p, edge) = parse_media_since(&text, "", "twitch-stitched-ad", Some(12));
+            assert_eq!(edge, Some(13));
+            assert_eq!(p.segments.len(), 2);
+            assert!(p.segments[0].is_ad("live") && p.segments[0].discontinuity);
+            assert!(!p.segments[1].is_ad("live"));
+        }
+    }
+
+    #[test]
+    fn dated_ads_cover_only_overlapping_segments_including_the_cursor_tail() {
+        // A single anchor precedes the cursor. The tag appears after its media.
+        for end in ["DURATION=1.75", "END-DATE=\"2026-12-11T15:00:04Z\""] {
+            let text = format!("#EXT-X-PROGRAM-DATE-TIME:2026-12-11T15:00:00Z\n\
+#EXTINF:2,live\nbefore\n#EXTINF:2,live\nad\n#EXTINF:2,live\nafter\n\
+#EXT-X-DATERANGE:ID=\"1\",CLASS=\"twitch-stitched-ad\",START-DATE=\"2026-12-11T15:00:02.250Z\",{end}\n");
+            let p = parse_media(&text, "", "twitch-stitched-ad");
+            assert_eq!(p.segments.iter().map(|s| s.is_ad("live")).collect::<Vec<_>>(), [false, true, false]);
+            let (tail, _) = parse_media_since(&text, "", "twitch-stitched-ad", Some(1));
+            assert_eq!(tail.segments, p.segments[1..]);
+        }
+    }
+
+    #[test]
+    fn stale_or_incomplete_ranges_do_not_poison_clean_video() {
+        let text = "#EXT-X-DATERANGE:ID=\"old\",CLASS=\"ad\",START-DATE=\"2026-12-11T14:59:58Z\",DURATION=2\n\
+#EXT-X-DATERANGE:ID=\"unknown\",CLASS=\"ad\",START-DATE=\"2026-12-11T15:00:00Z\",PLANNED-DURATION=60\n\
+#EXT-X-DATERANGE:ID=\"other\",CLASS=\"chapter\",START-DATE=\"2026-12-11T15:00:00Z\",DURATION=30\n\
+#EXT-X-DATERANGE:ID=\"later\",CLASS=\"ad\",START-DATE=\"2026-12-11T15:00:02Z\",DURATION=30\n\
+#EXT-X-PROGRAM-DATE-TIME:2026-12-11T15:00:00Z\n#EXTINF:2,live\nbefore\n\
+#EXT-X-DISCONTINUITY\n#EXTINF:2,live\nnew-clock\n";
+        let p = parse_media(text, "", "ad");
+        assert!(p.ad_daterange);
+        assert_eq!(p.segments.len(), 2);
+        assert!(p.segments.iter().all(|s| !s.is_ad("live")));
     }
 
     #[test]

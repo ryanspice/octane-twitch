@@ -3,9 +3,16 @@
 use super::*;
 
 impl App {
-    pub(super) fn signed_in(&mut self, token: String, login: String, catalog: &Catalog) {
+    pub(super) fn signed_in(&mut self, token: String, login: String, player: &mut Player, catalog: &Catalog) {
+        self.clear_last_stream();
+        // A stream preserved under the previous account (or signed out) must not resume here.
+        self.discard_preserved(player);
+        self.home_answered = false;
+        self.home_load = HomeLoad::Ready;
+        self.home = Rows::default();
+        self.fav_asked = None;
         self.auth_token = Some(token.clone());
-        self.proxy_auth = Some(Some(token.clone()));
+        player.proxy.set_auth(Some(token.clone()));
         catalog.ask(Ask::SetToken(Some(token)));
         self.account = Some(login);
         self.following_refresh.change_account();
@@ -33,13 +40,20 @@ impl App {
         }
     }
 
-    pub(super) fn sign_out(&mut self, catalog: &Catalog) {
+    pub(super) fn sign_out(&mut self, player: &mut Player, catalog: &Catalog) {
+        self.clear_last_stream();
+        // A stream preserved while signed in (session resolved with its token) must not resume.
+        self.discard_preserved(player);
+        self.home_answered = false;
+        self.home_load = HomeLoad::Ready;
+        self.home = Rows::default();
+        self.fav_asked = None;
         if let Err(e) = ot_core::profile::clear(&self.data_dir) {
             crate::log(&format!("removing saved sign-in failed: {:?}", e.kind()));
             self.toast(tr("Signed out for this session. Octane couldn't remove the saved sign-in."));
         }
         catalog.ask(Ask::SetToken(None));
-        self.proxy_auth = Some(None);
+        player.proxy.set_auth(None);
         self.auth_token = None;
         self.account = None;
         self.following_refresh.change_account();
@@ -96,11 +110,32 @@ impl App {
                 let d = if k == Key::Left { -1 } else { 1 };
                 self.prefs.preserve_secs = all[(i + d).rem_euclid(all.len() as isize) as usize];
             }
+            Set::BackgroundKeep if flip => {
+                let all = crate::prefs::BACKGROUND_KEEP_SECS;
+                let i = all
+                    .iter()
+                    .position(|v| *v == self.prefs.background_keep_secs)
+                    .unwrap_or_else(|| all.iter().position(|v| *v == crate::prefs::DEFAULT_BACKGROUND_KEEP_SECS).unwrap_or(0)) as isize;
+                let d = if k == Key::Left { -1 } else { 1 };
+                self.prefs.background_keep_secs = all[(i + d).rem_euclid(all.len() as isize) as usize];
+            }
+            Set::ResumeStream if flip => {
+                self.prefs.resume_last_stream = !self.prefs.resume_last_stream;
+                if !self.prefs.resume_last_stream {
+                    self.clear_last_stream();
+                }
+            }
             Set::ReducedMotion if flip => {
                 self.prefs.reduced_motion = !self.prefs.reduced_motion;
             }
             Set::LoadingWord if flip => {
                 self.prefs.loading_word = self.prefs.loading_word.step(if k == Key::Left { -1 } else { 1 });
+            }
+            Set::AutoNextOnEnd if flip => {
+                self.prefs.auto_next_on_end = !self.prefs.auto_next_on_end;
+            }
+            Set::ChannelSwitcher if flip => {
+                self.prefs.channel_switcher = !self.prefs.channel_switcher;
             }
             Set::Language if flip => {
                 self.prefs.language = self.prefs.language.step(if k == Key::Left { -1 } else { 1 });
@@ -117,13 +152,9 @@ impl App {
                 let d = if k == Key::Left { -1 } else { 1 };
                 let next = options[(i + d).rem_euclid(options.len() as isize) as usize];
                 self.prefs.remembered_quality = next;
-                self.qauto_max = next.is_some_and(|q| q.is_auto_max());
-                self.qpick = next.and_then(|q| (!q.is_auto_max()).then_some(q.height));
             }
             Set::Quality if k == Key::Ok => {
                 self.prefs.remembered_quality = None;
-                self.qpick = None;
-                self.qauto_max = false;
             }
             Set::Mature if flip => self.prefs.mature_warning = !self.prefs.mature_warning,
             Set::AdsNotice if flip => self.prefs.ads_notice = !self.prefs.ads_notice,
@@ -233,6 +264,24 @@ impl App {
                 LoadingWord::Channel => (tr("Loading Word"), tr("Channel Name").into(), tr("While a stream loads, trace the channel's name instead of the word LOADING.").into()),
                 LoadingWord::Loading => (tr("Loading Word"), tr("LOADING").into(), tr("While a stream loads, trace the word LOADING, whatever channel is loading.").into()),
             },
+            Set::AutoNextOnEnd => (
+                tr("Auto-Next on Stream End"),
+                on(self.prefs.auto_next_on_end),
+                if self.prefs.auto_next_on_end {
+                    tr("When a live stream ends, follow its raid or switch to the next live channel you follow.").into()
+                } else {
+                    tr("When a live stream ends, stay on the stream ended screen.").into()
+                },
+            ),
+            Set::ChannelSwitcher => (
+                tr("Channel Switcher (Experimental)"),
+                on(self.prefs.channel_switcher),
+                if self.prefs.channel_switcher {
+                    tr("Use the remote's Channel Up/Down buttons while watching to switch through your live followed channels in Home order.").into()
+                } else {
+                    tr("Channel Up/Down buttons on the remote are ignored while watching.").into()
+                },
+            ),
             Set::PreserveStream => {
                 let secs = self.prefs.preserve_secs;
                 let value = if secs == 0 {
@@ -244,6 +293,18 @@ impl App {
                 };
                 (tr("Preserve Stream"), value, tr("Keep the stream loaded after leaving the player for this long, so going back in resumes without reloading it (no fresh ad break).").into())
             }
+            Set::BackgroundKeep => {
+                let secs = self.prefs.background_keep_secs;
+                let value = if secs == 0 {
+                    tr("Off").to_string()
+                } else if secs < 60 {
+                    format!("{secs} s")
+                } else {
+                    format!("{} min", secs / 60)
+                };
+                (tr("Background Keep"), value, tr("Keep a playing stream connected while Octane is in the background for this long, then stop it there. Coming back before the limit needs no reload; after it, the stream reloads at once.").into())
+            }
+            Set::ResumeStream => (tr("Resume Last Stream"), on(self.prefs.resume_last_stream), tr("When Octane opens again, return to the stream that was playing when it last closed — for example after it was closed unexpectedly.").into()),
             Set::MinimalView => {
                 let desc = tr("Hide the hero section at the top of Home, Following, Favorites and History. Theme default follows the theme (on in LG Minimal +).");
                 let value = match self.prefs.minimal_view {

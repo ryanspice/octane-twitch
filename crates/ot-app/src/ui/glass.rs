@@ -16,6 +16,7 @@ pub struct GlassBackdrop {
     blur_b: Option<Target>,
     last_tex: GLuint,
     last_acc: Color,
+    last_strength: f32,
     last_bake_t: f32,
     broken: bool,
     pub ready: bool,
@@ -29,6 +30,7 @@ impl GlassBackdrop {
             blur_b: None,
             last_tex: 0,
             last_acc: 0,
+            last_strength: 0.0,
             last_bake_t: -10.0,
             broken: false,
             ready: false,
@@ -43,6 +45,11 @@ impl GlassBackdrop {
         }
     }
 
+    fn needs_bake(&self, hero: GLuint, accent: Color, strength: f32, now: f32) -> bool {
+        !self.ready || hero != self.last_tex || accent != self.last_acc || strength != self.last_strength
+            || (strength > 0.002 && now - self.last_bake_t > 0.25)
+    }
+
     /// Re-bakes the small blurred glass backdrop when the hero image or accent changes (or every
     /// ~0.25 s while orbs drift). Runs into a tiny 240x135 FBO (~0.5 ms on TV GPU).
     pub fn update(&mut self, g: &mut Gfx, hero: Option<&Texture>, orbs: &Orbs, orb_strength: f32, accent: &Accent, bg: Color, now_s: f32) {
@@ -50,8 +57,7 @@ impl GlassBackdrop {
             return;
         }
         let hero_id = hero.map(|t| t.id).unwrap_or(0);
-        let dirty = !self.ready || hero_id != self.last_tex || accent.acc != self.last_acc || (now_s - self.last_bake_t) > 0.25;
-        if !dirty {
+        if !self.needs_bake(hero_id, accent.acc, orb_strength, now_s) {
             return;
         }
         if self.down.is_none() {
@@ -59,6 +65,9 @@ impl GlassBackdrop {
             self.blur_a = Target::create(240, 135);
             self.blur_b = Target::create(240, 135);
             if self.down.is_none() || self.blur_a.is_none() || self.blur_b.is_none() {
+                self.down = None;
+                self.blur_a = None;
+                self.blur_b = None;
                 self.broken = true;
                 return;
             }
@@ -89,9 +98,26 @@ impl GlassBackdrop {
 
         self.last_tex = hero_id;
         self.last_acc = accent.acc;
+        self.last_strength = orb_strength;
         self.last_bake_t = now_s;
         self.ready = true;
     }
+}
+
+#[test]
+fn static_glass_only_rebakes_for_changes() {
+    let mut glass = GlassBackdrop::new();
+    assert!(glass.needs_bake(0, 0, 0.0, 0.0));
+    glass.ready = true;
+    glass.last_bake_t = 1.0;
+    assert!(!glass.needs_bake(0, 0, 0.0, 600.0));
+    assert!(glass.needs_bake(1, 0, 0.0, 1.1));
+    assert!(glass.needs_bake(0, 1, 0.0, 1.1));
+    assert!(glass.needs_bake(0, 0, 0.85, 1.1));
+    glass.last_strength = 0.85;
+    assert!(!glass.needs_bake(0, 0, 0.85, 1.1));
+    assert!(glass.needs_bake(0, 0, 0.85, 1.3));
+    assert!(glass.needs_bake(0, 0, 0.0, 1.1));
 }
 
 /// UV rect inside the full-screen blurred FBO texture (Y-flipped because GL FBOs are bottom-up).

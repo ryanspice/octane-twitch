@@ -104,6 +104,54 @@ struct Shown {
     width: f32,
     /// Laid out with emotes not loaded yet (their width guessed): laid out again once they come.
     guessed: bool,
+    measured_at: Option<u64>,
+}
+
+/// Walk only the newest drawable strip messages. A hidden/empty message
+/// consumes no row, and an already ticked message cannot be picked again.
+fn strip_window(shown: &mut VecDeque<Shown>, count: usize, after: Option<usize>, mut measure: impl FnMut(&mut Shown)) -> usize {
+    let mut taken = 0;
+    let mut first = shown.len();
+    for (i, line) in shown.iter_mut().enumerate().rev() {
+        if after.is_some_and(|last| line.line.seq <= last) { break; }
+        measure(line);
+        if line.rows.is_empty() { continue; }
+        first = i;
+        taken += 1;
+        if taken == count { break; }
+    }
+    first
+}
+
+/// Walk back only as far as the panel can show. A side column allows one clipped
+/// message at the top, while an overlay only shows whole messages.
+fn visible_window(
+    shown: &mut VecDeque<Shown>,
+    height: f32,
+    line_height: f32,
+    gap: f32,
+    column: bool,
+    mut measure: impl FnMut(&mut Shown),
+) -> (usize, f32) {
+    let mut need = 0.0;
+    let mut first = shown.len();
+    for (i, line) in shown.iter_mut().enumerate().rev() {
+        measure(line);
+        if line.rows.is_empty() {
+            first = i;
+            continue;
+        }
+        let h = line.rows.len() as f32 * line_height + gap;
+        if !column && need + h > height {
+            break;
+        }
+        need += h;
+        first = i;
+        if need > height {
+            break;
+        }
+    }
+    (first, need)
 }
 
 pub struct ChatPanel {
@@ -385,6 +433,7 @@ impl ChatPanel {
                     std::thread::sleep(std::time::Duration::from_millis(vodchat::TICK_MS));
                     asker.tick(&tw, &tx);
                     if !pl.load(Relaxed) {
+                        r.pause();
                         continue;
                     }
                     let at = ps.load(Relaxed) as f64 / 1000.0;
@@ -668,7 +717,7 @@ impl ChatPanel {
     fn push(&mut self, mut l: Line) {
         self.seq += 1;
         l.seq = self.seq;
-        self.shown.push_back(Shown { line: l, rows: Vec::new(), width: 0.0, guessed: true });
+        self.shown.push_back(Shown { line: l, rows: Vec::new(), width: 0.0, guessed: true, measured_at: None });
         if self.shown.len() > KEPT {
             self.shown.pop_front();
         }
@@ -874,16 +923,9 @@ impl ChatPanel {
             for s in self.shown.iter_mut() {
                 s.rows.clear();
                 s.guessed = true;
+                s.measured_at = None;
             }
             self.ticker = Ticker::default();
-        }
-        for s in self.shown.iter_mut() {
-            if s.guessed {
-                let (rows, width, guessed) = Self::layout(&s.line, t, img, look, m, max);
-                s.rows = rows;
-                s.width = width;
-                s.guessed = guessed;
-            }
         }
         let shadow = look.over && look.background == ChatBackground::None;
         let bubbles = look.over && look.background == ChatBackground::Bubbles;
@@ -907,24 +949,9 @@ impl ChatPanel {
                 let gap = 8.0 * l.scale;
                 let bpad = if bubbles { 6.0 * l.scale } else { 0.0 };
                 // What may show, newest first, until the panel is full; over the video only whole messages show.
-                let mut need = 0.0;
-                let mut first = self.shown.len();
-                for i in (0..self.shown.len()).rev() {
-                    let s = &self.shown[i];
-                    if s.rows.is_empty() {
-                        first = i;
-                        continue;
-                    }
-                    let h = s.rows.len() as f32 * m.line_h + gap + 2.0 * bpad;
-                    if !column && need + h > bottom - top {
-                        break;
-                    }
-                    need += h;
-                    first = i;
-                    if need > bottom - top {
-                        break;
-                    }
-                }
+                let (first, need) = visible_window(&mut self.shown, bottom - top, m.line_h, gap + 2.0 * bpad, column, |s| {
+                    Self::layout_if_needed(s, t, img, look, m, max);
+                });
                 // Twitch's column: the rows from the top until they fill it; over the video: to its bottom.
                 let mut y = if column && need <= bottom - top { top } else { bottom - need };
                 g.clip_push(p.x, top, p.w, bottom - top);
@@ -950,12 +977,12 @@ impl ChatPanel {
             Flow::Band => {
                 // A band of one-line rows, the newest at the bottom (bolli chat.css bt-chat--band: cut at its end).
                 let n = ((p.h - m.pad * 0.4) / m.line_h).floor().max(1.0) as usize;
-                let lines: Vec<&Shown> = self.shown.iter().filter(|s| !s.rows.is_empty()).collect();
-                let from = lines.len().saturating_sub(n);
+                let from = strip_window(&mut self.shown, n, None, |s| Self::layout_if_needed(s, t, img, look, m, max));
+                let lines = self.shown.iter().skip(from).filter(|s| !s.rows.is_empty());
                 let top = p.y + (p.h - n as f32 * m.line_h) / 2.0;
                 g.clip_push(p.x + m.pad / 2.0, p.y, p.w - m.pad, p.h);
-                let shown = lines.len() - from;
-                for (k, s) in lines[from..].iter().enumerate() {
+                let shown = lines.clone().count();
+                for (k, s) in lines.enumerate() {
                     let a = fade(look, s.line.came);
                     let y = top + (n - shown + k) as f32 * m.line_h;
                     if bubbles && a > 0.0 {
@@ -969,15 +996,19 @@ impl ChatPanel {
             }
             Flow::One => {
                 // The newest alone, each at least ONE_MS (meanwhile only the newest waits); it comes in from below.
-                let newest = self.shown.iter().rev().find(|s| !s.rows.is_empty()).map(|s| s.line.seq);
                 let due = self.one.is_none_or(|(_, at)| at.elapsed().as_millis() >= ONE_MS);
-                if let Some(seq) = newest {
-                    if due && self.one.is_none_or(|(s, _)| s != seq) {
-                        self.one = Some((seq, Instant::now()));
+                if due {
+                    let index = strip_window(&mut self.shown, 1, None, |s| Self::layout_if_needed(s, t, img, look, m, max));
+                    if let Some(s) = self.shown.get(index) {
+                        if self.one.is_none_or(|(seq, _)| seq != s.line.seq) {
+                            self.one = Some((s.line.seq, Instant::now()));
+                        }
                     }
                 }
                 if let Some((seq, at)) = self.one {
-                    if let Some(s) = self.shown.iter().find(|s| s.line.seq == seq && !s.rows.is_empty()) {
+                    if let Some(s) = self.shown.iter_mut().rev().find(|s| s.line.seq == seq) {
+                        Self::layout_if_needed(s, t, img, look, m, max);
+                        if s.rows.is_empty() { return; }
                         let k = (at.elapsed().as_secs_f32() / 0.3).min(1.0);
                         let a = k * fade(look, at);
                         let y = p.y + (p.h - m.line_h) / 2.0 + (1.0 - k) * 18.0 * l.scale;
@@ -1008,8 +1039,8 @@ impl ChatPanel {
                 // The next once less than half its width is still to come: the newest not taken yet.
                 if tk.x + tk.length <= 1.5 * p.w {
                     let last = tk.items.back().map(|i| i.0).unwrap_or(0);
-                    let next = self.shown.iter().rev().find(|s| !s.rows.is_empty() && s.line.seq > last.max(self.ticked));
-                    if let Some(s) = next {
+                    let index = strip_window(&mut self.shown, 1, Some(last.max(self.ticked)), |s| Self::layout_if_needed(s, t, img, look, m, max));
+                    if let Some(s) = self.shown.get(index) {
                         let gap = (p.w - (tk.x + tk.length)).max(0.0);
                         let w = gap + s.width + TICKER_GAP * l.scale;
                         self.ticked = s.line.seq;
@@ -1021,9 +1052,10 @@ impl ChatPanel {
                 let y = p.y + (p.h - m.line_h) / 2.0;
                 g.clip_push(p.x, p.y, p.w, p.h);
                 let mut x = p.x + self.ticker.x;
-                let items: Vec<(usize, f32)> = self.ticker.items.iter().copied().collect();
-                for (_k, (seq, w)) in items.iter().enumerate() {
-                    if let Some(s) = self.shown.iter().find(|s| s.line.seq == *seq && !s.rows.is_empty()) {
+                for (seq, w) in &self.ticker.items {
+                    if let Some(s) = self.shown.iter_mut().rev().find(|s| s.line.seq == *seq) {
+                        Self::layout_if_needed(s, t, img, look, m, max);
+                        if s.rows.is_empty() { x += w; continue; }
                         let start = x + (w - s.width - TICKER_GAP * l.scale);
                         if bubbles {
                             g.rrect(start - 6.0, y, s.width + 12.0, m.line_h, 10.0 * l.scale, rgba(14, 14, 16, 191));
@@ -1034,6 +1066,53 @@ impl ChatPanel {
                 }
                 g.clip_pop();
             }
+        }
+    }
+
+    fn layout_if_needed(s: &mut Shown, t: &mut Text, img: &mut Images, look: &Look, m: Metrics, max: f32) {
+        if s.guessed && s.measured_at != Some(img.revision) {
+            let (rows, width, guessed) = Self::layout(&s.line, t, img, look, m, max);
+            s.rows = rows;
+            s.width = width;
+            s.guessed = guessed;
+            s.measured_at = Some(img.revision);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn strip_only_measures_visible_messages_and_skips_empty_rows() {
+        let mut panel = ChatPanel::example();
+        for _ in 0..KEPT { panel.push(Line::system("x")); }
+        let mut measured = 0;
+        let first = strip_window(&mut panel.shown, 3, None, |s| {
+            measured += 1;
+            if measured != 2 { s.rows.push(Vec::new()); }
+        });
+        assert_eq!((first, measured), (KEPT - 4, 4));
+        let next = strip_window(&mut panel.shown, 1, Some(KEPT), |_| panic!("already ticked"));
+        assert_eq!(next, KEPT);
+    }
+
+    #[test]
+    fn visible_chat_only_measures_newest_lines_that_can_fit() {
+        let mut shown: VecDeque<_> = (0..10).map(|seq| {
+            let mut line = Line::system("");
+            line.seq = seq;
+            Shown { line, rows: Vec::new(), width: 0.0, guessed: true, measured_at: None }
+        }).collect();
+        for column in [false, true] {
+            let mut measured = Vec::new();
+            let (first, height) = visible_window(&mut shown, 25.0, 10.0, 0.0, column, |s| {
+                measured.push(s.line.seq);
+                s.rows = if s.line.seq == 8 { Vec::new() } else { vec![Vec::new()] };
+            });
+            assert_eq!(measured, [9, 8, 7, 6]);
+            assert_eq!((first, height), if column { (6, 30.0) } else { (7, 20.0) });
         }
     }
 }

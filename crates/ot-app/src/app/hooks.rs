@@ -66,6 +66,7 @@ impl App {
             ..Default::default()
         };
         self.back_to = Screen::Home;
+        self.record_last_stream(&card);
         self.play_live(login, player, catalog);
         self.playing = Some(card);
         self.screen = Screen::Player;
@@ -118,7 +119,6 @@ impl App {
         }
         self.ch_login = login.to_string();
         self.channel = None;
-        self.preserved = None;
         self.ch_rows = Rows::default();
         self.ch_latest = None;
         self.ch_in_rows = false;

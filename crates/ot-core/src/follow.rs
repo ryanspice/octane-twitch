@@ -13,7 +13,7 @@
 use crate::twitch::{enc, LiveStream, Twitch};
 use anyhow::{bail, ensure, Context};
 use serde_json::{json, Value};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 const HELIX: &str = "https://api.twitch.tv/helix";
 
@@ -95,8 +95,8 @@ fn helix_get(tw: &Twitch, path_and_query: &str) -> anyhow::Result<Value> {
         .set("Authorization", &auth_header)
         .call();
     match r {
-        Ok(r) => Ok(serde_json::from_str(&r.into_string()?)?),
-        Err(ureq::Error::Status(c, r)) => bail!("helix HTTP {c}: {}", r.into_string().unwrap_or_default()),
+        Ok(r) => Ok(serde_json::from_str(&crate::http::capped_text(r, 1024 * 1024)?)?),
+        Err(ureq::Error::Status(c, r)) => bail!("helix HTTP {c}: {}", crate::http::capped_text(r, 64 * 1024).unwrap_or_default()),
         Err(e) => Err(e.into()),
     }
 }
@@ -200,35 +200,47 @@ pub fn merge_followed(mut channels: Vec<FollowedChannel>, live: Vec<(String, Liv
     on
 }
 
-/// Full list of followed channels (live and offline) for the signed-in account, following every
-/// pagination cursor (capped at `max_pages` to avoid infinite loops if Twitch repeats a cursor).
+/// Follow updates can move a channel across page boundaries. Keep its first
+/// occurrence and stop at any repeated cursor, including multi-page cycles.
+fn collect_pages<T>(
+    mut fetch: impl FnMut(Option<&str>) -> anyhow::Result<Page<T>>,
+    id: impl Fn(&T) -> &str,
+) -> anyhow::Result<Vec<T>> {
+    let mut result = Vec::new();
+    let mut ids = HashSet::new();
+    let mut cursors = HashSet::new();
+    let mut cursor = None;
+    for _ in 0..50 {
+        let page = fetch(cursor.as_deref())?;
+        result.extend(page.items.into_iter().filter(|item| ids.insert(id(item).to_owned())));
+        let Some(next) = page.next.filter(|c| !c.is_empty() && cursors.insert(c.clone())) else { break };
+        cursor = Some(next);
+    }
+    Ok(result)
+}
+
 pub fn followed_all(tw: &Twitch) -> anyhow::Result<Vec<FollowedChannel>> {
     let uid = current_user_id(tw)?;
-    let max_pages = 50usize;
-
-    let mut channels = Vec::new();
-    let mut cursor: Option<String> = None;
-    for _ in 0..max_pages {
-        let page = followed_channels_page(tw, &uid, 100, cursor.as_deref())?;
-        channels.extend(page.items);
-        if page.next.is_none() || page.next == cursor {
-            break;
-        }
-        cursor = page.next;
-    }
-
-    let mut live = Vec::new();
-    let mut live_cursor: Option<String> = None;
-    for _ in 0..max_pages {
-        let page = followed_streams_page(tw, &uid, 100, live_cursor.as_deref())?;
-        live.extend(page.items);
-        if page.next.is_none() || page.next == live_cursor {
-            break;
-        }
-        live_cursor = page.next;
-    }
-
+    let channels = collect_pages(|c| followed_channels_page(tw, &uid, 100, c), |channel| &channel.id)?;
+    let live = collect_pages(|c| followed_streams_page(tw, &uid, 100, c), |stream| &stream.0)?;
     Ok(merge_followed(channels, live))
+}
+
+#[test]
+fn following_deduplicates_overlaps_and_stops_longer_cursor_cycles() {
+    let mut calls = 0;
+    let items = collect_pages(|cursor| {
+        calls += 1;
+        let (items, next) = match cursor {
+            None => (vec![("one", 1)], "a"),
+            Some("a") => (vec![("one", 2), ("two", 1)], "b"),
+            Some("b") => (vec![("two", 2), ("three", 1)], "a"),
+            _ => unreachable!(),
+        };
+        Ok(Page { items, next: Some(next.into()), total: None })
+    }, |entry| entry.0).unwrap();
+    assert_eq!(calls, 3);
+    assert_eq!(items, [("one", 1), ("two", 1), ("three", 1)]);
 }
 
 /// Parses the `data` object returned by `FollowState` (bolli `api/follow.ts` `followsChannel`).

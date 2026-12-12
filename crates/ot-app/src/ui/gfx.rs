@@ -86,6 +86,8 @@ extern "C" {
     fn glViewport(x: c_int, y: c_int, w: c_int, h: c_int);
     fn glClearColor(r: f32, g: f32, b: f32, a: f32);
     fn glClear(m: c_uint);
+    fn glFinish();
+    fn glReadPixels(x: c_int, y: c_int, w: c_int, h: c_int, format: GLenum, ty: GLenum, pixels: *mut c_void);
     fn glScissor(x: c_int, y: c_int, w: c_int, h: c_int);
     fn glGenFramebuffers(n: c_int, f: *mut GLuint);
     fn glBindFramebuffer(t: GLenum, f: GLuint);
@@ -468,6 +470,29 @@ impl Gfx {
 
     pub fn end(&mut self) {
         self.flush();
+    }
+
+    /// Test-hook frame dump (main.rs `{"shot":...}`): the default framebuffer after `end()`,
+    /// rows flipped to PNG. UI only — the exported video plane is not part of this surface.
+    pub fn grab_png(&self, path: &str, w: i32, h: i32) -> bool {
+        if w <= 0 || h <= 0 {
+            return false;
+        }
+        let mut px = vec![0u8; (w as usize) * (h as usize) * 4];
+        unsafe {
+            glFinish();
+            glReadPixels(0, 0, w, h, GL_RGBA, GL_UNSIGNED_BYTE, px.as_mut_ptr() as *mut c_void);
+        }
+        let stride = w as usize * 4;
+        let mut flipped = vec![0u8; px.len()];
+        for y in 0..h as usize {
+            let src = (h as usize - 1 - y) * stride;
+            flipped[y * stride..(y + 1) * stride].copy_from_slice(&px[src..src + stride]);
+        }
+        use image::ImageEncoder;
+        let Ok(file) = std::fs::File::create(path) else { return false };
+        let enc = image::codecs::png::PngEncoder::new(file);
+        enc.write_image(&flipped, w as u32, h as u32, image::ExtendedColorType::Rgba8).is_ok()
     }
 
     pub fn target_begin(&mut self, t: &Target, clear: Color) {

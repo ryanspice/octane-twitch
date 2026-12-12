@@ -8,6 +8,7 @@ use crate::catalog::ListKey;
 
 pub(super) const RETRY_FIRST_MS: u64 = 5000;
 const RETRY_MAX_MS: u64 = 60000;
+const HOME_TIMEOUT: Duration = Duration::from_secs(20);
 
 impl App {
     /// The list the screen shows now.
@@ -46,14 +47,11 @@ impl App {
                 return;
             }
         }
-        if key == ListKey::Home {
-            self.home_keep = false;
-        }
-        self.loading = false;
-        self.searching = false;
         if self.current_list().as_ref() != Some(&key) {
             return;
         }
+        self.loading = false;
+        self.searching = false;
         // (a page asked in two parts fails twice in one round: the wait is set once)
         if self.list_fail.as_ref().is_some_and(|(k, r)| *k == key && *r == refused) && (refused || self.retry_due.is_some()) {
             return;
@@ -80,6 +78,10 @@ impl App {
         }
         self.retry_due = None;
         self.loading = true;
+        if *key == ListKey::Home {
+            self.ask_home(catalog);
+            return;
+        }
         for a in key.asks() {
             catalog.ask(a);
         }
@@ -87,6 +89,25 @@ impl App {
 
     /// Each frame: the waited-for ask, or nothing to wait for once the screen shows another list.
     pub(super) fn tick_retry(&mut self, catalog: &Catalog) {
+        if matches!(self.home_load, HomeLoad::Enriching(at) if at.elapsed() >= HOME_TIMEOUT) {
+            // Missing optional recommendations must not invalidate usable rows.
+            self.home_load = HomeLoad::Ready;
+        }
+        if let HomeLoad::Pending(at) = self.home_load {
+            if at.elapsed() >= HOME_TIMEOUT {
+                crate::log(&format!("home: request timed out (epoch {})", self.following_refresh.session()));
+                self.home_load = HomeLoad::Failed(false);
+            }
+        }
+        if self.screen == Screen::Home {
+            match self.home_load {
+                // A retry keeps list_fail while in flight but consumes retry_due. Let
+                // list_failed rearm it on timeout, keeping any existing deadline.
+                HomeLoad::Failed(refused) => self.list_failed(ListKey::Home, refused),
+                HomeLoad::Pending(_) => self.loading = true,
+                HomeLoad::Ready | HomeLoad::Enriching(_) => self.loading = false,
+            }
+        }
         let Some((key, _)) = self.list_fail.clone() else { return };
         if self.current_list().as_ref() != Some(&key) {
             self.list_answered();

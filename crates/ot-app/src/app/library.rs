@@ -56,7 +56,7 @@ impl App {
         // Latest Broadcasts: a grid of four a row (bolli favorites.ts), its rows under the first untitled.
         for (i, chunk) in page.videos.chunks(GRID_PER).enumerate() {
             let title = if i == 0 { LATEST_TITLE.to_string() } else { format!("{GRID_MARK}{i}") };
-            rows.push(Row { title, cards: chunk.iter().map(catalog::video_card).collect() });
+            rows.push(Row { title, cards: chunk.iter().map(catalog::video_card).collect(), ..Default::default() });
         }
         self.fav_rows.keep(rows);
         if !self.fav_touched {

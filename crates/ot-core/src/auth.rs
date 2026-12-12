@@ -44,7 +44,11 @@ fn form(tw: &Twitch, url: &str, pairs: &[(&str, &str)]) -> anyhow::Result<(u16, 
     let r = tw.agent().post(url).send_form(pairs);
     let (code, text) = match r {
         Ok(r) => (r.status(), crate::http::capped_text(r, 256 * 1024)?),
-        Err(ureq::Error::Status(c, r)) => (c, crate::http::error_body_pub(r)),
+        // OAuth refusals are JSON ({message, ...}) whose fields the caller acts on
+        // (authorization_pending / slow_down), so keep the capped body here instead of the
+        // usher error_code extraction used for signed HLS URLs. Only `message` is ever
+        // surfaced, never the raw body.
+        Err(ureq::Error::Status(c, r)) => (c, crate::http::capped_text(r, 256 * 1024).unwrap_or_default()),
         Err(e) => return Err(crate::http::sanitize_error(e)),
     };
     Ok((code, serde_json::from_str(&text).unwrap_or(Value::Null)))
@@ -66,6 +70,12 @@ pub fn device_start(tw: &Twitch) -> anyhow::Result<DeviceCode> {
 
 pub fn device_poll(tw: &Twitch, device_code: &str) -> anyhow::Result<Poll> {
     let (code, v) = form(tw, TOKEN_URL, &[("client_id", &tw.cfg.client_id), ("device_code", device_code), ("grant_type", GRANT)])?;
+    poll_from(code, &v)
+}
+
+/// One token-endpoint answer: the access token, the wait signals Twitch sends as non-2xx
+/// JSON, or a refusal naming the status and Twitch's message (never the raw body).
+fn poll_from(code: u16, v: &Value) -> anyhow::Result<Poll> {
     if let Some(t) = v["access_token"].as_str() {
         return Ok(Poll::Token(t.to_string()));
     }
@@ -129,5 +139,20 @@ mod tests {
         };
         let s = format!("{dc:?}");
         assert!(!s.contains("secret_dev_code") && s.contains("ABCD-EFGH"));
+    }
+
+    #[test]
+    fn poll_from_reads_pending_slow_down_and_token() {
+        use serde_json::json;
+        assert!(matches!(super::poll_from(400, &json!({"message": "authorization_pending"})), Ok(super::Poll::Pending)));
+        assert!(matches!(super::poll_from(429, &json!({"message": "slow_down"})), Ok(super::Poll::SlowDown)));
+        match super::poll_from(200, &json!({"access_token": "tok123"})) {
+            Ok(super::Poll::Token(t)) => assert_eq!(t, "tok123"),
+            _ => panic!("expected token"),
+        }
+        match super::poll_from(400, &json!({"message": "invalid_grant"})) {
+            Err(e) => assert!(format!("{e:#}").contains("sign-in refused (HTTP 400): invalid_grant")),
+            _ => panic!("expected refusal"),
+        }
     }
 }

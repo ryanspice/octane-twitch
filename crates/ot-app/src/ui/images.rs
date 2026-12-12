@@ -8,9 +8,9 @@ use super::gfx::{Gfx, Texture};
 use super::palette::Palette;
 use image::AnimationDecoder;
 use std::collections::{HashMap, VecDeque};
-use std::sync::mpsc::{channel, Receiver, Sender};
+use std::sync::mpsc::{sync_channel, Receiver, SyncSender};
 use std::sync::{Arc, Condvar, Mutex};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 const MAX_FRAMES: usize = 48;
 /// Frames read at most (a longer animation is cut there).
@@ -45,14 +45,29 @@ struct ReadyImg {
     bytes: usize,
     palette: Palette,
     loaded_at: Instant,
+    refresh: Refresh,
     anim: Option<Anim>,
     used: Instant,
 }
 
+enum Refresh {
+    Checked(Instant),
+    Pending(u64),
+}
+
 enum Slot {
-    Loading,
+    Loading(u64),
     Ready(ReadyImg),
     Failed(Instant),
+}
+
+impl Slot {
+    fn bytes(&self) -> usize {
+        match self {
+            Slot::Ready(r) => r.bytes,
+            _ => 0,
+        }
+    }
 }
 
 struct Decoded {
@@ -63,16 +78,25 @@ struct Decoded {
     anim: Option<Anim>,
 }
 
+struct ImageJob {
+    url: String,
+    id: u64,
+}
+
 struct JobQueue {
-    queue: VecDeque<String>,
+    queue: VecDeque<ImageJob>,
     closed: bool,
 }
 
 pub struct Images {
     slots: HashMap<String, Slot>,
+    total_bytes: usize,
+    next_eviction: Instant,
+    next_job: u64,
+    pub(crate) revision: u64,
     jobs: Arc<(Mutex<JobQueue>, Condvar)>,
-    done: Receiver<(String, Option<Decoded>)>,
-    _tx: Sender<(String, Option<Decoded>)>,
+    done: Receiver<(ImageJob, Option<Decoded>)>,
+    _tx: SyncSender<(ImageJob, Option<Decoded>)>,
     t0: Instant,
 }
 
@@ -97,44 +121,58 @@ fn is_animated(b: &[u8]) -> bool {
 /// The frames of an animated picture as one sheet, or None (then it is decoded as a still).
 fn decode_anim(b: &[u8]) -> Option<Decoded> {
     let cur = std::io::Cursor::new(b);
-    let mut iter = if b.starts_with(b"GIF8") {
+    let (w, h) = header_dimensions(b)?;
+    if u64::from(w) * u64::from(h) > ANIM_MAX_PIXELS {
+        return None;
+    }
+    let iter = if b.starts_with(b"GIF8") {
         image::codecs::gif::GifDecoder::new(cur).ok()?.into_frames()
     } else {
         image::codecs::webp::WebPDecoder::new(cur).ok()?.into_frames()
     };
-    // Stream frames one at a time and discard oversized ones on arrival;
-    // never materialise up to MAX_READ full-size frames at once.
-    let mut frames: Vec<image::Frame> = Vec::new();
-    while frames.len() < MAX_READ {
-        match iter.next() {
-            Some(Ok(f)) => {
-                let (w, h) = f.buffer().dimensions();
-                if (w as u64) * (h as u64) > ANIM_MAX_PIXELS {
-                    return None; // fall back to a still (itself budget-checked)
-                }
-                frames.push(f);
-            }
-            Some(Err(_)) | None => break,
-        }
-    }
-    // More than MAX_FRAMES: every step-th frame, shown for the time of the ones it stands for (the loop keeps its length).
-    let ms_of = |f: &image::Frame| {
-        let (n, d) = f.delay().numer_denom_ms();
-        let ms = if d == 0 { 100 } else { n / d };
-        if ms < 20 { 100 } else { ms }
-    };
-    let (w0, h0) = frames.first()?.buffer().dimensions();
-    if w0 == 0 || h0 == 0 {
+    animation_sheet(iter.map_while(Result::ok))
+}
+
+/// Downsample at ingress. When the sheet fills, double the sampling stride
+/// and merge adjacent display intervals, keeping the original loop duration.
+fn animation_sheet(mut iter: impl Iterator<Item = image::Frame>) -> Option<Decoded> {
+    let first = iter.next()?;
+    let (w0, h0) = first.buffer().dimensions();
+    if w0 == 0 || h0 == 0 || u64::from(w0) * u64::from(h0) > ANIM_MAX_PIXELS {
         return None;
     }
+    let palette = Palette::from_rgba(first.buffer().as_raw(), w0, h0, (w0 / 96).max(2));
     let fh = h0.min(ANIM_H);
     let fw = ((w0 as f32 * fh as f32 / h0 as f32).round() as u32).clamp(1, SHEET_W);
-    let cols_max = (SHEET_W / fw).max(1);
-    let rows_max = (SHEET_W / fh).max(1);
-    let max_frames = ((cols_max * rows_max) as usize).min(MAX_FRAMES).max(1);
-    let step = frames.len().div_ceil(max_frames);
-    let delays: Vec<u32> = frames.chunks(step).map(|c| c.iter().map(ms_of).sum()).collect();
-    let frames: Vec<image::Frame> = frames.into_iter().step_by(step).collect();
+    let cols_max = SHEET_W / fw;
+    let limit = ((cols_max * (SHEET_W / fh)) as usize).min(MAX_FRAMES);
+    let mut frames: Vec<image::RgbaImage> = Vec::with_capacity(limit);
+    let mut ends = Vec::with_capacity(limit);
+    let mut stride = 1;
+    let mut elapsed = 0u32;
+    for (i, frame) in std::iter::once(first).chain(iter).take(MAX_READ).enumerate() {
+        let (n, d) = frame.delay().numer_denom_ms();
+        let ms = n.checked_div(d).unwrap_or(100);
+        elapsed = elapsed.saturating_add(if ms < 20 { 100 } else { ms });
+        if i % stride == 0 && frames.len() == limit {
+            // Keep frames 0,2,4,... with the end time of the last frame in each pair.
+            frames = frames.into_iter().step_by(2).collect();
+            ends = ends.chunks(2).map(|pair| *pair.last().unwrap()).collect();
+            stride *= 2;
+        }
+        if i % stride != 0 {
+            *ends.last_mut()? = elapsed;
+            continue;
+        }
+        let buf = frame.into_buffer();
+        if u64::from(buf.width()) * u64::from(buf.height()) > ANIM_MAX_PIXELS {
+            return None;
+        }
+        frames.push(if buf.dimensions() == (fw, fh) { buf } else {
+            image::imageops::resize(&buf, fw, fh, image::imageops::FilterType::Triangle)
+        });
+        ends.push(elapsed);
+    }
     if frames.len() < 2 {
         return None;
     }
@@ -142,13 +180,7 @@ fn decode_anim(b: &[u8]) -> Option<Decoded> {
     let rows = (frames.len() as u32).div_ceil(cols);
     let (sw, sh) = (cols * fw, rows * fh);
     let mut sheet = vec![0u8; (sw * sh * 4) as usize];
-    let mut ends = Vec::with_capacity(frames.len());
-    let mut t = 0u32;
-    for (i, f) in frames.iter().enumerate() {
-        t += delays[i];
-        ends.push(t);
-        let buf = f.buffer();
-        let small = if buf.dimensions() == (fw, fh) { buf.clone() } else { image::imageops::resize(buf, fw, fh, image::imageops::FilterType::Triangle) };
+    for (i, small) in frames.iter().enumerate() {
         let (cx, cy) = ((i as u32 % cols) * fw, (i as u32 / cols) * fh);
         for y in 0..fh {
             let src = &small.as_raw()[(y * fw * 4) as usize..((y + 1) * fw * 4) as usize];
@@ -156,7 +188,6 @@ fn decode_anim(b: &[u8]) -> Option<Decoded> {
             sheet[d..d + src.len()].copy_from_slice(src);
         }
     }
-    let palette = Palette::from_rgba(frames[0].buffer().as_raw(), w0, h0, (w0 / 96).max(2));
     Some(Decoded { px: sheet, w: sw, h: sh, palette, anim: Some(Anim { cols, fw, fh, ends }) })
 }
 
@@ -185,14 +216,16 @@ fn decode(b: &[u8]) -> Option<Decoded> {
 impl Images {
     pub fn new(workers: usize) -> Images {
         let jobs = Arc::new((Mutex::new(JobQueue { queue: VecDeque::new(), closed: false }), Condvar::new()));
-        let (tx, done) = channel();
+        // The UI stops pumping while backgrounded. Block producers outside
+        // the jobs lock and let receiver teardown release any blocked sends.
+        let (tx, done) = sync_channel(4);
         for i in 0..workers {
             let (jobs, tx) = (jobs.clone(), tx.clone());
             let _ = std::thread::Builder::new().name(format!("ot-img{i}")).spawn(move || {
                 let agent = ot_core::http::agent("Mozilla/5.0 (Web0S; Linux/SmartTV)");
                 let (lock, cvar) = &*jobs;
                 loop {
-                    let url = {
+                    let job = {
                         let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
                         while g.queue.is_empty() && !g.closed {
                             g = cvar.wait(g).unwrap_or_else(|e| e.into_inner());
@@ -203,31 +236,55 @@ impl Images {
                         // newest first: what the screen asks now
                         g.queue.pop_back()
                     };
-                    let Some(url) = url else { continue };
-                    let px = ot_core::http::get_bytes(&agent, &url).ok().and_then(|b| decode(&b));
-                    if tx.send((url, px)).is_err() {
+                    let Some(job) = job else { continue };
+                    let px = ot_core::http::get_bytes(&agent, &job.url).ok().and_then(|b| decode(&b));
+                    if tx.send((job, px)).is_err() {
                         return;
                     }
                 }
             });
         }
-        Images { slots: HashMap::new(), jobs, done, _tx: tx, t0: Instant::now() }
+        let t0 = Instant::now();
+        Images { slots: HashMap::new(), total_bytes: 0, next_eviction: t0, next_job: 0, revision: 0, jobs, done, _tx: tx, t0 }
     }
 
     /// The texture if it is in; asks for it otherwise. (An animation's is its whole sheet: draw it with `draw`.)
     pub fn get(&mut self, url: &str) -> Option<&Texture> {
+        self.get_at(url, None, Instant::now())
+    }
+
+    /// Poll a stable preview URL only while it is visible. The last good
+    /// texture stays visible while a worker fetches it and if the fetch fails.
+    pub fn get_refreshing(&mut self, url: &str, interval: Duration) -> Option<&Texture> {
+        self.get_at(url, Some(interval), Instant::now())
+    }
+
+    fn get_at(&mut self, url: &str, interval: Option<Duration>, now: Instant) -> Option<&Texture> {
         if url.is_empty() {
             return None;
         }
-        if !self.slots.contains_key(url) {
-            self.slots.insert(url.to_string(), Slot::Loading);
+        let due = match self.slots.get(url) {
+            None => true,
+            Some(Slot::Ready(ReadyImg { refresh: Refresh::Checked(at), .. }) | Slot::Failed(at)) => {
+                interval.is_some_and(|delay| now.saturating_duration_since(*at) >= delay)
+            }
+            _ => false,
+        };
+        if due {
+            self.next_job = self.next_job.wrapping_add(1);
+            let id = self.next_job;
+            if let Some(Slot::Ready(r)) = self.slots.get_mut(url) {
+                r.refresh = Refresh::Pending(id);
+            } else {
+                self.slots.insert(url.to_string(), Slot::Loading(id));
+            }
             let (lock, cvar) = &*self.jobs;
-            lock.lock().unwrap_or_else(|e| e.into_inner()).queue.push_back(url.to_string());
+            lock.lock().unwrap_or_else(|e| e.into_inner()).queue.push_back(ImageJob { url: url.to_string(), id });
             cvar.notify_one();
         }
         match self.slots.get_mut(url) {
             Some(Slot::Ready(r)) => {
-                r.used = Instant::now();
+                r.used = now;
                 Some(&r.tex)
             }
             _ => None,
@@ -293,40 +350,90 @@ impl Images {
 
     /// Once per frame: upload up to `n` decoded pictures; past MAX_SLOTS or MAX_VRAM_BYTES, let go of those not drawn lately.
     pub fn pump(&mut self, n: usize) {
+        // A byte budget as well as a count: one frame must not upload a whole screen of large
+        // previews (texture uploads stall the frame); the rest wait in the channel for next frame.
+        let mut uploaded = 0usize;
         for _ in 0..n {
-            let Ok((url, px)) = self.done.try_recv() else { break };
-            if !self.slots.contains_key(&url) {
-                continue; // let go while it loaded
-            }
-            let slot = match px {
+            let Ok((job, px)) = self.done.try_recv() else { break };
+            let Some(slot) = self.slots.get_mut(&job.url) else { continue };
+            let now = Instant::now();
+            let loaded_at = match slot {
+                Slot::Loading(id) if *id == job.id => now,
+                Slot::Ready(r) if matches!(r.refresh, Refresh::Pending(id) if id == job.id) => {
+                    if px.is_none() {
+                        r.refresh = Refresh::Checked(now);
+                        continue;
+                    }
+                    r.loaded_at // replace the texture without restarting the fade
+                }
+                _ => continue, // this URL was forgotten and requested again
+            };
+            let bytes = px.as_ref().map_or(0, |d| (d.w as usize) * (d.h as usize) * 4);
+            self.total_bytes -= slot.bytes();
+            *slot = match px {
                 Some(d) => Slot::Ready(ReadyImg {
                     tex: Texture::upload(&d.px, d.w as i32, d.h as i32, false, 1.0),
-                    bytes: (d.w as usize) * (d.h as usize) * 4,
+                    bytes,
                     palette: d.palette,
-                    loaded_at: Instant::now(),
+                    loaded_at,
+                    refresh: Refresh::Checked(now),
                     anim: d.anim,
-                    used: Instant::now(),
+                    used: now,
                 }),
-                None => Slot::Failed(Instant::now()),
+                None => Slot::Failed(now),
             };
-            self.slots.insert(url, slot);
+            self.total_bytes += bytes;
+            self.revision = self.revision.wrapping_add(1);
+            uploaded += bytes;
+            if uploaded >= 4 * 1024 * 1024 {
+                break;
+            }
         }
-        let total_bytes: usize = self.slots.values().map(|s| match s {
-            Slot::Ready(r) => r.bytes,
-            _ => 0,
-        }).sum();
-        if self.slots.len() > MAX_SLOTS || total_bytes > MAX_VRAM_BYTES {
-            self.slots.retain(|_, s| match s {
-                Slot::Ready(r) => r.used.elapsed().as_secs() < KEEP_S,
-                Slot::Failed(at) => at.elapsed().as_secs() < KEEP_S,
-                Slot::Loading => true,
-            });
+        if self.slots.len() > MAX_SLOTS || self.total_bytes > MAX_VRAM_BYTES {
+            self.evict_expired(Instant::now());
         }
+    }
+
+    fn evict_expired(&mut self, now: Instant) {
+        // Drawing an image can only postpone expiry. New loads and failures start
+        // their own full retention period, so none can expire before this deadline.
+        if now < self.next_eviction {
+            return;
+        }
+        let mut oldest = now;
+        self.slots.retain(|_, slot| {
+            let used = match slot {
+                Slot::Ready(r) => r.used,
+                Slot::Failed(at) => *at,
+                Slot::Loading(_) => return true,
+            };
+            if now.saturating_duration_since(used).as_secs() >= KEEP_S {
+                self.total_bytes -= slot.bytes();
+                return false;
+            }
+            oldest = oldest.min(used);
+            true
+        });
+        self.next_eviction = oldest + Duration::from_secs(KEEP_S);
     }
 
     /// Let a picture go: the next ask for its URL fetches it again (a list shown again, or answered afresh).
     pub fn forget(&mut self, url: &str) {
-        self.slots.remove(url);
+        if let Some(slot) = self.slots.remove(url) {
+            self.total_bytes -= slot.bytes();
+        }
+    }
+
+    /// Keep a freshly loaded preview through brief navigation, and let active fetches finish.
+    pub fn forget_stale_preview(&mut self, url: &str) {
+        let at = match self.slots.get(url) {
+            Some(Slot::Ready(ReadyImg { refresh: Refresh::Checked(at), .. })) => *at,
+            Some(Slot::Failed(at)) => *at,
+            _ => return,
+        };
+        if at.elapsed().as_secs() >= KEEP_S {
+            self.forget(url);
+        }
     }
 }
 
@@ -342,16 +449,162 @@ impl Drop for Images {
 mod tests {
     use super::*;
 
+    #[test]
+    fn long_emotes_keep_loop_duration_and_bounded_sheet() {
+        for n in [2usize, 48, 49, 97, 240, 260] {
+            let frames = (0..n).map(|i| image::Frame::from_parts(
+                image::RgbaImage::from_pixel(8, 8, image::Rgba([i as u8, 0, 0, 255])),
+                0, 0, image::Delay::from_numer_denom_ms(if i % 2 == 0 { 10 } else { 40 }, 1),
+            ));
+            let sheet = animation_sheet(frames).unwrap();
+            let anim = sheet.anim.unwrap();
+            assert!(anim.ends.len() <= MAX_FRAMES);
+            assert!(anim.ends.windows(2).all(|pair| pair[0] < pair[1]));
+            let n = n.min(MAX_READ) as u32;
+            assert_eq!(anim.ends.last().copied(), Some(n.div_ceil(2) * 100 + n / 2 * 40));
+            assert_eq!(sheet.px[0], 0);
+            if n <= MAX_FRAMES as u32 { assert_eq!(anim.ends.len(), n as usize); }
+        }
+    }
+
+    #[test]
+    fn background_results_are_bounded_and_shutdown_disconnects() {
+        let img = Images::new(0);
+        let tx = img._tx.clone();
+        let item = || (ImageJob { url: String::new(), id: 0 }, None);
+        for _ in 0..4 { assert!(tx.try_send(item()).is_ok()); }
+        assert!(matches!(tx.try_send(item()), Err(std::sync::mpsc::TrySendError::Full(_))));
+        drop(img);
+        assert!(tx.send(item()).is_err());
+    }
+
+    fn ready(bytes: usize, used: Instant) -> Slot {
+        Slot::Ready(ReadyImg {
+            tex: Texture { id: 0, w: 1, h: 1, density: 1.0 },
+            bytes,
+            palette: Palette::from_rgba(&[0, 0, 0, 255], 1, 1, 4),
+            loaded_at: used,
+            refresh: Refresh::Checked(used),
+            anim: None,
+            used,
+        })
+    }
+
+    #[test]
+    fn eviction_waits_for_the_first_possible_expiry_and_rechecks_use() {
+        let mut img = Images::new(0);
+        let start = img.t0;
+        let keep = Duration::from_secs(KEEP_S);
+        let later = start + Duration::from_secs(2);
+        img.slots.insert("hot".into(), ready(4, start));
+        img.slots.insert("failed".into(), Slot::Failed(later));
+        img.slots.insert("pending".into(), Slot::Loading(1));
+        img.total_bytes = 4;
+        img.evict_expired(later);
+        assert_eq!(img.next_eviction, start + keep);
+        let touched = later + Duration::from_secs(1);
+        img.get_at("hot", None, touched);
+        img.evict_expired(touched);
+        assert_eq!(img.next_eviction, start + keep); // no early scan
+        img.evict_expired(start + keep);
+        assert_eq!(img.next_eviction, later + keep);
+        img.evict_expired(later + keep);
+        assert!(!img.slots.contains_key("failed"));
+        assert_eq!(img.total_bytes, 4);
+        img.evict_expired(touched + keep);
+        assert_eq!(img.total_bytes, 0);
+        assert_eq!(img.slots.len(), 1);
+        assert!(img.slots.contains_key("pending"));
+    }
+
     /// Letting a picture go drops its slot, and asking for it again queues a fresh fetch.
     #[test]
     fn forget_drops_the_picture_and_the_next_ask_fetches_again() {
         let mut img = Images::new(0);
         let url = "https://example.test/preview.jpg";
         assert!(img.get(url).is_none());
-        assert!(matches!(img.slots.get(url), Some(Slot::Loading)));
+        let old = img.jobs.0.lock().unwrap().queue.pop_back().unwrap();
         img.forget(url);
         assert!(!img.slots.contains_key(url));
         assert!(img.get(url).is_none());
-        assert!(matches!(img.slots.get(url), Some(Slot::Loading)));
+        img._tx.send((old, None)).unwrap();
+        img.pump(1);
+        assert!(matches!(img.slots.get(url), Some(Slot::Loading(_))));
+        assert_eq!(img.jobs.0.lock().unwrap().queue.len(), 1);
+    }
+
+    #[test]
+    fn refreshing_preview_retries_cold_failure_only_after_interval() {
+        let mut img = Images::new(0);
+        let url = "https://example.test/preview.jpg";
+        let interval = Duration::from_secs(10);
+        assert!(img.get_refreshing(url, interval).is_none());
+        let job = img.jobs.0.lock().unwrap().queue.pop_back().unwrap();
+        img._tx.send((job, None)).unwrap();
+        img.pump(1);
+        let Some(&Slot::Failed(at)) = img.slots.get(url) else { panic!("missing failed slot") };
+        assert!(img.get_at(url, Some(interval), at + interval - Duration::from_millis(1)).is_none());
+        assert!(img.jobs.0.lock().unwrap().queue.is_empty());
+        assert!(img.get_at(url, Some(interval), at + interval).is_none());
+        assert!(img.get_at(url, Some(interval), at + interval * 3).is_none());
+        assert_eq!(img.jobs.0.lock().unwrap().queue.len(), 1);
+        assert_eq!(img.slots.len(), 1);
+    }
+
+    #[test]
+    fn failed_refresh_keeps_texture_and_throttles_next_request() {
+        let mut img = Images::new(0);
+        let url = "https://example.test/preview.jpg";
+        let interval = Duration::from_secs(10);
+        let at = Instant::now() - Duration::from_secs(KEEP_S + 1);
+        img.slots.insert(url.into(), ready(4, at));
+        img.total_bytes = 4;
+        assert!(img.get(url).is_some()); // ordinary draws don't poll
+        assert!(img.get_at(url, Some(interval), at + interval - Duration::from_millis(1)).is_some());
+        assert!(img.jobs.0.lock().unwrap().queue.is_empty());
+        for frame in 0..60 {
+            assert!(img.get_at(url, Some(interval), at + interval + Duration::from_millis(frame * 16)).is_some());
+        }
+        img.forget_stale_preview(url); // an active refresh survives navigation
+        let job = img.jobs.0.lock().unwrap().queue.pop_back().unwrap();
+        img._tx.send((job, None)).unwrap();
+        img.pump(1);
+        assert!(img.get_refreshing(url, interval).is_some());
+        assert!(img.jobs.0.lock().unwrap().queue.is_empty());
+        assert_eq!(img.total_bytes, 4);
+        assert_eq!(img.slots.len(), 1);
+        let Some(Slot::Ready(r)) = img.slots.remove(url) else { panic!("lost preview") };
+        std::mem::forget(r.tex); // this synthetic texture owns no GL object
+        assert_eq!(r.loaded_at, at);
+    }
+
+    #[test]
+    fn image_budget_tracks_eviction_and_explicit_forget() {
+        let mut img = Images::new(0);
+        let now = Instant::now();
+        img.slots.insert("old".into(), ready(MAX_VRAM_BYTES, now - std::time::Duration::from_secs(KEEP_S + 1)));
+        img.slots.insert("recent".into(), ready(4, now));
+        img.total_bytes = MAX_VRAM_BYTES + 4;
+
+        img.pump(0);
+        assert!(!img.slots.contains_key("old"));
+        assert_eq!(img.total_bytes, 4);
+        img.forget("recent");
+        assert_eq!(img.total_bytes, 0);
+    }
+
+    #[test]
+    fn preview_refresh_keeps_recent_and_in_flight_slots() {
+        let mut img = Images::new(0);
+        let now = Instant::now();
+        img.slots.insert("failed-recently".into(), Slot::Failed(now));
+        img.slots.insert("failed-earlier".into(), Slot::Failed(now - std::time::Duration::from_secs(KEEP_S + 1)));
+        img.slots.insert("loading".into(), Slot::Loading(1));
+        for url in ["failed-recently", "failed-earlier", "loading"] {
+            img.forget_stale_preview(url);
+        }
+        assert!(img.slots.contains_key("failed-recently"));
+        assert!(img.slots.contains_key("loading"));
+        assert!(!img.slots.contains_key("failed-earlier"));
     }
 }

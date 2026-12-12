@@ -3,6 +3,8 @@
 
 use super::*;
 
+const END_ADVANCE_TIMEOUT: Duration = Duration::from_secs(10);
+
 impl App {
     pub fn tick(&mut self, player: &mut Player, catalog: &Catalog, dt: f32) {
         self.tick_motion(dt);
@@ -10,6 +12,12 @@ impl App {
         self.rest_tick(catalog);
         self.stall_tick(player);
         self.high_tick(player);
+        // Preserve expiry runs off the player screen too (tick_player only runs on it): backing
+        // out to Home must not leave the paused pipeline and its proxy session loaded forever.
+        // Stop only the still-loaded preserved player, never a stream opened since.
+        if self.preserved.as_ref().is_some_and(|p| Instant::now() >= p.until) {
+            self.discard_preserved(player);
+        }
         self.rewind_tick(player, catalog);
         self.tick_start(player, catalog);
         self.tick_preview(player, catalog);
@@ -18,7 +26,7 @@ impl App {
         if self.screen == Screen::Player {
             self.tick_player(player, catalog);
         }
-        self.tick_signin(catalog);
+        self.tick_signin(player, catalog);
         self.tick_refresh(catalog);
         self.tick_scroll(dt);
         self.update_tick(player);
@@ -27,6 +35,18 @@ impl App {
     /// True while on the player screen and no keyboard/modal expects pointer input.
     pub fn can_hide_cursor(&self) -> bool {
         self.screen == Screen::Player && self.compose.is_none() && self.qmenu.is_none() && self.unf_box.is_none()
+    }
+
+    /// webOS composites live video on its own plane. Only an already-empty
+    /// UI layer can be reused. Never delay a visible control or break preview.
+    pub fn idle_video(&self, player: &Player) -> bool {
+        self.can_hide_cursor() && self.chat.is_none() && self.gating == Gating::Open
+            && player.phase == Phase::Playing && !player.paused && player.played_once
+            && self.playing.as_ref().is_some_and(|c| c.kind == Kind::Stream)
+            && self.loading_since.is_none() && self.loading_fade.is_none()
+            && Instant::now() >= self.overlay_until && self.skip_muted_to().is_none()
+            && !self.toast.as_ref().is_some_and(|t| Instant::now() < t.until)
+            && self.break_picture(player) == BreakPicture::Off
     }
 
     /// The accent fade, the chat settings' example and the backdrop's fade.
@@ -53,8 +73,7 @@ impl App {
         }
     }
 
-    /// The gate's answer, a failure, an address to play; on the first frame, Settings' Start Page and Remembered
-    /// Quality.
+    /// The gate's answer, a failure, an address to play and, on the first frame, Settings' Start Page.
     fn tick_start(&mut self, player: &mut Player, catalog: &Catalog) {
         if let Some((id, g)) = self.gate_answer.take() {
             self.decide_gate(id, g, player);
@@ -68,15 +87,25 @@ impl App {
         self.start_ready_video(player);
         if !self.started {
             self.started = true;
-            // Settings' Start Page and Remembered Quality (bolli start-page.ts, session.ts).
-            if let Some(q) = self.prefs.remembered_quality {
-                if q.is_auto_max() {
-                    // Auto (max): no fixed height; the proxy ceiling is lifted entirely.
-                    self.qauto_max = true;
-                    player.proxy.set_max_height(u32::MAX);
-                } else {
-                    self.qpick = Some(q.height);
-                    player.proxy.set_max_height(q.height);
+            // Return to the previous stream (Settings › Resume Last Stream): what was playing
+            // when Octane last closed — including an unexpected close — plays again at once,
+            // instead of the Start Page. (It forgets itself there if the stream has ended.)
+            if self.screen == Screen::Home && self.prefs.resume_last_stream {
+                if let Some(rec) = self.last_stream.clone() {
+                    crate::log(&format!("startup: returning to {}", rec.id));
+                    let card = Card {
+                        kind: match rec.kind {
+                            ot_core::laststream::LastKind::Live => Kind::Stream,
+                            ot_core::laststream::LastKind::Video => Kind::Video,
+                            ot_core::laststream::LastKind::Clip => Kind::Clip,
+                        },
+                        id: rec.id.clone(),
+                        login: rec.login.clone(),
+                        title: rec.title.clone(),
+                        image: rec.image.clone(),
+                        ..Default::default()
+                    };
+                    self.open(card, player, catalog);
                 }
             }
             if self.screen == Screen::Home {
@@ -126,46 +155,44 @@ impl App {
     /// Watch time and points for the live stream playing, and the chat beside the player: live, or a past
     /// broadcast's replayed with it.
     fn tick_chat_watch(&mut self, player: &Player) {
-        let account = self.account.clone().zip(self.auth_token.clone());
         // (the player's own pages over it keep its chat and watch time: options, a QR page, Not interested, the chat's
         // settings opened from it)
         let in_player = self.screen == Screen::Player
             || (self.playing.is_some() && matches!(self.screen, Screen::Options | Screen::Qr | Screen::NotInterested | Screen::ChatSettings));
-        let live_login = self.playing.as_ref().filter(|c| c.kind == Kind::Stream && in_player).map(|c| c.id.clone());
+        let live_login = self.playing.as_ref().filter(|c| c.kind == Kind::Stream && in_player).map(|c| c.id.as_str());
+        let mut points = None;
         // Watch time and points for the live stream playing, signed in (watch.rs).
-        match live_login.clone().zip(self.account.as_ref()) {
-            Some((login, _)) => {
+        match live_login.zip(self.account.as_ref()).zip(self.auth_token.as_ref()) {
+            Some(((login, _), token)) => {
                 if self.watch.as_ref().is_none_or(|w| w.channel != login) {
-                    self.watch = account.as_ref().map(|(_, token)| Watch::start(&login, token.clone(), self.prefs.claim_points_bonus));
+                    self.watch = Some(Watch::start(login, token.clone(), self.prefs.claim_points_bonus));
                 }
                 if let Some(w) = self.watch.as_mut() {
-                    w.playing.store(player.phase == Phase::Playing && !player.paused, std::sync::atomic::Ordering::Relaxed);
+                    w.playing.store(player.phase == Phase::Playing && !player.paused && !player.replaying() && player.break_picture() != BreakPicture::Waiting,
+                        std::sync::atomic::Ordering::Relaxed);
                     w.claim.store(self.prefs.claim_points_bonus, std::sync::atomic::Ordering::Relaxed);
-                    if let Some(p) = w.tick() {
-                        let ps = p.to_string();
-                        self.toast(&trf("+{0} channel points", &[&ps]));
-                    }
+                    points = w.tick();
                 }
             }
             None => self.watch = None,
         }
         // A past broadcast's chat, replayed with it (not clips: bolli shows them full width).
-        let replay = self.playing.as_ref().filter(|c| c.kind == Kind::Video && in_player && self.chat_on).map(|c| (c.id.clone(), c.login.clone()));
-        if let Some((id, login)) = replay {
-            if self.chat.as_ref().is_none_or(|c| c.channel != id) {
-                self.chat = Some(ChatPanel::start_replay(&id, &login));
+        if let Some(card) = self.playing.as_ref().filter(|c| c.kind == Kind::Video && in_player && self.chat_on) {
+            if self.chat.as_ref().is_none_or(|c| c.channel != card.id) {
+                self.chat = Some(ChatPanel::start_replay(&card.id, &card.login));
             }
             if let Some(c) = self.chat.as_mut() {
                 c.set_position(self.seek.pending.unwrap_or(player.position), player.phase == Phase::Playing && !player.paused);
                 c.tick();
             }
-            self.place_video();
+            self.place_video(player);
             return;
         }
         match live_login.filter(|_| self.chat_on) {
             Some(login) => {
                 if self.chat.as_ref().is_none_or(|c| c.channel != login) {
-                    self.chat = Some(ChatPanel::start(&login, account, self.prefs.extra_notices));
+                    let account = self.account.clone().zip(self.auth_token.clone());
+                    self.chat = Some(ChatPanel::start(login, account, self.prefs.extra_notices));
                 }
                 if let Some(c) = self.chat.as_mut() {
                     c.tick();
@@ -176,14 +203,19 @@ impl App {
                         }
                     }
                 }
-                self.place_video();
+                self.place_video(player);
             }
             None => {
                 self.chat = None;
-                if !self.place_preview() {
+                if self.screen == Screen::Player {
+                    self.place_video(player);
+                } else if !self.place_preview() {
                     crate::plane::full();
                 }
             }
+        }
+        if let Some(p) = points {
+            self.toast(&trf("+{0} channel points", &[&p.to_string()]));
         }
     }
 
@@ -217,15 +249,13 @@ impl App {
                 }
             }
         }
-        if self.preserved.as_ref().is_some_and(|p| Instant::now() >= p.until) {
-            self.preserved = None;
-            player.stop();
-        }
         if self.dim_pending && player.phase == Phase::Playing {
             self.dim_pending = false;
             self.show_start_overlay();
         }
-        let range = self.muted.iter().find(|(a, b)| player.position >= *a && player.position < *b).copied();
+        let range = if vod {
+            self.muted.iter().find(|(a, b)| player.position >= *a && player.position < *b).copied()
+        } else { None };
         let inside = range.is_some();
         if inside && !self.in_muted && player.phase == Phase::Playing {
             self.toast(tr("Audio for portions of this video has been muted as it appears to contain copyrighted content owned or controlled by a third party."));
@@ -249,10 +279,34 @@ impl App {
         if Instant::now() >= self.overlay_until {
             self.qmenu = None;
         }
+        if let Some((from, asked_at, target)) = self.raid_answer.take() {
+            if self.end_advance_at == Some(asked_at) && asked_at.elapsed() < END_ADVANCE_TIMEOUT {
+                self.resolve_end_advance(&from, target, player, catalog);
+            }
+        }
+        // The raid ask went unanswered for 10 s (a lost ask must not strand the viewer on the
+        // ended stream): resolve it as "no raid" — next followed channel, or the ended screen.
+        let end_timed_out = self.end_advance_at.is_some_and(|t| t.elapsed() >= END_ADVANCE_TIMEOUT);
+        if end_timed_out || (self.end_retried && self.home_answered) {
+            if let Some(from) = self.end_advance_for.clone() {
+                if end_timed_out {
+                    let ask = if self.end_retried { "Home retry" } else { "raid check" };
+                    crate::log(&format!("player: {from} ended; {ask} timed out"));
+                }
+                self.resolve_end_advance(&from, None, player, catalog);
+            }
+        }
+        // Resolution may have shown the ended prompt (the screen left Player): do not fall into
+        // the Phase::Ended arm below and re-arm a raid ask for a prompt already on screen (a
+        // stale answer would then switch the viewer out of a later session unexpectedly).
+        if self.screen != Screen::Player {
+            return;
+        }
         let went_on = vod && player.phase == Phase::Ended && self.recording_end(player);
         match player.phase {
             _ if went_on => {}
             Phase::Ended if vod => {
+                self.clear_last_stream();
                 if let Some(c) = &self.playing {
                     let id = c.id.clone();
                     self.resume.retain(|e| e.id != id);
@@ -261,12 +315,22 @@ impl App {
                 self.show_prompt(tr("Watch Again?"), "", vec![(tr("Yes, watch it again").into(), Act::Again), (tr("No, go back to profile").into(), Act::Profile)]);
             }
             Phase::Ended => {
+                self.clear_last_stream();
                 let name = self.playing.as_ref().map(|c| c.id.clone()).unwrap_or_default();
-                self.show_prompt(
-                    tr("This stream has ended."),
-                    &trf("{0} is offline now.", &[&name]),
-                    vec![(trf("Go to {0}'s profile", &[&name]), Act::Profile), (tr("Go to home").into(), Act::Home)],
-                );
+                let ever_played = player.played_once || player.first_frame_ms.is_some() || player.seen_time;
+                if ever_played && self.prefs.auto_next_on_end && !name.is_empty() {
+                    if self.end_advance_for.as_deref() != Some(name.as_str()) {
+                        self.end_advance_for = Some(name.clone());
+                        let asked_at = Instant::now();
+                        self.end_advance_at = Some(asked_at);
+                        self.end_retried = false;
+                        catalog.ask(Ask::RaidTarget(name, asked_at));
+                    }
+                } else if self.prefs.auto_next_on_end && self.retry_auto_next(&name, player, catalog) {
+                    return;
+                } else {
+                    self.show_stream_ended_prompt(&name);
+                }
             }
             Phase::Failed => {
                 // Live: why usher refused the channel (Subscribers Only…); a video's or clip's own failure comes from
@@ -276,13 +340,14 @@ impl App {
             }
             _ => {}
         }
-        if player.new_break() && self.prefs.ads_notice {
+        if self.gating == Gating::Open && player.new_break() && self.prefs.ads_notice
+            && matches!(player.break_picture(), BreakPicture::Small | BreakPicture::Backup) {
             self.toast(tr("Ad break skipped"));
         }
     }
 
     /// The sign-in page's code and result, and the search suggestions once typing rests.
-    fn tick_signin(&mut self, catalog: &Catalog) {
+    fn tick_signin(&mut self, player: &mut Player, catalog: &Catalog) {
         let mut done = None;
         if let Some(si) = &self.signin {
             while let Ok(ev) = si.rx.try_recv() {
@@ -298,7 +363,7 @@ impl App {
         }
         if let Some((token, login)) = done {
             crate::log(&format!("signed in as {login}"));
-            self.signed_in(token, login, catalog);
+            self.signed_in(token, login, player, catalog);
         }
         if self.suggest_at.is_some_and(|t| Instant::now() >= t) {
             self.suggest_at = None;

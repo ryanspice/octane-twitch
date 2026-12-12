@@ -11,11 +11,6 @@
 use super::gfx::{alpha, Color, Gfx};
 use std::time::Duration;
 
-/// Twitch violet, the trace's starting colour (Original theme fallback).
-pub const VIOLET: Color = 0xff91_46ff;
-/// Soft white-lavender, the completed wordmark's colour (theme fg fallback).
-pub const SOFT_WHITE: Color = 0xfff1_eaff;
-
 /// Theme colours for a trace: start = theme accent, end = theme foreground.
 /// The Gfx carries both (set from prefs accent), so LG Minimal/LG Minimal +/
 /// Original all tint the ident and LOADING alike instead of always violet.
@@ -225,6 +220,40 @@ fn glyph(ch: char) -> Vec<Vec<(f32, f32)>> {
     }
 }
 
+struct StrokeGlyph {
+    segments: Vec<((f32, f32), (f32, f32), f32)>,
+    length: f32,
+}
+
+fn strokes(ch: char) -> &'static StrokeGlyph {
+    use std::sync::OnceLock;
+    static CACHE: [OnceLock<StrokeGlyph>; 128] = [const { OnceLock::new() }; 128];
+    CACHE[if ch.is_ascii() { ch as usize } else { 0 }].get_or_init(|| {
+        let mut segments = Vec::new();
+        let mut length = 0.0;
+        for sub in glyph(ch) {
+            for w in sub.windows(2) {
+                let d = ((w[1].0 - w[0].0).powi(2) + (w[1].1 - w[0].1).powi(2)).sqrt();
+                segments.push((w[0], w[1], d));
+                length += d;
+            }
+        }
+        StrokeGlyph { segments, length }
+    })
+}
+
+#[test]
+fn glyph_cache_preserves_disjoint_strokes_and_reuses_geometry() {
+    for ch in "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_".chars() {
+        let g = strokes(ch);
+        assert!(std::ptr::eq(g, strokes(ch)));
+        let path = glyph(ch);
+        assert!(g.segments.iter().map(|&(a, b, _)| (a, b))
+            .eq(path.iter().flat_map(|s| s.windows(2).map(|w| (w[0], w[1])))));
+        assert!(g.length > 0.0);
+    }
+}
+
 fn mix(a: Color, b: Color, t: f32) -> Color {
     let t = t.clamp(0.0, 1.0);
     let ch = |x: Color, y: Color, s: u32| -> u32 {
@@ -236,7 +265,7 @@ fn mix(a: Color, b: Color, t: f32) -> Color {
 
 /// Draw `word` centred at (cx, cy) with the given pixel width, each letter traced to its progress
 /// fraction (0..1 over its whole path length), in `col` at `alpha`.
-fn draw_progress(g: &mut Gfx, word: &str, cx: f32, cy: f32, target_w: f32, progresses: &[f64], col: Color, a: f32) {
+fn draw_progress(g: &mut Gfx, word: &str, cx: f32, cy: f32, target_w: f32, progress: impl Fn(usize) -> f64, col: Color, a: f32) {
     let n = word.chars().count();
     if n == 0 || target_w <= 0.0 || a <= 0.0 {
         return;
@@ -248,44 +277,28 @@ fn draw_progress(g: &mut Gfx, word: &str, cx: f32, cy: f32, target_w: f32, progr
     let y0 = cy - GH * scale / 2.0;
     let col = alpha(col, a);
     for (i, ch) in word.chars().enumerate() {
-        let p = progresses.get(i).copied().unwrap_or(1.0).clamp(0.0, 1.0) as f32;
+        let p = progress(i).clamp(0.0, 1.0) as f32;
         if p <= 0.0 {
             continue;
         }
         let gx = x0 + i as f32 * (GW + SPACING) * scale;
-        let subs = glyph(ch);
-        let total: f32 = subs.iter().flat_map(|s| s.windows(2)).map(|w| ((w[1].0 - w[0].0).powi(2) + (w[1].1 - w[0].1).powi(2)).sqrt()).sum();
-        let mut budget = total * p;
-        let mut done = false;
-        for sub in &subs {
-            if done {
-                break;
-            }
-            for w in sub.windows(2) {
-                if budget <= 0.0 {
-                    done = true;
-                    break;
-                }
-                let seg = ((w[1].0 - w[0].0).powi(2) + (w[1].1 - w[0].1).powi(2)).sqrt();
-                let take = seg.min(budget);
-                let (ex, ey) = if seg > 0.0 {
-                    (w[0].0 + (w[1].0 - w[0].0) * take / seg, w[0].1 + (w[1].1 - w[0].1) * take / seg)
-                } else {
-                    w[1]
-                };
-                g.stroke(gx + w[0].0 * scale, y0 + w[0].1 * scale, gx + ex * scale, y0 + ey * scale, half, col);
-                budget -= take;
-            }
+        let shape = strokes(ch);
+        let mut budget = shape.length * p;
+        for &(start, end, len) in &shape.segments {
+            if budget <= 0.0 { break; }
+            let take = len.min(budget);
+            let (ex, ey) = if len > 0.0 {
+                (start.0 + (end.0 - start.0) * take / len, start.1 + (end.1 - start.1) * take / len)
+            } else { end };
+            g.stroke(gx + start.0 * scale, y0 + start.1 * scale, gx + ex * scale, y0 + ey * scale, half, col);
+            budget -= take;
         }
-        // Round cap where the pen currently rests (also dots single-point letters' ends).
-        let _ = done;
     }
 }
 
 /// The completed wordmark, still (reduced motion): no tracing.
 pub fn draw_static_word(g: &mut Gfx, word: &str, cx: f32, cy: f32, target_w: f32, col: Color, alpha: f32) {
-    let ones: Vec<f64> = word.chars().map(|_| 1.0).collect();
-    draw_progress(g, word, cx, cy, target_w, &ones, col, alpha);
+    draw_progress(g, word, cx, cy, target_w, |_| 1.0, col, alpha);
 }
 
 /// Startup ident timing: letters trace sequentially (100 ms stagger, 900 ms each — the word is
@@ -295,10 +308,10 @@ pub fn draw_static_word(g: &mut Gfx, word: &str, cx: f32, cy: f32, target_w: f32
 pub fn draw_startup_word(g: &mut Gfx, cx: f32, cy: f32, target_w: f32, elapsed: Duration, alpha: f32) {
     let word = "TWITCH";
     let t = elapsed.as_millis() as f64;
-    let progresses: Vec<f64> = word.chars().enumerate().map(|(i, _)| ((t - i as f64 * 100.0) / 900.0).clamp(0.0, 1.0)).collect();
+    let progress = |i: usize| ((t - i as f64 * 100.0) / 900.0).clamp(0.0, 1.0);
     let (from, to) = theme_colors(g);
     let col = mix(from, to, ((t - 900.0) / 500.0) as f32);
-    draw_progress(g, word, cx, cy, target_w, &progresses, col, alpha);
+    draw_progress(g, word, cx, cy, target_w, progress, col, alpha);
 }
 
 /// Buffering cycle (seamless): letters trace in (65 ms stagger, 700 ms each), the colour settles
@@ -316,21 +329,17 @@ pub fn draw_buffering_word(g: &mut Gfx, word: &str, cx: f32, cy: f32, target_w: 
     let erase_base = 1800.0f64.max(trace_end + 400.0);
     let cycle_len = erase_base + (n - 1.0) * 65.0 + 410.0;
     let t = (cycle.as_millis() as f64) % cycle_len;
-    let progresses: Vec<f64> = word
-        .chars()
-        .enumerate()
-        .map(|(i, _)| {
-            let trace = ((t - i as f64 * 65.0) / 700.0).clamp(0.0, 1.0);
-            let erase_start = erase_base + (n - 1.0 - i as f64) * 65.0;
-            let erase = ((t - erase_start) / 410.0).clamp(0.0, 1.0);
-            trace * (1.0 - erase)
-        })
-        .collect();
+    let progress = |i: usize| {
+        let trace = ((t - i as f64 * 65.0) / 700.0).clamp(0.0, 1.0);
+        let erase_start = erase_base + (n - 1.0 - i as f64) * 65.0;
+        let erase = ((t - erase_start) / 410.0).clamp(0.0, 1.0);
+        trace * (1.0 - erase)
+    };
     let (from, to) = theme_colors(g);
     let col = mix(from, to, ((t - 700.0) / 500.0) as f32);
     let fade_out_from = cycle_len - 200.0;
     let edge = (t / 150.0).min(1.0) * if t > fade_out_from { ((cycle_len - t) / 200.0).clamp(0.0, 1.0) } else { 1.0 };
-    draw_progress(g, word, cx, cy, target_w, &progresses, col, alpha * edge as f32);
+    draw_progress(g, word, cx, cy, target_w, progress, col, alpha * edge as f32);
 }
 
 #[cfg(test)]

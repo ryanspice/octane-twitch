@@ -4,6 +4,47 @@ Each release's ipk is attached to its GitHub Release. Versions follow [Semantic 
 
 ## [Unreleased]
 
+## [0.4.2]
+
+- When the existing feeds all show ads, Octane checks one fresh live session in the background. A single
+  cached playlist can no longer interrupt delayed replay. If a returning backup stalls, replay can start
+  again. Playback diagnostics now distinguish recording availability, network and decoder failures.
+- During a break with no clean feed, Octane can play a short rolling window from the current broadcast's
+  recording at up to 720p. A delayed replay label distinguishes it from live chat. Live polling continues,
+  and a missing or stalled recording leaves the preview available.
+- Opening a channel directly now uses the saved quality from the first playlist, including Auto (max).
+- Settings warns before an update from the original Octane project replaces this fork.
+- When the image cache exceeds its budget, it waits until an image can expire before scanning again.
+- Playback uses fewer UI redraws when live video fills the screen and chat and controls are hidden.
+  Static glass backgrounds stop recomputing their blur when background animation is off.
+- Chat shrinks animated emotes during decoding, limits queued images and measures only visible strip
+  messages. Switching channels reuses global emotes for up to 15 minutes.
+- Live playback remembers break markers across playlist refreshes, signals gaps and changes of backup
+  feed to the decoder, and recovers from intermittent backup delivery without replaying old footage.
+- Videos and clips can start while Browse is loading. Repeated requests for the same recording share a
+  playlist fetch. Chat follows seeks made while paused, and live channels clear old muted-video notices.
+- Following removes duplicate channels and stops when a page cursor repeats.
+- Large shelves skip offscreen cards. The player reuses button measurements and loading animation
+  geometry. Fatal playback errors in videos and clips now exit playback instead of leaving a frozen picture.
+- Live playback drops identified ad segments on every feed, including during long breaks. If clean backup
+  video runs out, the player holds the last frame where available and checks for a fresh channel preview
+  every five seconds. A timer shows the elapsed wait. Octane prepares the small feeds before a break,
+  skips backups that offer only previously played footage and recovers faster after a long hold.
+  Small live feeds have a compact video window. Playback returns to the main feed
+  automatically, and an active break no longer triggers a quality downgrade for buffering.
+- Stream end: Settings › Auto-Next on Stream End (on by default) follows a channel's raid to the raid target,
+  or switches to the next live followed channel when there is no raid. A stream opened after it ended shows a
+  "stream has ended" screen whose Go Back returns to and refreshes the list it was opened from. Settings ›
+  Channel Switcher (Experimental) maps the Magic Remote's Channel Up/Down to the next/previous live followed
+  channel while watching.
+- Settings › Loading Word: the buffering wordmark traces the channel's name (the default) or LOADING.
+- Home: the "Live channels we think you'll like" row now excludes everyone you follow, and a fourth row, "Live
+  in games you follow", is built from the games your live followed channels are playing.
+- Backup sessions opened during an ad break refresh when it ends. Guest playback tokens use a separate Device-Id.
+- Reliability: a still picture with a silent proxy now recovers instead of freezing (fatal pipeline errors
+  arriving during the reload cooldown are no longer dropped); preserved streams no longer survive sign-out or
+  an update install; HTTP error bodies are capped so a bad answer cannot stall the UI.
+
 ## [0.4.1]
 
 Local build on 0.4.0 retaining draft PR #12 (player navigation and playback isolation, live playback offered when an

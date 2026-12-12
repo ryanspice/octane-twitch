@@ -1,6 +1,6 @@
 {
   "id": "io.github.andreswhr.octane.twitch",
-  "version": "0.4.1",
+  "version": "0.4.2",
   "vendor": "Octane",
   "type": "native",
   "main": "octane-twitch",
