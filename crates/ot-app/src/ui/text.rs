@@ -8,6 +8,7 @@ use super::gfx::{Color, Gfx, Texture};
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::ffi::{c_char, c_int, c_void, CString};
+use std::time::{Duration, Instant};
 
 #[repr(C)]
 struct SdlColor {
@@ -115,6 +116,78 @@ impl WidthCache {
     }
 }
 
+/// Alpha masks can range from a chat word to a full-width 4K title. Keep
+/// bytes as well as counts, and expire cold masks even below both limits.
+struct AlphaCache<T> {
+    buckets: HashMap<(i32, Weight), HashMap<String, Mask<T>>>,
+    count: usize,
+    bytes: usize,
+    frame: Instant,
+    last_trim: Instant,
+}
+
+struct Mask<T> {
+    texture: T,
+    bytes: usize,
+    used: Instant,
+}
+
+impl<T> AlphaCache<T> {
+    fn new() -> Self {
+        let frame = Instant::now();
+        Self { buckets: HashMap::new(), count: 0, bytes: 0, frame, last_trim: frame }
+    }
+
+    fn get_or_render(&mut self, key: (i32, Weight), s: Cow<'_, str>,
+                     render: impl FnOnce(&str) -> Option<(T, usize)>) -> Option<&T> {
+        let bucket = self.buckets.entry(key).or_default();
+        if bucket.contains_key(s.as_ref()) {
+            let mask = bucket.get_mut(s.as_ref()).unwrap();
+            mask.used = self.frame;
+            return Some(&mask.texture);
+        }
+        let (texture, bytes) = render(&s)?;
+        self.count += 1;
+        self.bytes += bytes;
+        let mask = bucket.entry(s.into_owned()).or_insert(Mask { texture, bytes, used: self.frame });
+        Some(&mask.texture)
+    }
+
+    fn end_frame(&mut self, density: f32, now: Instant) {
+        // One clock read per frame, independent of swap rate. Use the same
+        // timestamp as this frame's draws, even after a lengthy background stay.
+        let frame = std::mem::replace(&mut self.frame, now);
+        let (count_limit, byte_limit) = if density > 1.25 {
+            (400, 8 * 1024 * 1024)
+        } else {
+            (600, 4 * 1024 * 1024)
+        };
+        // Soft budgets: never evict visible text to satisfy a byte limit.
+        // A sweep every retention interval bounds the lifetime of cold masks
+        // to two intervals without scanning the entire cache on every frame.
+        let keep = if self.count > count_limit || self.bytes > byte_limit {
+            Duration::from_millis(500)
+        } else {
+            Duration::from_secs(8)
+        };
+        if self.count == 0 || frame.duration_since(self.last_trim) < keep {
+            return;
+        }
+        self.last_trim = frame;
+        self.buckets.retain(|_, bucket| {
+            bucket.retain(|_, mask| {
+                if frame.duration_since(mask.used) < keep {
+                    return true;
+                }
+                self.count -= 1;
+                self.bytes -= mask.bytes;
+                false
+            });
+            !bucket.is_empty()
+        });
+    }
+}
+
 struct Fonts {
     /// Rasterisation scale: glyphs are rendered at `px * density` and drawn back at `px` layout units,
     /// so a 3840x2160 surface (density 2) gets native-resolution glyphs instead of a blurry 1080p upscale.
@@ -133,10 +206,7 @@ pub struct Text {
     fonts: Fonts,
     fitted: LayoutCache<String>,
     wrapped: LayoutCache<Vec<String>>,
-    cache: HashMap<(i32, Weight), HashMap<String, (Texture, u64)>>,
-    cache_len: usize,
-    next_trim: u64,
-    frame: u64,
+    cache: AlphaCache<Texture>,
     /// Twemoji pictures for emoji in any text (ui/emoji.rs): a small loader of their own.
     emoji: super::images::Images,
 }
@@ -156,10 +226,7 @@ impl Text {
             },
             fitted: LayoutCache::default(),
             wrapped: LayoutCache::default(),
-            cache: HashMap::new(),
-            cache_len: 0,
-            next_trim: 0,
-            frame: 0,
+            cache: AlphaCache::new(),
             emoji: super::images::Images::new(1),
         })
     }
@@ -175,10 +242,14 @@ impl Text {
         self.fonts.handles.clear();
         self.fitted = LayoutCache::default();
         self.wrapped = LayoutCache::default();
-        self.cache.clear();
-        self.cache_len = 0;
-        self.next_trim = 0;
+        self.cache = AlphaCache::new();
         self.fonts.widths = WidthCache::default();
+    }
+
+    /// GL_ALPHA texture count and payload bytes. Driver padding and the
+    /// separate Twemoji image loader are outside this measurement.
+    pub fn cache_stats(&self) -> (usize, usize) {
+        (self.cache.count, self.cache.bytes)
     }
 
     /// Width in layout units.
@@ -391,24 +462,18 @@ impl Text {
         if s.is_empty() {
             return None;
         }
-        if self.cache.get(&(px, w)).is_some_and(|m| m.contains_key(s.as_ref())) {
-            let entry = self.cache.get_mut(&(px, w)).unwrap().get_mut(s.as_ref()).unwrap();
-            entry.1 = self.frame;
-            return Some(&entry.0);
-        }
-        let raster = self.fonts.raster_px(px);
-        let (a, tw, th) = if s.is_ascii() || self.fonts.fallback.is_none() {
-            let (pixels, width, height, _) = self.fonts.render(&s, raster, w, false)?;
-            (pixels, width, height)
-        } else {
-            let parts = self.fonts.runs(&s).iter().filter_map(|(r, fb)| self.fonts.render(r, raster, w, *fb)).collect();
-            Self::join_runs(parts)?
-        };
-        if tw <= 0 || th <= 0 { return None; }
-        let tex = Texture::upload(&a, tw, th, true, self.fonts.density);
-        self.cache_len += 1;
-        let entry = self.cache.entry((px, w)).or_default().entry(s.into_owned()).or_insert((tex, self.frame));
-        Some(&entry.0)
+        self.cache.get_or_render((px, w), s, |s| {
+            let raster = self.fonts.raster_px(px);
+            let (a, tw, th) = if s.is_ascii() || self.fonts.fallback.is_none() {
+                let (pixels, width, height, _) = self.fonts.render(s, raster, w, false)?;
+                (pixels, width, height)
+            } else {
+                let parts = self.fonts.runs(s).iter().filter_map(|(r, fb)| self.fonts.render(r, raster, w, *fb)).collect();
+                Self::join_runs(parts)?
+            };
+            if tw <= 0 || th <= 0 { return None; }
+            Some((Texture::upload(&a, tw, th, true, self.fonts.density), a.len()))
+        })
     }
 
     fn join_runs(mut parts: Vec<(Vec<u8>, i32, i32, i32)>) -> Option<(Vec<u8>, i32, i32)> {
@@ -488,28 +553,10 @@ impl Text {
         self.draw(g, s, cx - tw / 2.0, y, px, w, c);
     }
 
-    /// Once per frame: forget strings not drawn for a while when the cache is big.
+    /// Once per rendered frame, after the final batch has been flushed.
     pub fn end_frame(&mut self) {
-        self.frame += 1;
         self.emoji.pump(2);
-        // (at density 2 each glyph texture carries 4x the texels, so the cache is kept smaller)
-        let limit = if self.fonts.density > 1.25 { 400 } else { 600 };
-        if self.cache_len > limit && self.frame >= self.next_trim {
-            let now = self.frame;
-            let mut oldest = now;
-            let mut n = 0usize;
-            for m in self.cache.values_mut() {
-                m.retain(|_, (_, f)| {
-                    if now.saturating_sub(*f) > 120 { return false; }
-                    oldest = oldest.min(*f);
-                    true
-                });
-                n += m.len();
-            }
-            // No newly added texture can expire before the oldest survivor.
-            self.next_trim = oldest + 121;
-            self.cache_len = n;
-        }
+        self.cache.end_frame(self.fonts.density, Instant::now());
     }
 }
 
@@ -556,6 +603,70 @@ fn displayable(s: &str) -> Cow<'_, str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cold_titles_expire_below_the_limits_while_live_text_stays_cached() {
+        let mut cache = AlphaCache::new();
+        let start = cache.frame;
+        let label = (22, Weight::Regular);
+        let title = (46, Weight::Bold);
+        cache.get_or_render(title, "old channel".into(), |_| Some((1, 72_000)));
+        cache.get_or_render(label, "chat".into(), |_| Some((2, 2_400)));
+        assert_eq!(cache.get_or_render(label, "failed".into(), |_| None), None);
+        assert_eq!((cache.count, cache.bytes), (2, 74_400));
+
+        // Low swap rates must not extend retention to hundreds of seconds.
+        let later = start + Duration::from_secs(8);
+        cache.end_frame(1.0, later);
+        assert_eq!(cache.last_trim, start);
+        assert_eq!(cache.get_or_render(label, "chat".into(), |_| panic!("hot miss")), Some(&2));
+        cache.end_frame(1.0, later + Duration::from_millis(16));
+        assert_eq!((cache.count, cache.bytes), (1, 2_400));
+        assert!(!cache.buckets.contains_key(&title));
+        assert_eq!(cache.last_trim, later);
+    }
+
+    #[test]
+    fn alpha_budget_accelerates_expiry_without_thrashing_visible_4k_titles() {
+        let mut cache = AlphaCache::new();
+        let key = (48, Weight::Bold);
+        let start = cache.frame;
+        let size = 3200 * 100;
+        for n in 0..32 {
+            cache.get_or_render(key, n.to_string().into(), |_| Some((n, size)));
+        }
+        let trim = start + Duration::from_millis(500);
+        cache.end_frame(2.0, trim);
+        for n in 1..32 {
+            let hit = cache.get_or_render(key, n.to_string().into(), |_| panic!("4K cache miss"));
+            assert_eq!(hit, Some(&n));
+        }
+        cache.end_frame(2.0, trim + Duration::from_millis(16));
+        assert_eq!((cache.count, cache.bytes), (31, 31 * size));
+        assert!(!cache.buckets[&key].contains_key("0"));
+        // Even when visible titles alone exceed the budget, an ordinary
+        // frame doesn't rescan the same entries or rasterise them again.
+        cache.end_frame(2.0, trim + Duration::from_secs(1));
+        assert_eq!(cache.last_trim, trim);
+        assert_eq!(cache.get_or_render(key, "1".into(), |_| panic!("hot miss")), Some(&1));
+        cache.end_frame(2.0, trim + Duration::from_secs(2));
+        assert_eq!((cache.count, cache.bytes), (1, size));
+    }
+
+    #[test]
+    fn many_small_chat_masks_trigger_count_limit_without_byte_pressure() {
+        let mut cache = AlphaCache::new();
+        let key = (20, Weight::Regular);
+        let start = cache.frame;
+        for n in 0..601 {
+            cache.get_or_render(key, n.to_string().into(), |_| Some(((), 64)));
+        }
+        let later = start + Duration::from_secs(1);
+        cache.end_frame(1.0, later);
+        cache.end_frame(1.0, later + Duration::from_millis(16));
+        assert_eq!((cache.count, cache.bytes), (0, 0));
+        assert!(cache.buckets.is_empty());
+    }
 
     #[test]
     fn width_eviction_keeps_hot_words_from_a_full_chat_bucket() {

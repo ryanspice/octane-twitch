@@ -657,7 +657,9 @@ impl Player {
             return;
         }
         if self.replaying() {
-            if self.paused || self.hold || (state.replay == ReplayStatus::Ready && state.in_break) {
+            // Main can resume before it has enough fresh video to start a
+            // decoder. The proxy retires Ready once the live tail is usable.
+            if self.paused || self.hold || state.replay == ReplayStatus::Ready {
                 return;
             }
             self.leave_replay();

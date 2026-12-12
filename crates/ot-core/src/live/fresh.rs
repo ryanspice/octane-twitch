@@ -136,6 +136,9 @@ impl LiveSession {
 
     fn activate_trial(&mut self, index: usize, feed: Upstream) {
         // Reuse an existing polling slot. No permanent extra GET per tick.
+        // A confirmed trial must not wait for the old feed's outstanding
+        // request. Dropping its receiver also makes late writes impossible.
+        self.pending[index] = None;
         let original = Box::new(std::mem::replace(&mut self.backups[index], feed));
         self.fresh = Trial::Active { index, original };
         self.backup_gap[index] = false;
@@ -174,6 +177,7 @@ impl LiveSession {
     pub(super) fn restore_warm_feed(&mut self) {
         if !matches!(self.fresh, Trial::Active { .. }) { return; }
         if let Trial::Active { index, original } = std::mem::replace(&mut self.fresh, Trial::Spent) {
+            self.pending[index] = None;
             self.backups[index] = *original;
             self.backup_gap[index] = true;
         }

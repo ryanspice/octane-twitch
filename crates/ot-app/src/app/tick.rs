@@ -37,16 +37,20 @@ impl App {
         self.screen == Screen::Player && self.compose.is_none() && self.qmenu.is_none() && self.unf_box.is_none()
     }
 
-    /// webOS composites live video on its own plane. Only an already-empty
-    /// UI layer can be reused. Never delay a visible control or break preview.
+    /// webOS composites video on a separate plane. Require settled playback
+    /// both when drawing a reusable layer and when considering reusing it.
     pub fn idle_video(&self, player: &Player) -> bool {
-        self.can_hide_cursor() && self.chat.is_none() && self.gating == Gating::Open
+        self.can_hide_cursor() && self.gating == Gating::Open
             && player.phase == Phase::Playing && !player.paused && player.played_once
             && self.playing.as_ref().is_some_and(|c| c.kind == Kind::Stream)
             && self.loading_since.is_none() && self.loading_fade.is_none()
             && Instant::now() >= self.overlay_until && self.skip_muted_to().is_none()
             && !self.toast.as_ref().is_some_and(|t| Instant::now() < t.until)
             && self.break_picture(player) == BreakPicture::Off
+    }
+
+    pub fn unchanged_video_layer(&self, draws: u32) -> bool {
+        self.chat.as_ref().map_or(draws == 0, |chat| chat.can_reuse())
     }
 
     /// The accent fade, the chat settings' example and the backdrop's fade.

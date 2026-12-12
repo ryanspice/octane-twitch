@@ -15,6 +15,13 @@ pub(crate) struct Recording {
 pub(crate) struct Window {
     pub last: u64,
     pub text: String,
+    /// Expected segment cadence, bounded by the actual rolling tail.
+    pub interval_ms: u64,
+}
+
+pub(crate) enum Poll {
+    Advanced(Window),
+    Unchanged,
 }
 
 fn current(info: &vod::LiveUpdate) -> Option<(&str, u64)> {
@@ -73,26 +80,26 @@ impl Recording {
         Some(Self { uri: best.uri, lower, created_ms })
     }
 
-    pub fn poll(&mut self, tw: &Twitch) -> anyhow::Result<Option<Window>> {
+    pub fn poll(&mut self, tw: &Twitch, previous: Option<u64>) -> anyhow::Result<Option<Poll>> {
         let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_millis() as u64;
-        self.poll_with(&tw.cfg, now, |url| http::get_hls(tw.fast_agent(), url))
+        self.poll_with(&tw.cfg, now, previous, |url| http::get_hls(tw.fast_agent(), url))
     }
 
-    fn poll_with(&mut self, cfg: &crate::config::Config, now: u64,
-                 mut fetch: impl FnMut(&str) -> anyhow::Result<String>) -> anyhow::Result<Option<Window>> {
-        let first = fetch(&self.uri).map(|body| self.window(cfg, &body, now));
+    fn poll_with(&mut self, cfg: &crate::config::Config, now: u64, previous: Option<u64>,
+                 mut fetch: impl FnMut(&str) -> anyhow::Result<String>) -> anyhow::Result<Option<Poll>> {
+        let first = fetch(&self.uri).map(|body| self.window(cfg, &body, now, previous));
         // Keep the proven 720p path if the HD playlist is unusable. Once
         // video starts, switching clocks or init maps in place is unsafe.
         if let Some(lower) = self.lower.take() {
             if !matches!(first, Ok(Some(_))) {
                 self.uri = lower;
-                return fetch(&self.uri).map(|body| self.window(cfg, &body, now));
+                return fetch(&self.uri).map(|body| self.window(cfg, &body, now, previous));
             }
         }
         first
     }
 
-    fn window(&self, cfg: &crate::config::Config, text: &str, now: u64) -> Option<Window> {
+    fn window(&self, cfg: &crate::config::Config, text: &str, now: u64, previous: Option<u64>) -> Option<Poll> {
         // Twitch's growing recordings are full EVENT playlists, starting at
         // sequence zero. Reject features the shortened playlist cannot retain.
         if !text.starts_with("#EXTM3U") || text.contains("BYTERANGE") || text.contains("#EXT-X-KEY:")
@@ -113,6 +120,8 @@ impl Recording {
                 pending_disc = true;
             } else if let Some(value) = line.strip_prefix("#EXT-X-DISCONTINUITY-SEQUENCE:") {
                 disc = value.parse().ok()?;
+            } else if line == "#EXT-X-ENDLIST" || line.strip_prefix("#EXT-X-MEDIA-SEQUENCE:").is_some_and(|v| v.parse::<u64>() != Ok(0)) {
+                return None;
             } else if !line.is_empty() && !line.starts_with('#') {
                 let seconds = pending_duration.take()?;
                 duration += seconds;
@@ -127,6 +136,12 @@ impl Recording {
         let edge = self.created_ms.checked_add((duration * 1000.0).round() as u64)?;
         if now.saturating_sub(edge) > 90_000 || edge.saturating_sub(now) > 15_000 {
             return None;
+        }
+        // A cached or rolled-back EVENT cannot replace the published window.
+        // Skip a second full scan and all URL allocations. No part of this
+        // response is served, and the worker still enforces its stale limit.
+        if previous.is_some_and(|seq| count - 1 <= seq) {
+            return Some(Poll::Unchanged);
         }
         // Parse the full cue and map history but materialize only the tail.
         let first = count.saturating_sub(4);
@@ -155,7 +170,9 @@ impl Recording {
             }
             writeln!(text, "#EXTINF:{:.3},\n{}", s.duration, s.uri).ok()?;
         }
-        Some(Window { last: tail.last()?.seq, text })
+        let mean = tail.iter().map(|s| s.duration).sum::<f64>() / tail.len() as f64;
+        let interval_ms = (mean.min(media.target_duration) * 1000.0).round().clamp(1000.0, 10_000.0) as u64;
+        Some(Poll::Advanced(Window { last: tail.last()?.seq, text, interval_ms }))
     }
 }
 
@@ -166,8 +183,26 @@ mod tests {
     const RAW: &str = "#EXTM3U\n#EXT-X-PLAYLIST-TYPE:EVENT\n#EXT-X-TARGETDURATION:10\n#EXT-X-DISCONTINUITY\n#EXTINF:10,\n0.ts\n#EXT-X-MAP:URI=\"init.mp4\"\n#EXTINF:10,\n1.m4s\n#EXTINF:10,\n2.m4s\n#EXT-X-DISCONTINUITY\n#EXTINF:10,\n3.m4s\n#EXTINF:10,\n4.m4s\n";
 
     fn window(text: &str, now: u64) -> Option<Window> {
+        match recording().window(&Default::default(), text, now, None)? {
+            Poll::Advanced(w) => Some(w),
+            Poll::Unchanged => panic!("no previous edge"),
+        }
+    }
+
+    fn recording() -> Recording {
         Recording { uri: "https://cdn.test/v/index.m3u8".into(), lower: None, created_ms: 100_000 }
-            .window(&Default::default(), text, now)
+    }
+
+    #[test]
+    fn unchanged_event_never_rebuilds_a_window_and_new_edges_still_check_full_history() {
+        let poll = |text: &str| recording().window(&Default::default(), text, 180_000, Some(4));
+        assert!(matches!(poll(RAW), Some(Poll::Unchanged)));
+        assert!(poll(&format!("{RAW}#EXT-X-ENDLIST")).is_none());
+        assert!(poll(&format!("{RAW}#EXT-X-CUE-OUT:30\n#EXTINF:10,live\n5.m4s")).is_none());
+        let Some(Poll::Advanced(next)) = poll(&format!("{RAW}#EXTINF:10,\n5.m4s")) else { panic!() };
+        assert_eq!((next.last, next.interval_ms), (5, 10_000));
+        let short = RAW.replace("#EXTINF:10,", "#EXTINF:2,");
+        assert_eq!(window(&short, 120_000).unwrap().interval_ms, 2000);
     }
 
     #[test]
@@ -182,7 +217,7 @@ mod tests {
         let cfg = Default::default();
         assert!(r.uri.ends_with("/hd.m3u8"));
         let mut tries = 0;
-        let result = r.poll_with(&cfg, 180_000, |url| {
+        let result = r.poll_with(&cfg, 180_000, None, |url| {
             tries += 1;
             if url.ends_with("/hd.m3u8") { anyhow::bail!("expired variant"); }
             Ok(RAW.into())
@@ -190,8 +225,8 @@ mod tests {
         assert!(result.is_some() && r.uri.ends_with("/prior.m3u8"));
         assert_eq!(tries, 2);
         let mut hd = select(1080).unwrap();
-        assert!(hd.poll_with(&cfg, 180_000, |_| Ok(RAW.into())).unwrap().is_some());
-        assert!(hd.poll_with(&cfg, 180_000, |_| anyhow::bail!("temporary")).is_err());
+        assert!(hd.poll_with(&cfg, 180_000, None, |_| Ok(RAW.into())).unwrap().is_some());
+        assert!(hd.poll_with(&cfg, 180_000, Some(4), |_| anyhow::bail!("temporary")).is_err());
         assert!(hd.uri.ends_with("/hd.m3u8") && hd.lower.is_none());
     }
 

@@ -174,6 +174,7 @@ pub struct ChatPanel {
     ticked: usize,
     one: Option<(usize, Instant)>,
     last_draw: Instant,
+    static_view: bool,
 }
 
 impl ChatPanel {
@@ -194,6 +195,7 @@ impl ChatPanel {
             ticked: 0,
             one: None,
             last_draw: Instant::now(),
+            static_view: false,
         }
     }
 }
@@ -490,6 +492,7 @@ impl ChatPanel {
     /// Takes what came in (a few hundred at most: the oldest are skipped as Twitch's app does when too many come).
     pub fn tick(&mut self) {
         while let Ok(up) = self.rx.try_recv() {
+            self.static_view = false;
             match up {
                 Up::Line(l) => self.push(l),
                 Up::Avatars(m) => {
@@ -505,6 +508,10 @@ impl ChatPanel {
                 Up::Clear(None) => self.shown.retain(|s| s.line.system && s.line.id.is_empty()),
             }
         }
+    }
+
+    pub fn can_reuse(&self) -> bool {
+        self.static_view
     }
 }
 
@@ -550,6 +557,10 @@ impl Look {
 
     fn strip(&self) -> bool {
         matches!(self.layout.flow, Flow::Ticker | Flow::Band | Flow::One)
+    }
+
+    fn needs_clock(&self) -> bool {
+        self.fade_s != 0 || matches!(self.layout.flow, Flow::Ticker | Flow::One)
     }
 }
 
@@ -926,6 +937,9 @@ impl ChatPanel {
 
     /// Draws the chat where the look places it (bolli panel.ts: column, rows, band, ticker, one).
     pub fn draw(&mut self, g: &mut Gfx, t: &mut Text, img: &mut Images, look: &Look) {
+        // A ticker, timed single message or fade needs its own clock. The
+        // image cache separately tracks animated emotes on the drawn layer.
+        self.static_view = !look.needs_clock();
         self.want_avatars.store(look.avatars, Relaxed);
         let dt = self.last_draw.elapsed().as_secs_f32().min(0.1);
         self.last_draw = Instant::now();
@@ -1100,6 +1114,31 @@ impl ChatPanel {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn moderation_avatar_updates_and_timed_styles_invalidate_static_chat() {
+        let (tx, rx) = channel();
+        let (out, _) = channel();
+        let mut panel = ChatPanel::new(Arc::new(AtomicBool::new(false)), rx, out, "test");
+        assert!(!panel.can_reuse());
+        for change in [Up::Clear(None), Up::Delete("msg".into()), Up::Avatars(HashMap::new())] {
+            panel.static_view = true;
+            panel.tick();
+            assert!(panel.can_reuse());
+            assert!(tx.send(change).is_ok());
+            panel.tick();
+            assert!(!panel.can_reuse());
+        }
+        let mut look = Look::of(&Prefs::default(), None);
+        look.fade_s = 0;
+        for flow in [Flow::Column, Flow::Rows, Flow::Band, Flow::Ticker, Flow::One] {
+            look.layout.flow = flow;
+            assert_eq!(look.needs_clock(), matches!(flow, Flow::Ticker | Flow::One));
+        }
+        look.layout.flow = Flow::Column;
+        look.fade_s = 10;
+        assert!(look.needs_clock());
+    }
 
     #[test]
     fn fitting_word_is_borrowed_and_measured_once() {

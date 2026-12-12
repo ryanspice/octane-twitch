@@ -56,6 +56,12 @@ impl Twitch {
         &self.fast_agent
     }
 
+    /// Recording lookup uses the same metadata and token helpers as ordinary
+    /// VOD playback, but a slow lookup must not outlast a short break.
+    pub(crate) fn for_replay(&self) -> Self {
+        Self { agent: self.fast_agent.clone(), ..self.clone() }
+    }
+
     pub fn device_id(&self) -> &str {
         &self.device_id
     }

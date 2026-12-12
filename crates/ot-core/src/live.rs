@@ -4,6 +4,7 @@ use crate::config::Way;
 use crate::hls::{self, Segment};
 use crate::timeline::Timeline;
 use crate::twitch::Twitch;
+use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant};
 mod fresh;
 
@@ -343,6 +344,15 @@ impl Upstream {
     }
 }
 
+type Batch = anyhow::Result<Vec<Segment>>;
+
+/// A backup resolve can span several live refreshes (token, master and media).
+/// Keep one job per slot. Only the session thread may commit its new cursor.
+struct PendingBackup {
+    reply: mpsc::Receiver<(Upstream, Batch)>,
+    discard: bool,
+}
+
 /// Main + backup upstreams of one channel feeding one timeline.
 pub struct LiveSession {
     pub login: String,
@@ -364,6 +374,7 @@ pub struct LiveSession {
     warm_small_turn: bool,
     /// The poll that produced the metrics, before any rotation.
     last_poll: Vec<usize>,
+    pending: Vec<Option<PendingBackup>>,
     /// Consecutive active-backup fetch errors (a single short-budget timeout keeps the way).
     backup_err_streak: usize,
     /// Consecutive breaking refreshes with main ads and no appended clean backup.
@@ -398,7 +409,7 @@ impl LiveSession {
         LiveSession {
             login: login.to_lowercase(), main, backups, timeline: Timeline::new(8), guard_codec: false,
             backup_at: 0, backup_ad_rotations: 0, backup_cycles: 0, backup_idle_polls: 0, backup_err_streak: 0,
-            warm_small_turn: false, last_poll: Vec::new(),
+            warm_small_turn: false, last_poll: Vec::new(), pending: tw.cfg.backup.iter().map(|_| None).collect(),
             starved_refreshes: 0, warm_backup: None, small_backup: false, last_backup: None,
             fresh: fresh::Trial::default(),
             backup_gap: vec![false; tw.cfg.backup.len()], last_ad_at: None, last_ad_edge: None,
@@ -488,6 +499,69 @@ impl LiveSession {
         b.way.player_type == "picture-by-picture" || (1..=480).contains(&b.cursor.rendition_height)
     }
 
+    /// Stay well within the one-second break cadence. All ways race in the
+    /// same window so the fastest preview cannot routinely beat a clean HD
+    /// feed, and a slow token lookup cannot consume a timeout per way.
+    const BACKUP_WINDOW: Duration = Duration::from_millis(350);
+
+    fn start_backups(&mut self, tw: &Twitch, breaking: bool) {
+        let mut context = None;
+        for &i in &self.last_poll {
+            if self.pending[i].is_some() { continue; }
+            let shared = Arc::clone(context.get_or_insert_with(|| Arc::new((tw.clone(), self.login.clone()))));
+            let mut backup = self.backups[i].clone();
+            let (tx, reply) = mpsc::sync_channel(1);
+            let worker = std::thread::Builder::new().name("ot-backup".into()).spawn(move || {
+                let result = backup.fetch_new_breaking(&shared.0, &shared.1, breaking);
+                let _ = tx.send((backup, result));
+            });
+            // A failed spawn disconnects the receiver just like a failed worker.
+            drop(worker);
+            self.pending[i] = Some(PendingBackup { reply, discard: false });
+        }
+    }
+
+    fn invalidate_backup(&mut self, i: usize) {
+        // Keep the slot occupied until the old job finishes. Its result must
+        // never overwrite a restored warm feed or a reset cursor.
+        if let Some(pending) = &mut self.pending[i] { pending.discard = true; }
+    }
+
+    fn collect_backups(&mut self, deadline: Instant, keep_hd: Option<usize>) -> Vec<(usize, Batch)> {
+        let mut results = Vec::with_capacity(self.last_poll.len());
+        for (i, slot) in self.pending.iter_mut().enumerate() {
+            let Some(job) = slot else { continue };
+            let wait = if job.discard || !self.last_poll.contains(&i) {
+                Duration::ZERO
+            } else {
+                // Let the *currently playing* HD feed tolerate a little jitter
+                // before handing the decoder to a preview. Even this deadline
+                // is absolute and leaves 400 ms in the one-second break cycle.
+                let grace = if keep_hd == Some(i) { Duration::from_millis(250) } else { Duration::ZERO };
+                (deadline + grace).saturating_duration_since(Instant::now())
+            };
+            // A zero wait still receives ready results from later slots.
+            let result = job.reply.recv_timeout(wait);
+            if matches!(result, Err(mpsc::RecvTimeoutError::Timeout)) { continue; }
+            let discard = job.discard;
+            *slot = None;
+            if discard { continue; }
+            let batch = match result {
+                Ok((mut updated, batch)) => {
+                    let old = &mut self.backups[i];
+                    // A slow job can straddle the first ad. Preserve the
+                    // pre-break flag only if it kept the same resolved URL.
+                    updated.resolved_before_break = old.resolved_before_break && old.url == updated.url;
+                    *old = updated;
+                    batch
+                }
+                Err(_) => Err(anyhow::anyhow!("backup worker stopped")),
+            };
+            results.push((i, batch));
+        }
+        results
+    }
+
     fn rotate_backup(&mut self) {
         if self.backups.is_empty() {
             return;
@@ -499,9 +573,10 @@ impl LiveSession {
         // A feed polled alongside main already has the right cursor and
         // rolling cue state. Only rejoin the edge on a dormant feed.
         let next = &mut self.backups[self.backup_at];
-        if next.last_new.is_none_or(|t| t.elapsed() > Upstream::BACKUP_STALL) {
+        if next.last_new.is_none_or(|t| t.elapsed() > Upstream::BACKUP_STALL) && next.cursor.next_seq.is_some() {
             next.last_new = None;
             next.cursor.drop_cursor();
+            self.invalidate_backup(self.backup_at);
         }
         self.backup_idle_polls = 0;
     }
@@ -527,6 +602,7 @@ impl LiveSession {
     fn on_break_end(&mut self) {
         self.restore_warm_feed();
         self.fresh = fresh::Trial::default();
+        for job in self.pending.iter_mut().flatten() { job.discard = true; }
         for b in &mut self.backups {
             if b.url.is_some() && !b.resolved_before_break {
                 b.url = None;
@@ -567,8 +643,8 @@ impl LiveSession {
         self.guard_codec && !self.timeline.segments().is_empty()
     }
 
-    /// Publish a clean main batch as soon as it advances the timeline. Backup results still
-    /// complete the same refresh and remain available to the break/splice path.
+    /// Publish an advancing clean main batch immediately. Backups that miss
+    /// this refresh's deadline remain available to the next splice.
     pub(crate) fn refresh_with_main(&mut self, tw: &Twitch, publish: impl FnOnce(&Upstream, &Timeline)) -> anyhow::Result<()> {
         if self.main.codec_flipped {
             return Ok(());
@@ -576,61 +652,43 @@ impl LiveSession {
         self.retire_stalled_trial();
         let decoder_active = self.decoder_active();
         // Main and backup are fetched in parallel (a new session resolves two tokens: zapping time).
-        let login = self.login.as_str();
         let bi = if self.backups.is_empty() { None } else { Some(self.backup_at % self.backups.len()) };
-        // Breaking is decided from main's batch, but the backup fetch must
-        // not stall-re-resolve inside a break: peek at main first (cheap
-        // when its URL is warm), then fetch both with the right policy.
         let breaking_peek = self.timeline.in_break();
-        // Which sessions were already resolved BEFORE this fetch: a session
-        // born during this very refresh (or restored from a pool) is judged
-        // by this, so a break-born way cannot be promoted to pre-break on
-        // the next refresh (K2 F4 kept happening through the late edge).
-        let pre_warm: Vec<bool> = self.backups.iter().map(|b| b.url.is_some()).collect();
-        let poll = self.poll_indices();
-        self.last_poll.clone_from(&poll);
+        // Snapshot the pre-break pool before this fetch. A new URL resolved
+        // during this refresh must not inherit a warm slot's protection.
+        if !self.was_breaking {
+            for b in &mut self.backups {
+                b.resolved_before_break = b.url.is_some();
+            }
+        }
+        self.last_poll = self.poll_indices();
         self.warm_small_turn = !breaking_peek && !self.warm_small_turn;
         let live_title = &tw.cfg.live_title;
-        let (main_r, backup_results, main_pushed) = {
-            let main = &mut self.main;
-            let backups = &mut self.backups;
-            let timeline = &mut self.timeline;
-            std::thread::scope(|sc| {
-                let mut handles = Vec::with_capacity(poll.len());
-                for (idx, b) in backups.iter_mut().enumerate() {
-                    if !poll.contains(&idx) {
-                        continue;
-                    }
-                    handles.push((idx, sc.spawn(move || b.fetch_new_breaking(tw, login, breaking_peek))));
+        let deadline = Instant::now() + Self::BACKUP_WINDOW;
+        self.start_backups(tw, breaking_peek);
+        let mut main_r = self.main.fetch_for_decoder(tw, &self.login, false, decoder_active);
+        let mut main_pushed = false;
+        if let Ok(batch) = &mut main_r {
+            let now = Instant::now();
+            if self.fake_break.is_some_and(|(from, to)| now >= from && now < to) {
+                for s in batch.iter_mut() {
+                    s.title = "FAKE-AD".into();
                 }
-                let mut m = main.fetch_for_decoder(tw, login, false, decoder_active);
-                let mut main_pushed = false;
-                if let Ok(batch) = &mut m {
-                    let now = Instant::now();
-                    if self.fake_break.is_some_and(|(from, to)| now >= from && now < to) {
-                        for s in batch.iter_mut() {
-                            s.title = "FAKE-AD".into();
-                        }
-                    }
-                    // On return from ads, publish an advancing main feed without
-                    // waiting for slower backups. An overlap still needs the
-                    // normal splice path so this poll can use a fresh backup.
-                    if !handles.is_empty() && !batch.is_empty() && batch.iter().all(|s| !s.is_ad(live_title))
-                        && (!breaking_peek || batch.iter().any(|s| !s.uri.is_empty() && timeline.advances_edge(s))) {
-                        let before = timeline.stats.main;
-                        timeline.push(batch, &[], live_title);
-                        main_pushed = true;
-                        if timeline.stats.main > before {
-                            publish(main, timeline);
-                        }
-                    }
+            }
+            // On return from ads publish advancing main immediately. An
+            // overlap still needs the splice path to use a clean backup.
+            if !self.last_poll.is_empty() && !batch.is_empty() && batch.iter().all(|s| !s.is_ad(live_title))
+                && (!breaking_peek || batch.iter().any(|s| !s.uri.is_empty() && self.timeline.advances_edge(s))) {
+                let before = self.timeline.stats.main;
+                self.timeline.push(batch, &[], live_title);
+                main_pushed = true;
+                if self.timeline.stats.main > before {
+                    publish(&self.main, &self.timeline);
                 }
-                let results: Vec<(usize, anyhow::Result<Vec<Segment>>)> = handles.into_iter()
-                    .map(|(idx, h)| (idx, h.join().unwrap_or_else(|_| Err(anyhow::anyhow!("backup thread panicked")))))
-                    .collect();
-                (m, results, main_pushed)
-            })
-        };
+            }
+        }
+        let keep_hd = if !main_pushed && breaking_peek && !self.small_backup { self.last_backup } else { None };
+        let backup_results = self.collect_backups(deadline, keep_hd);
         // Keep the published decoder envelope unchanged until the restart.
         if self.main.codec_flipped {
             return Ok(());
@@ -668,19 +726,7 @@ impl LiveSession {
             }
         };
         let breaking = self.main_breaking(&main_new, live_title);
-        // Pre-break marking at the first observable breaking refresh: a way
-        // that existed BEFORE this fetch (a surviving session, or one
-        // restored from the pre-break pool) keeps the whole-break policy.
-        // A way resolved during this refresh is break-born, and `was_breaking`
-        // keeps it so on later refreshes (K2 F4: promotion through a late
-        // false->true edge kept mid-break stitched sessions all break).
-        if breaking && !self.was_breaking {
-            for (i, b) in self.backups.iter_mut().enumerate() {
-                if pre_warm.get(i).copied().unwrap_or(false) {
-                    b.resolved_before_break = true;
-                }
-            }
-        } else if !breaking {
+        if !breaking {
             if self.was_breaking {
                 self.on_break_end();
             } else {
@@ -708,7 +754,11 @@ impl LiveSession {
                 }
             }
         }
-        let mut supply = self.select_supply(backup_new, pool_batches, live_title, breaking);
+        // A clean but overlapping return from main ends rotation now. Give
+        // Timeline::push this poll's backup too, so it can cover the overlap
+        // for one last poll while main catches up.
+        let splice = breaking || (breaking_peek && !main_pushed);
+        let mut supply = self.select_supply(backup_new, pool_batches, live_title, splice);
         if breaking && supply.is_none() && main_err.is_none() {
             supply = self.take_fresh_feed();
         }
@@ -813,7 +863,7 @@ impl LiveSession {
     /// Restore pooled backup sessions (same login only; caller checks).
     pub fn restore_backup_pool(&mut self, pool: Vec<(Way, Option<String>, Cursor)>) {
         for (way, url, cursor) in pool {
-            if let Some(b) = self.backups.iter_mut().find(|b| b.way == way) {
+            if let Some((i, b)) = self.backups.iter_mut().enumerate().find(|(_, b)| b.way == way) {
                 // A quality change can lower the cap. Resolve that slot under
                 // the new ceiling rather than replaying the old rendition.
                 if cursor.rendition_height > b.max_height { continue; }
@@ -830,6 +880,7 @@ impl LiveSession {
                 }
                 b.last_new = None;
                 b.fetch_failures = 0;
+                self.invalidate_backup(i);
             }
         }
         self.pooled_backups.clear();
@@ -892,6 +943,96 @@ mod tests {
         (from..from + n)
             .map(|q| Segment { seq: q, ad_marker: false, duration: 2.0, title: "live".into(), uri: format!("u{q}"), map: None, program_date_time: None, discontinuity: false })
             .collect()
+    }
+
+    fn pending(s: &mut super::LiveSession, i: usize) -> std::sync::mpsc::SyncSender<(super::Upstream, super::Batch)> {
+        let (tx, reply) = std::sync::mpsc::sync_channel(1);
+        s.pending[i] = Some(super::PendingBackup { reply, discard: false });
+        tx
+    }
+
+    #[test]
+    fn blocked_first_backup_does_not_hide_ready_hd_or_lose_a_late_cursor() {
+        use std::time::Instant;
+        let tw = crate::twitch::Twitch::new(Default::default(), None);
+        let mut s = super::LiveSession::new(&tw, "ch", 1080);
+        s.last_poll = vec![0, 1, 2];
+        s.backups[0].url = Some("warm".into());
+        let mut late = s.backups[0].clone();
+        late.cursor.next_seq = Some(13);
+        let first = pending(&mut s, 0);
+        for (index, height) in [(1, 360), (2, 1080)] {
+            let mut b = s.backups[index].clone();
+            b.cursor.rendition_height = height;
+            assert!(pending(&mut s, index).send((b, Ok(segs(11, 1)))).is_ok());
+        }
+        // Simulate the deadline expiring while the first request is still
+        // blocked. Both completed feeds are eligible in this same refresh.
+        let results = s.collect_backups(Instant::now(), None);
+        assert_eq!(results.len(), 2);
+        let pool = results.into_iter().map(|(i, r)| (i, r.unwrap())).collect();
+        let supply = s.select_supply(None, pool, "live", true);
+        let mut ad = segs(10, 1);
+        ad[0].ad_marker = true;
+        s.push_clean(&ad, supply, "live");
+        assert_eq!(s.last_backup, Some(2));
+        assert!(!s.small_backup);
+        assert_eq!(s.timeline.stats.ads_played, 0);
+        s.backups[0].resolved_before_break = true;
+        s.last_poll = vec![0];
+        s.start_backups(&tw, true); // no duplicate poll of the outstanding slot
+        assert!(first.send((late, Ok(segs(12, 1)))).is_ok());
+        let results = s.collect_backups(Instant::now(), None);
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].1.as_ref().unwrap()[0].seq, 12);
+        assert!(s.backups[0].resolved_before_break);
+        assert_eq!(s.backups[0].cursor.next_seq, Some(13));
+        assert!(s.pending[0].is_none());
+    }
+
+    #[test]
+    fn late_fetch_cannot_resurrect_a_break_born_feed_or_relabel_a_new_url() {
+        use std::time::Instant;
+        let tw = crate::twitch::Twitch::new(Default::default(), None);
+        let mut s = super::LiveSession::new(&tw, "ch", 1080);
+        s.last_poll = vec![0];
+        s.backups[0].url = Some("warm".into());
+        s.backups[0].resolved_before_break = true;
+        let mut changed = s.backups[0].clone();
+        changed.url = Some("break-born".into());
+        assert!(pending(&mut s, 0).send((changed.clone(), Ok(segs(12, 1)))).is_ok());
+        s.collect_backups(Instant::now(), None);
+        assert!(!s.backups[0].resolved_before_break);
+        let late = pending(&mut s, 0);
+        s.on_break_end();
+        assert!(late.send((changed, Ok(segs(13, 1)))).is_ok());
+        assert!(s.collect_backups(Instant::now(), None).is_empty());
+        assert!(s.backups[0].url.is_none() && s.pending[0].is_none());
+    }
+
+    #[test]
+    fn overlapping_main_return_still_splices_one_last_clean_backup() {
+        use std::time::{Duration, Instant};
+        let mut tw = crate::twitch::Twitch::new(Default::default(), None);
+        tw.cfg.backup.truncate(1);
+        let mut s = super::LiveSession::new(&tw, "ch", 1080);
+        let mut ad = segs(10, 1);
+        ad[0].ad_marker = true;
+        let mut clean = segs(11, 2);
+        clean[0].program_date_time = Some("2026-12-12T02:06:10.000Z".into());
+        clean[1].program_date_time = Some("2026-12-12T02:06:12.000Z".into());
+        s.push_clean(&ad, Some((0, clean[..1].to_vec())), "live");
+        s.was_breaking = true;
+        let now = Instant::now();
+        s.main.fake_stuck = Some((now, now + Duration::from_secs(60)));
+        s.main.url = Some("https://example.test/stream.m3u8".into());
+        s.main.stuck_text = Some("#EXTM3U\n#EXT-X-PROGRAM-DATE-TIME:2026-12-12T02:06:10.000Z\n#EXTINF:2,live\noverlap.ts\n".into());
+        assert!(pending(&mut s, 0).send((s.backups[0].clone(), Ok(clean[1..].to_vec()))).is_ok());
+        s.refresh(&tw).unwrap();
+        assert!(!s.timeline.in_break());
+        assert_eq!(s.timeline.stats.main, 0);
+        assert_eq!(s.timeline.stats.backup, 2);
+        assert_eq!(s.timeline.segments().last().unwrap().uri, "u12");
     }
 
     #[test]

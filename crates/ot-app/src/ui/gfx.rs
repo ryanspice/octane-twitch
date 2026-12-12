@@ -48,6 +48,12 @@ const GL_FRAMEBUFFER: GLenum = 0x8D40;
 const GL_COLOR_ATTACHMENT0: GLenum = 0x8CE0;
 const GL_FRAMEBUFFER_COMPLETE: GLenum = 0x8CD5;
 
+// Native Windows cache tests link the GL 1.1 texture entry points. They
+// only own id-zero placeholders and don't create a rendering context.
+#[cfg(all(test, windows))]
+#[link(name = "opengl32")]
+extern "C" {}
+
 extern "C" {
     fn glCreateShader(t: GLenum) -> GLuint;
     fn glShaderSource(s: GLuint, n: c_int, src: *const *const c_char, len: *const GLint);
@@ -902,7 +908,9 @@ impl Texture {
 
 impl Drop for Texture {
     fn drop(&mut self) {
-        unsafe { glDeleteTextures(1, &self.id) };
+        if self.id != 0 {
+            unsafe { glDeleteTextures(1, &self.id) };
+        }
     }
 }
 

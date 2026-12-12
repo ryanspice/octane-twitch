@@ -402,6 +402,7 @@ fn run() -> anyhow::Result<()> {
     let mut visibility = Visibility::default();
     let mut last_swap = Instant::now();
     let mut idle_skips = 0u64;
+    let mut settled_revision = None;
     while !app.quit {
         let mut invalidate = false;
         let mut ev = SdlEvent([0; 56]);
@@ -530,14 +531,17 @@ fn run() -> anyhow::Result<()> {
 
         let splash_el = ui_started_at.elapsed();
         let splash_done = splash_fade.is_some_and(|t| t.elapsed() >= Duration::from_millis(450));
-        // Input, chat and media maintenance above keep their normal cadence.
-        // No vsync wait on a skipped swap, so yield for one frame ourselves.
-        if splash_done && !cfg!(feature = "test-hooks")
-            && reuse_clear_layer(invalidate, gfx.draw_calls, last_swap.elapsed()) && app.idle_video(&player) {
+        // A skipped swap leaves the compositor's UI surface in place, with
+        // live video underneath. Drain input, chat and media on every tick.
+        let settled = splash_done && !cfg!(feature = "test-hooks") && app.idle_video(&player);
+        if settled && reuse_video_layer(invalidate, settled_revision, images.revision, last_swap.elapsed())
+            && app.unchanged_video_layer(gfx.draw_calls) && !images.animation_due(Instant::now()) {
             idle_skips += 1;
             std::thread::sleep(Duration::from_millis(16));
             continue;
         }
+        settled_revision = settled.then_some(images.revision);
+        images.begin_frame();
         if splash_done {
             gfx.begin(app.clear());
             app.draw(&mut gfx, &mut text, &mut images, &player);
@@ -582,6 +586,14 @@ fn run() -> anyhow::Result<()> {
                 }
                 last_replay_issue = playback.replay_issue;
             }
+            let (image_slots, image_bytes) = images.cache_stats();
+            let (text_masks, text_bytes) = text.cache_stats();
+            let (rss, anon, file) = resident_kib(&std::fs::read_to_string("/proc/self/status").unwrap_or_default());
+            let memory = serde_json::json!({
+                "rss_anon_kb": anon, "rss_file_kb": file,
+                "image_slots": image_slots, "image_bytes": image_bytes,
+                "text_masks": text_masks, "text_bytes": text_bytes,
+            });
             let st = serde_json::json!({
                 "version": env!("CARGO_PKG_VERSION"),
                 "debug": cfg!(feature = "debug-log"),
@@ -595,7 +607,8 @@ fn run() -> anyhow::Result<()> {
                 "break_advancing": playback.break_advancing, "playlist_seq": playback.progress.1,
                 "proxy_generation": playback.progress.0, "network_down": playback.network_down,
                 "surf_w": surf_w, "surf_h": surf_h, "scale": scale,
-                "rss_kb": rss_kb(), "pos": player.position, "dur": player.duration, "paused": player.paused,
+                "rss_kb": rss, "memory": memory,
+                "pos": player.position, "dur": player.duration, "paused": player.paused,
                 "reloads": player.reloads, "seen_time": player.seen_time, "media_id": player.media_id_present(),
                 "last_event_age_s": player.last_event_at.map(|t| t.elapsed().as_secs()),
                 "last_pos_age_s": player.last_pos_at.map(|t| t.elapsed().as_secs()),
@@ -615,16 +628,18 @@ fn run() -> anyhow::Result<()> {
     Ok(())
 }
 
-fn reuse_clear_layer(invalidate: bool, draws: u32, elapsed: Duration) -> bool {
-    !invalidate && draws == 0 && elapsed < Duration::from_millis(200)
+fn reuse_video_layer(invalidate: bool, settled: Option<u64>, revision: u64, elapsed: Duration) -> bool {
+    !invalidate && settled == Some(revision) && elapsed < Duration::from_millis(200)
 }
 
 #[test]
-fn reuse_only_a_recent_empty_surface_until_the_next_event() {
-    assert!(reuse_clear_layer(false, 0, Duration::from_millis(16)));
-    assert!(!reuse_clear_layer(false, 1, Duration::from_millis(16)));
-    assert!(!reuse_clear_layer(true, 0, Duration::from_millis(16)));
-    assert!(!reuse_clear_layer(false, 0, Duration::from_millis(200)));
+fn reuse_only_a_recent_settled_surface_until_input_or_an_image_change() {
+    let tick = Duration::from_millis(16);
+    assert!(reuse_video_layer(false, Some(2), 2, tick));
+    assert!(!reuse_video_layer(false, None, 2, tick));
+    assert!(!reuse_video_layer(true, Some(2), 2, tick));
+    assert!(!reuse_video_layer(false, Some(2), 3, tick));
+    assert!(!reuse_video_layer(false, Some(2), 2, Duration::from_millis(200)));
 }
 
 /// webOS 5+: the exported window the media pipeline renders into, covering the whole screen.
@@ -702,9 +717,13 @@ mod tests {
     }
 }
 
-fn rss_kb() -> u64 {
-    std::fs::read_to_string("/proc/self/status")
-        .ok()
-        .and_then(|s| s.lines().find(|l| l.starts_with("VmRSS:")).and_then(|l| l.split_whitespace().nth(1)?.parse().ok()))
-        .unwrap_or(0)
+fn resident_kib(status: &str) -> (u64, Option<u64>, Option<u64>) {
+    let value = |field: &str| status.lines().find_map(|l| l.strip_prefix(field)?.split_whitespace().next()?.parse().ok());
+    (value("VmRSS:").unwrap_or(0), value("RssAnon:"), value("RssFile:"))
+}
+
+#[test]
+fn missing_kernel_rss_breakdown_is_distinct_from_zero() {
+    assert_eq!(resident_kib("VmRSS:\t1234 kB\n"), (1234, None, None));
+    assert_eq!(resident_kib("RssAnon: 40 kB\nRssFile: 0 kB\nVmRSS: 41 kB"), (41, Some(40), Some(0)));
 }

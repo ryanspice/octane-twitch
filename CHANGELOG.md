@@ -4,6 +4,15 @@ Each release's ipk is attached to its GitHub Release. Versions follow [Semantic 
 
 ## [Unreleased]
 
+## [0.4.3]
+
+- During an ad break, a slow backup request no longer holds up other feeds for its entire network timeout.
+  A working delayed replay stays on screen briefly while the returning live feed builds a continuous buffer.
+- Replay follows the recording's segment timing, avoids rebuilding unchanged playlists and can recover
+  from a single bad refresh. An unavailable recording still leaves the preview or last live frame in place.
+- Unused thumbnails and text textures now expire even on quiet channels. Static live chat reuses the
+  screen between messages while animated emotes, timed chat styles and controls continue to update.
+
 ## [0.4.2]
 
 - Octane favors a clean HD feed over a preview and sticks with it when other feeds offer the same quality.

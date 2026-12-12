@@ -2,7 +2,7 @@
 //! threads, uploaded on the main thread a few per frame, kept by URL with smooth 200 ms fade-in.
 //! Animated GIF / WebP (7TV, BTTV, FFZ and Twitch's animated emotes) are decoded to at most MAX_FRAMES frames of at
 //! most ANIM_H px high, laid out in one sprite sheet texture; `draw` picks the frame by the clock (the browser's
-//! timing: delays under 20 ms count as 100 ms). Pictures not drawn for KEEP_S are let go once there are many.
+//! timing: delays under 20 ms count as 100 ms). Cold pictures expire even on a quiet stream.
 
 use super::gfx::{Gfx, Texture};
 use super::palette::Palette;
@@ -17,10 +17,13 @@ const MAX_FRAMES: usize = 48;
 const MAX_READ: usize = 240;
 const ANIM_H: u32 = 56;
 const SHEET_W: u32 = 2048;
-/// Kept at most this many pictures (or bytes of RGBA8 VRAM) before the ones not drawn lately go.
+/// Under pressure keep only recently visible pictures. Otherwise allow
+/// enough time to return from a short visit to a channel without a refetch.
 const MAX_SLOTS: usize = 450;
 const MAX_VRAM_BYTES: usize = 64 * 1024 * 1024;
 const KEEP_S: u64 = 30;
+const PRESSURE_KEEP_S: u64 = 5;
+const MAX_DROPS_PER_PUMP: usize = 12;
 /// Widest a still is decoded to (its height follows its aspect). 960 at 1080p; main.rs raises it to
 /// 1280 on a >1080p surface so the full-screen hero backdrop is not a 960px upscale on a 4K panel.
 /// Still bounded by MAX_SLOTS / MAX_VRAM_BYTES like every other picture.
@@ -41,12 +44,13 @@ pub struct Anim {
 }
 
 impl Anim {
-    fn frame_at(&self, elapsed_ms: u64) -> u32 {
+    fn frame_and_delay(&self, elapsed_ms: u64) -> (u32, u32) {
         // Cumulative ends are exclusive, including the loop boundary.
         let total = self.ends.last().copied().unwrap_or(0);
-        if total == 0 { return 0; }
+        if total == 0 { return (0, u32::MAX); }
         let t = (elapsed_ms % u64::from(total)) as u32;
-        self.ends.partition_point(|&end| end <= t) as u32
+        let i = self.ends.partition_point(|&end| end <= t);
+        (i as u32, self.ends[i] - t)
     }
 }
 
@@ -102,6 +106,8 @@ pub struct Images {
     slots: HashMap<String, Slot>,
     total_bytes: usize,
     next_eviction: Instant,
+    under_pressure: bool,
+    next_animation: Option<Instant>,
     next_job: u64,
     pub(crate) revision: u64,
     jobs: Arc<(Mutex<JobQueue>, Condvar)>,
@@ -214,7 +220,7 @@ fn decode(b: &[u8]) -> Option<Decoded> {
     }
     let im = image::load_from_memory(b).ok()?;
     let cap = DECODE_MAX_W.load(std::sync::atomic::Ordering::Relaxed);
-    let im = if im.width() > cap { im.thumbnail(cap, cap) } else { im };
+    let im = if im.width().max(im.height()) > cap { im.thumbnail(cap, cap) } else { im };
     let rgba = im.into_rgba8();
     let (w, h) = rgba.dimensions();
     let raw = rgba.into_raw();
@@ -255,7 +261,21 @@ impl Images {
             });
         }
         let t0 = Instant::now();
-        Images { slots: HashMap::new(), total_bytes: 0, next_eviction: t0, next_job: 0, revision: 0, jobs, done, _tx: tx, t0 }
+        Images { slots: HashMap::new(), total_bytes: 0, next_eviction: t0, under_pressure: false,
+            next_animation: None, next_job: 0, revision: 0, jobs, done, _tx: tx, t0 }
+    }
+
+    pub fn cache_stats(&self) -> (usize, usize) {
+        (self.slots.len(), self.total_bytes)
+    }
+
+    /// Only animations drawn on the previous surface can invalidate it.
+    pub fn begin_frame(&mut self) {
+        self.next_animation = None;
+    }
+
+    pub fn animation_due(&self, now: Instant) -> bool {
+        self.next_animation.is_some_and(|deadline| now >= deadline)
     }
 
     /// The texture if it is in; asks for it otherwise. (An animation's is its whole sheet: draw it with `draw`.)
@@ -329,17 +349,23 @@ impl Images {
     pub fn draw(&mut self, g: &mut Gfx, url: &str, x: f32, y: f32, w: f32, h: f32, tint: u32) -> bool {
         let now = Instant::now();
         let start = self.t0;
-        self.with_ready(url, now, |r| {
+        let mut next = self.next_animation;
+        let drawn = self.with_ready(url, now, |r| {
             let uv = if let Some(a) = &r.anim {
                 let (tw, th) = (r.tex.w as f32, r.tex.h as f32);
-                let i = a.frame_at(now.duration_since(start).as_millis() as u64);
+                let elapsed = now.duration_since(start).as_millis() as u64;
+                let (i, delay) = a.frame_and_delay(elapsed);
+                let deadline = start + Duration::from_millis(elapsed + u64::from(delay));
+                next = Some(next.map_or(deadline, |t| t.min(deadline)));
                 let (cx, cy) = ((i % a.cols) * a.fw, (i / a.cols) * a.fh);
                 [cx as f32 / tw, cy as f32 / th, (cx + a.fw) as f32 / tw, (cy + a.fh) as f32 / th]
             } else {
                 [0.0, 0.0, 1.0, 1.0]
             };
             g.image_uv_id(r.tex.id, x, y, w, h, 0.0, tint, uv);
-        }).is_some()
+        }).is_some();
+        self.next_animation = next;
+        drawn
     }
 
     /// Smooth fade-in alpha (0..1 over 200 ms) once uploaded, preventing harsh popping.
@@ -365,7 +391,7 @@ impl Images {
         matches!(self.slots.get(url), Some(Slot::Failed(_)))
     }
 
-    /// Once per frame: upload up to `n` decoded pictures; past MAX_SLOTS or MAX_VRAM_BYTES, let go of those not drawn lately.
+    /// Upload up to `n` decoded pictures, then expire cold textures.
     pub fn pump(&mut self, n: usize) {
         // A byte budget as well as a count: one frame must not upload a whole screen of large
         // previews (texture uploads stall the frame); the rest wait in the channel for next frame.
@@ -406,32 +432,36 @@ impl Images {
                 break;
             }
         }
-        if self.slots.len() > MAX_SLOTS || self.total_bytes > MAX_VRAM_BYTES {
-            self.evict_expired(Instant::now());
-        }
+        self.evict_expired(Instant::now());
     }
 
     fn evict_expired(&mut self, now: Instant) {
         // Drawing an image can only postpone expiry. New loads and failures start
         // their own full retention period, so none can expire before this deadline.
-        if now < self.next_eviction {
+        let pressure = self.slots.len() > MAX_SLOTS || self.total_bytes > MAX_VRAM_BYTES;
+        if now < self.next_eviction && (!pressure || self.under_pressure) {
             return;
         }
-        let mut oldest = now;
+        self.under_pressure = pressure;
+        let keep = Duration::from_secs(if pressure { PRESSURE_KEEP_S } else { KEEP_S });
+        let mut next = now + keep;
+        let mut released = 0;
         self.slots.retain(|_, slot| {
-            let used = match slot {
-                Slot::Ready(r) => r.used,
-                Slot::Failed(at) => *at,
+            let expires = match slot {
+                Slot::Ready(r) => r.used + keep,
+                // Pressure must not cause repeated retries of dead image URLs.
+                Slot::Failed(at) => *at + Duration::from_secs(KEEP_S),
                 Slot::Loading(_) => return true,
             };
-            if now.saturating_duration_since(used).as_secs() >= KEEP_S {
+            if expires <= now && released < MAX_DROPS_PER_PUMP {
                 self.total_bytes -= slot.bytes();
+                released += 1;
                 return false;
             }
-            oldest = oldest.min(used);
+            next = next.min(expires);
             true
         });
-        self.next_eviction = oldest + Duration::from_secs(KEEP_S);
+        self.next_eviction = next;
     }
 
     /// Let a picture go: the next ask for its URL fetches it again (a list shown again, or answered afresh).
@@ -472,7 +502,7 @@ mod tests {
         let total = *anim.ends.last().unwrap();
         for ms in 0..=2 * total {
             let linear = anim.ends.iter().position(|&end| ms % total < end).unwrap();
-            assert_eq!(anim.frame_at(ms.into()), linear as u32);
+            assert_eq!(anim.frame_and_delay(ms.into()), (linear as u32, anim.ends[linear] - ms % total));
         }
     }
 
@@ -618,6 +648,44 @@ mod tests {
         let Some(Slot::Ready(r)) = img.slots.remove(url) else { panic!("lost preview") };
         std::mem::forget(r.tex); // this synthetic texture owns no GL object
         assert_eq!(r.loaded_at, at);
+    }
+
+    #[test]
+    fn quiet_stream_releases_cold_images_in_small_batches() {
+        let mut img = Images::new(0);
+        let now = img.t0;
+        for i in 0..30 {
+            img.slots.insert(format!("thumbnail{i}"), ready(512 * 1024, now));
+        }
+        let cutoff = now + Duration::from_secs(KEEP_S);
+        img.slots.insert("in-chat".into(), ready(1024, cutoff));
+        img.total_bytes = 30 * 512 * 1024 + 1024;
+        img.evict_expired(now);
+        img.evict_expired(cutoff);
+        assert_eq!(img.slots.len(), 31 - MAX_DROPS_PER_PUMP);
+        img.evict_expired(cutoff);
+        img.evict_expired(cutoff);
+        assert_eq!(img.cache_stats(), (1, 1024));
+        assert!(img.slots.contains_key("in-chat"));
+    }
+
+    #[test]
+    fn pressure_shortens_retention_without_reloading_hot_images_or_failures() {
+        let mut img = Images::new(0);
+        let start = img.t0;
+        img.slots.insert("shelf".into(), ready(MAX_VRAM_BYTES, start));
+        img.total_bytes = MAX_VRAM_BYTES;
+        img.evict_expired(start);
+        let t = start + Duration::from_secs(PRESSURE_KEEP_S);
+        img.slots.insert("visible".into(), ready(16, t));
+        img.slots.insert("missing".into(), Slot::Failed(start));
+        img.total_bytes += 16;
+        img.evict_expired(t);
+        assert_eq!(img.cache_stats(), (2, 16));
+        assert!(!img.slots.contains_key("shelf"));
+        assert!(img.failed("missing"));
+        img.evict_expired(t + Duration::from_secs(PRESSURE_KEEP_S));
+        assert!(img.slots.contains_key("visible"));
     }
 
     #[test]

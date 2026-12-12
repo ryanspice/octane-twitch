@@ -145,6 +145,12 @@ struct Replay {
     key: String,
     /// Number of consecutive advancing live publications, not segments.
     live_polls: u8,
+    /// Exclude any tail from before the last supply gap.
+    live_segments: u64,
+    /// Prepared recordings must never delay a working live decoder.
+    claimed: bool,
+    /// First return of main, even if its first batch only overlaps backup.
+    returning: Option<Instant>,
     issue: Option<&'static str>,
     status: ReplayStatus,
     body: Option<Arc<str>>,
@@ -152,6 +158,11 @@ struct Replay {
 }
 
 impl Replay {
+    fn new(key: String) -> Self {
+        Self { key, live_polls: 0, live_segments: 0, claimed: false, returning: None,
+            status: ReplayStatus::Checking, issue: None, body: None, edge: None }
+    }
+
     fn disable(&mut self, issue: &'static str) {
         self.body = None;
         self.issue = Some(issue);
@@ -163,9 +174,54 @@ impl Replay {
             self.edge = Some((w.last, now));
             self.body = Some(w.text.into());
             self.status = ReplayStatus::Ready;
-        } else if self.edge.is_some_and(|(_, at)| now.duration_since(at) >= Duration::from_secs(25)) {
+        } else {
+            self.check_edge(now);
+        }
+    }
+
+    fn check_edge(&mut self, now: Instant) {
+        if self.edge.is_some_and(|(_, at)| now.saturating_duration_since(at) >= Duration::from_secs(25)) {
             self.disable("stale_recording");
         }
+    }
+}
+
+#[derive(Default)]
+struct ReplayPolls {
+    previous: Option<u64>,
+    interval_ms: u64,
+    retry: bool,
+}
+
+impl ReplayPolls {
+    /// Poll half a segment after the initial snapshot or a cached result.
+    /// Once synchronized with the recording, expect one update per segment.
+    fn accept(&mut self, r: &mut Replay, result: anyhow::Result<Option<crate::break_vod::Poll>>, now: Instant) -> u64 {
+        use crate::break_vod::Poll;
+        match result {
+            Ok(Some(Poll::Advanced(w))) => {
+                let first = self.previous.replace(w.last).is_none();
+                self.interval_ms = w.interval_ms;
+                self.retry = false;
+                r.publish(w, now);
+                if !first { return self.interval_ms; }
+            }
+            Ok(Some(Poll::Unchanged)) => {
+                self.retry = false;
+                r.check_edge(now);
+            }
+            Err(e) if matches!(crate::http::status(&e), Some(401 | 403)) => r.disable("recording_restricted"),
+            // Do not discard a validated, playing tail for one failed or
+            // partially written refresh. Never serve the malformed response.
+            err if !self.retry && (err.is_err() || r.status == ReplayStatus::Ready) => {
+                self.retry = true;
+                r.check_edge(now);
+                return 1000;
+            }
+            Err(_) => r.disable("playlist_network"),
+            Ok(None) => r.disable("unusable_window"),
+        }
+        (self.interval_ms / 2).max(1000)
     }
 }
 
@@ -294,11 +350,14 @@ impl State {
         if let Some(r) = self.replay.as_mut().filter(|_| seq > self.playlist_seq) {
             // A newly joined feed can send three buffered segments at once.
             // Require another advancing poll before leaving a moving replay.
-            r.live_polls = if self.last_publish.is_some_and(|t| t.elapsed() < Duration::from_secs(4)) {
-                r.live_polls.saturating_add(1)
+            let added = seq - self.playlist_seq;
+            if self.last_publish.is_some_and(|t| t.elapsed() < Duration::from_secs(4)) {
+                r.live_polls = r.live_polls.saturating_add(1);
+                r.live_segments = r.live_segments.saturating_add(added);
             } else {
-                1
-            };
+                r.live_polls = 1;
+                r.live_segments = added;
+            }
         }
         if self.playlist.is_empty() {
             self.generation += 1;
@@ -356,9 +415,40 @@ impl State {
         } else {
             BreakPicture::Backup
         };
-        if !self.in_break || self.replay.as_ref().is_some_and(|r| r.live_polls >= 2 && r.status != ReplayStatus::Unavailable) {
-            // Successful temporary handoffs can re-arm after a subsequent gap.
-            // A refused or broken recording stays disabled for this break.
+        self.handoff_replay(&session.timeline);
+    }
+
+    /// The decoder starts a live playlist several segments behind its edge.
+    /// One clean main segment after a backup can start it on the wrong side
+    /// of the discontinuity. Keep a playing replay until the new tail fills.
+    fn handoff_replay(&mut self, timeline: &crate::timeline::Timeline) {
+        let Some(r) = self.replay.as_mut() else { return };
+        if self.in_break {
+            r.returning = None;
+            // Keep a refusal latched through the break. A working backup
+            // must advance twice before retiring a prepared recording.
+            if r.status == ReplayStatus::Unavailable || r.live_polls < 2 { return; }
+        }
+        if r.claimed && r.status == ReplayStatus::Ready {
+            if !self.in_break {
+                r.returning.get_or_insert_with(Instant::now);
+            }
+            let segments = timeline.segments();
+            let expected = if self.in_break { crate::timeline::Source::Backup } else { crate::timeline::Source::Main };
+            if r.live_polls < 2 || r.live_segments < 3 || segments.len() < 3
+                || segments.iter().rev().take(3).enumerate().any(|(i, s)| s.source != expected || (i < 2 && s.discontinuity)) {
+                return;
+            }
+        }
+        self.replay = None;
+    }
+
+    /// Also run on decoder ticks and requests. A stalled main refresh must
+    /// not make the handoff depend on the next successful publication.
+    fn expire_replay(&mut self, now: Instant) {
+        if self.offline || self.error.is_some() || self.codec_flipped
+            || (!self.in_break && self.replay.as_ref().is_some_and(|r|
+                r.returning.is_none_or(|at| now.saturating_duration_since(at) >= Duration::from_secs(6)))) {
             self.replay = None;
         }
     }
@@ -521,8 +611,9 @@ impl Proxy {
 
     /// Read the decoder, break and watchdog inputs together from one publication.
     pub fn playback_state(&self) -> PlaybackState {
-        let g = self.state.lock().unwrap();
+        let mut g = self.state.lock().unwrap();
         let now = Instant::now();
+        g.expire_replay(now);
         PlaybackState {
             replay: g.replay.as_ref().map_or(ReplayStatus::Idle, |r| r.status),
             prepare_replay: g.in_break && g.last_publish.is_some_and(|at| now.saturating_duration_since(at) >= Duration::from_secs(4)),
@@ -549,13 +640,10 @@ impl Proxy {
                 || g.picture_at(now) != BreakPicture::Waiting || g.offline || g.error.is_some() {
                 return;
             }
-            let Some(mut tw) = g.replay_client.clone() else { return };
+            let Some(mut tw) = g.replay_client.as_ref().map(Twitch::for_replay) else { return };
             tw.auth.clone_from(&g.auth);
             let key = random_token_hex();
-            g.replay = Some(Replay {
-                key: key.clone(), live_polls: 0, status: ReplayStatus::Checking, issue: None,
-                body: None, edge: None,
-            });
+            g.replay = Some(Replay::new(key.clone()));
             (key, tw, g.max_height)
         };
         let st = self.state.clone();
@@ -577,21 +665,17 @@ impl Proxy {
                     return;
                 }
             };
-            let mut errors = 0;
+            let mut polls = ReplayPolls::default();
             while update_replay(&st, &worker_key, |_| {}) {
-                let result = recording.poll(&tw);
-                if !update_replay(&st, &worker_key, |r| match result {
-                    Ok(Some(window)) => {
-                        errors = 0;
-                        r.publish(window, Instant::now());
-                    }
-                    Err(_) if errors == 0 => errors += 1,
-                    Err(_) => r.disable("playlist_network"),
-                    Ok(None) => r.disable("unusable_window"),
+                let started = Instant::now();
+                let result = recording.poll(&tw, polls.previous);
+                let mut interval_ms = 0;
+                if !update_replay(&st, &worker_key, |r| {
+                    interval_ms = polls.accept(r, result, Instant::now());
                 }) {
                     break;
                 }
-                std::thread::sleep(Duration::from_secs(5));
+                std::thread::sleep(cadence_sleep(interval_ms, Some(started.elapsed())));
             }
         });
         if result.is_err() {
@@ -600,8 +684,10 @@ impl Proxy {
     }
 
     pub fn replay_url(&self) -> Option<String> {
-        let g = self.state.lock().unwrap();
-        let r = g.replay.as_ref().filter(|r| r.status == ReplayStatus::Ready)?;
+        let mut g = self.state.lock().unwrap();
+        g.expire_replay(Instant::now());
+        let r = g.replay.as_mut().filter(|r| r.status == ReplayStatus::Ready)?;
+        r.claimed = true;
         Some(format!("http://127.0.0.1:{}/break.m3u8?k={}", self.port, r.key))
     }
 
@@ -660,12 +746,12 @@ fn update_replay(st: &Mutex<State>, key: &str, update: impl FnOnce(&mut Replay))
     let mut g = st.lock().unwrap();
     // Requiring fresh ads after playback starts can cut a healthy recording
     // short on a single slow refresh. Its own edge and decoder have timeouts.
-    let expired = !g.in_break || g.offline || g.error.is_some();
+    g.expire_replay(Instant::now());
     let fresh_ads = g.break_advancing(Instant::now());
     let Some(r) = g.replay.as_mut().filter(|r| r.key == key && r.status != ReplayStatus::Unavailable) else {
         return false;
     };
-    if expired || (!fresh_ads && r.status == ReplayStatus::Checking) {
+    if !fresh_ads && r.status == ReplayStatus::Checking {
         r.disable("break_expired");
         return false;
     }
@@ -756,7 +842,7 @@ fn publish_clean_main(st: &Mutex<State>, epoch: u64, first_login: Option<&str>, 
     g.publish_envelope(main);
     g.in_break = false;
     g.downshift = None;
-    g.replay = None;
+    g.handoff_replay(timeline);
     g.break_picture = BreakPicture::Off;
     g.last_ad_at = None;
     g.offline_streak = 0;
@@ -1203,7 +1289,8 @@ fn serve(mut stream: TcpStream, st: &Arc<Mutex<State>>, port: u16, agent: &ureq:
             let b = format!("#EXTM3U\n#EXT-X-STREAM-INF:{inf}\nhttp://127.0.0.1:{port}/live.m3u8\n");
             ("200 OK", "application/vnd.apple.mpegurl", b.into())
         } else if path == "/break.m3u8" {
-            let g = lock_serving_state(st)?;
+            let mut g = lock_serving_state(st)?;
+            g.expire_replay(Instant::now());
             let replay = g.replay.as_ref().filter(|r| query.strip_prefix("k=") == Some(r.key.as_str()));
             match replay.and_then(|r| r.body.clone()) {
                 Some(body) => ("200 OK", "application/vnd.apple.mpegurl", body),
@@ -1322,6 +1409,89 @@ mod tests {
     }
 
     #[test]
+    fn replay_polls_follow_the_recording_and_survive_only_one_bad_refresh() {
+        use super::{Duration, Instant, Replay, ReplayPolls, ReplayStatus};
+        use crate::break_vod::{Poll, Window};
+        let mut polls = ReplayPolls::default();
+        let mut r = Replay::new("test".into());
+        let start = Instant::now();
+        let at = |s| start + Duration::from_secs(s);
+        let window = |last, interval_ms| Ok(Some(Poll::Advanced(Window { last, interval_ms, text: last.to_string() })));
+        assert_eq!(polls.accept(&mut r, window(5, 10_000), at(0)), 5000);
+        assert_eq!(polls.accept(&mut r, Ok(Some(Poll::Unchanged)), at(5)), 5000);
+        assert_eq!(polls.accept(&mut r, window(6, 10_000), at(10)), 10_000);
+        assert_eq!(polls.accept(&mut r, Ok(None), at(20)), 1000);
+        assert_eq!(r.body.as_deref(), Some("6"));
+        assert_eq!(polls.accept(&mut r, window(7, 2000), at(21)), 2000);
+        assert_eq!(r.body.as_deref(), Some("7"));
+        assert_eq!(polls.accept(&mut r, Err(anyhow::anyhow!("network")), at(23)), 1000);
+        assert_eq!(r.status, ReplayStatus::Ready);
+        polls.accept(&mut r, Ok(None), at(24));
+        assert_eq!(r.status, ReplayStatus::Unavailable);
+        assert!(r.body.is_none());
+
+        let mut initial = Replay::new("initial".into());
+        ReplayPolls::default().accept(&mut initial, Ok(None), start);
+        assert_eq!(initial.status, ReplayStatus::Unavailable);
+        let mut r = Replay::new("stale".into());
+        polls.accept(&mut r, window(10, 10_000), at(0));
+        polls.accept(&mut r, Ok(Some(Poll::Unchanged)), at(25));
+        assert_eq!(r.issue, Some("stale_recording"));
+    }
+
+    #[test]
+    fn playing_replay_waits_for_three_contiguous_main_segments_and_has_a_hard_deadline() {
+        use super::{Duration, Instant, Mutex, Replay, ReplayStatus, update_replay};
+        let tw = crate::twitch::Twitch::new(Default::default(), None);
+        let mut session = crate::live::LiveSession::new(&tw, "test", 1080);
+        let seg = |name: &str, title: &str| crate::hls::parse_media(
+            &format!("#EXTINF:2,{title}\n{name}.ts"), "https://example.test/main.m3u8", "").segments;
+        let mut state = State::new(1080);
+        state.in_break = true;
+        let ready = || Replay { status: ReplayStatus::Ready, body: Some("cached".into()),
+            claimed: true, ..Replay::new("key".into()) };
+        state.replay = Some(ready());
+        session.timeline.push(&seg("ad", "ad"), &seg("backup", "live"), "live");
+        state.publish_playlist(1, "backup".into());
+        state.publish_break(&session);
+        let st = Mutex::new(state);
+        for index in 1..=3 {
+            session.timeline.push(&seg(&format!("main{index}"), "live"), &[], "live");
+            super::publish_clean_main(&st, 0, None, &session.main, &session.timeline);
+            let mut g = st.lock().unwrap();
+            assert!(!g.in_break);
+            assert_eq!(g.replay.is_some(), index < 3);
+            g.publish_break(&session);
+            assert_eq!(g.replay.is_some(), index < 3);
+            if index == 1 {
+                let mut bounded = State::new(1080);
+                bounded.replay = Some(ready());
+                bounded.handoff_replay(&session.timeline);
+                let at = bounded.replay.as_ref().unwrap().returning.unwrap();
+                bounded.expire_replay(at + Duration::from_secs(5));
+                assert!(bounded.replay.is_some());
+                bounded.expire_replay(at + Duration::from_secs(6));
+                assert!(bounded.replay.is_none());
+                bounded.replay = Some(Replay { claimed: false, ..ready() });
+                bounded.handoff_replay(&session.timeline);
+                assert!(bounded.replay.is_none());
+                drop(g);
+                assert!(update_replay(&st, "key", |_| {}));
+            }
+        }
+        assert!(!update_replay(&st, "key", |_| panic!("late writer")));
+        for offline in [true, false] {
+            let mut g = st.lock().unwrap();
+            g.in_break = true;
+            g.replay = Some(ready());
+            g.offline = offline;
+            g.error = (!offline).then(|| "terminal".into());
+            g.expire_replay(Instant::now());
+            assert!(g.replay.is_none());
+        }
+    }
+
+    #[test]
     fn codec_restart_retires_advancing_replay_and_rejects_its_late_writer() {
         use super::{Instant, Mutex, Replay, ReplayStatus, update_replay};
         let tw = crate::twitch::Twitch::new(Default::default(), None);
@@ -1329,8 +1499,8 @@ mod tests {
         let mut state = State::new(1440);
         state.in_break = true;
         state.last_ad_at = Some(Instant::now());
-        state.replay = Some(Replay { key: "old".into(), status: ReplayStatus::Ready, live_polls: 0,
-            body: Some("playing".into()), edge: Some((12, Instant::now())), issue: None });
+        state.replay = Some(Replay { claimed: true, status: ReplayStatus::Ready,
+            body: Some("playing".into()), edge: Some((12, Instant::now())), ..Replay::new("old".into()) });
         state.publish_envelope(&s.main);
         assert!(state.replay.is_some());
         s.main.codec_flipped = true;
@@ -1354,11 +1524,16 @@ mod tests {
         s.last_ad_at = Some(Instant::now() - Duration::from_secs(16));
         let mut state = State::new(1080);
         state.publish_break(&s);
-        state.replay = Some(Replay { key: "valid".into(), status: ReplayStatus::Ready, live_polls: 0,
-            body: Some("current".into()), edge: Some((12, Instant::now())), issue: None });
+        state.replay = Some(Replay { claimed: true, status: ReplayStatus::Ready,
+            body: Some("current".into()), edge: Some((12, Instant::now())), ..Replay::new("valid".into()) });
+        let backup = |index| crate::hls::parse_media(&format!("#EXTINF:2,live\n{index}.ts"),
+            "https://example.test/backup.m3u8", "").segments;
+        for i in 1..=3 {
+            s.timeline.push(&[], &backup(i), "live");
+        }
         let st = Mutex::new(state);
         assert!(update_replay(&st, "valid", |r| {
-            r.publish(crate::break_vod::Window { last: 13, text: "new".into() }, Instant::now());
+            r.publish(crate::break_vod::Window { last: 13, text: "new".into(), interval_ms: 10_000 }, Instant::now());
         }));
         let mut g = st.lock().unwrap();
         g.publish_playlist(3, "joined".into());
@@ -1366,10 +1541,17 @@ mod tests {
         g.publish_break(&s);
         assert_eq!(g.replay.as_ref().unwrap().live_polls, 1);
         g.last_publish = Some(Instant::now() - Duration::from_secs(5));
+        s.timeline.push(&[], &backup(4), "live");
         g.publish_playlist(4, "isolated".into());
         g.publish_break(&s);
         assert_eq!(g.replay.as_ref().unwrap().body.as_deref(), Some("new"));
+        s.timeline.push(&[], &backup(5), "live");
         g.publish_playlist(5, "sustained".into());
+        g.publish_break(&s);
+        // The third-last backup segment predates the gap.
+        assert_eq!(g.replay.as_ref().unwrap().live_segments, 2);
+        s.timeline.push(&[], &backup(6), "live");
+        g.publish_playlist(6, "ready".into());
         g.publish_break(&s);
         assert!(g.replay.is_none());
         drop(g);
@@ -1386,10 +1568,10 @@ mod tests {
             let mut g = proxy.state.lock().unwrap();
             g.in_break = true;
             g.last_ad_at = Some(now);
-            g.replay = Some(Replay { key: key.into(), live_polls: 0, body: None, edge: None, status: ReplayStatus::Checking, issue: None });
+            g.replay = Some(Replay::new(key.into()));
         };
         let publish = |key: &str, last: u64, seconds| update_replay(&proxy.state, key, |r| {
-            r.publish(crate::break_vod::Window { last, text: format!("window {last}") }, now + Duration::from_secs(seconds));
+            r.publish(crate::break_vod::Window { last, text: format!("window {last}"), interval_ms: 10_000 }, now + Duration::from_secs(seconds));
         });
         arm("one");
         assert!(publish("one", 12, 0));
