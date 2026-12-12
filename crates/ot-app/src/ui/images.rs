@@ -9,7 +9,7 @@ use super::palette::Palette;
 use image::AnimationDecoder;
 use std::collections::{HashMap, VecDeque};
 use std::sync::mpsc::{sync_channel, Receiver, SyncSender};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 const MAX_FRAMES: usize = 48;
@@ -24,6 +24,7 @@ const MAX_VRAM_BYTES: usize = 64 * 1024 * 1024;
 const KEEP_S: u64 = 30;
 const PRESSURE_KEEP_S: u64 = 5;
 const MAX_DROPS_PER_PUMP: usize = 12;
+const MAX_PENDING: usize = 128;
 /// Widest a still is decoded to (its height follows its aspect). 960 at 1080p; main.rs raises it to
 /// 1280 on a >1080p surface so the full-screen hero backdrop is not a 960px upscale on a 4K panel.
 /// Still bounded by MAX_SLOTS / MAX_VRAM_BYTES like every other picture.
@@ -116,11 +117,14 @@ pub struct Images {
     t0: Instant,
 }
 
-/// Pixel budget for a still before decode: above this the decoder's full
-/// RGBA raster alone would spike the TV's memory (finding: decode after cap).
-const STILL_MAX_PIXELS: u64 = 24 * 1024 * 1024;
-/// Frame pixel budget for animations; the sheet is at most 2048x2048 anyway.
-const ANIM_MAX_PIXELS: u64 = 8 * 1024 * 1024;
+/// Allow a full UHD still. Animated emotes also need canvas, disposal and
+/// frame buffers, so budget them separately from a one-off thumbnail.
+const STILL_MAX_PIXELS: u64 = 9 * 1024 * 1024;
+const ANIM_MAX_PIXELS: u64 = 2 * 1024 * 1024;
+const SHEET_PIXELS: u32 = 2 * 1024 * 1024;
+// Keep the network and ordinary small emote jobs parallel. Only one worker
+// at a time expands a large source, across the normal and emoji loaders.
+static LARGE_DECODE: Mutex<()> = Mutex::new(());
 
 fn header_dimensions(b: &[u8]) -> Option<(u32, u32)> {
     image::ImageReader::new(std::io::Cursor::new(b)).with_guessed_format().ok()?.into_dimensions().ok()
@@ -137,10 +141,6 @@ fn is_animated(b: &[u8]) -> bool {
 /// The frames of an animated picture as one sheet, or None (then it is decoded as a still).
 fn decode_anim(b: &[u8]) -> Option<Decoded> {
     let cur = std::io::Cursor::new(b);
-    let (w, h) = header_dimensions(b)?;
-    if u64::from(w) * u64::from(h) > ANIM_MAX_PIXELS {
-        return None;
-    }
     let iter = if b.starts_with(b"GIF8") {
         image::codecs::gif::GifDecoder::new(cur).ok()?.into_frames()
     } else {
@@ -161,7 +161,9 @@ fn animation_sheet(mut iter: impl Iterator<Item = image::Frame>) -> Option<Decod
     let fh = h0.min(ANIM_H);
     let fw = ((w0 as f32 * fh as f32 / h0 as f32).round() as u32).clamp(1, SHEET_W);
     let cols_max = SHEET_W / fw;
-    let limit = ((cols_max * (SHEET_W / fh)) as usize).min(MAX_FRAMES);
+    // Limit complete rows, including padding in the last row of the sheet.
+    let rows_max = (SHEET_W / fh).min(SHEET_PIXELS / (cols_max * fw * fh));
+    let limit = ((cols_max * rows_max) as usize).min(MAX_FRAMES);
     let mut frames: Vec<image::RgbaImage> = Vec::with_capacity(limit);
     let mut ends = Vec::with_capacity(limit);
     let mut stride = 1;
@@ -207,16 +209,20 @@ fn animation_sheet(mut iter: impl Iterator<Item = image::Frame>) -> Option<Decod
     Some(Decoded { px: sheet, w: sw, h: sh, palette, anim: Some(Anim { cols, fw, fh, ends }) })
 }
 
+fn decode_budget(w: u32, h: u32, animated: bool) -> Option<bool> {
+    let pixels = u64::from(w) * u64::from(h);
+    let limit = if animated { ANIM_MAX_PIXELS } else { STILL_MAX_PIXELS };
+    if pixels == 0 || pixels > limit { return None; }
+    Some(pixels > if animated { 256 * 1024 } else { 1024 * 1024 })
+}
+
 fn decode(b: &[u8]) -> Option<Decoded> {
-    if is_animated(b) {
-        if let Some(d) = decode_anim(b) {
-            return Some(d);
-        }
-    }
-    if let Some((w, h)) = header_dimensions(b) {
-        if (w as u64) * (h as u64) > STILL_MAX_PIXELS {
-            return None; // refuse the giant raster instead of allocating it
-        }
+    let animated = is_animated(b);
+    let (w, h) = header_dimensions(b)?;
+    let large = decode_budget(w, h, animated)?;
+    let _permit = large.then(|| LARGE_DECODE.lock().unwrap_or_else(|e| e.into_inner()));
+    if animated {
+        if let Some(d) = decode_anim(b) { return Some(d); }
     }
     let im = image::load_from_memory(b).ok()?;
     let cap = DECODE_MAX_W.load(std::sync::atomic::Ordering::Relaxed);
@@ -235,10 +241,12 @@ impl Images {
         // The UI stops pumping while backgrounded. Block producers outside
         // the jobs lock and let receiver teardown release any blocked sends.
         let (tx, done) = sync_channel(4);
+        let pool = Arc::new(OnceLock::new());
         for i in 0..workers {
             let (jobs, tx) = (jobs.clone(), tx.clone());
+            let pool = pool.clone();
             let _ = std::thread::Builder::new().name(format!("ot-img{i}")).spawn(move || {
-                let agent = ot_core::http::agent("Mozilla/5.0 (Web0S; Linux/SmartTV)");
+                let agent = pool.get_or_init(|| ot_core::http::agent("Mozilla/5.0 (Web0S; Linux/SmartTV)"));
                 let (lock, cvar) = &*jobs;
                 loop {
                     let job = {
@@ -253,7 +261,7 @@ impl Images {
                         g.queue.pop_back()
                     };
                     let Some(job) = job else { continue };
-                    let px = ot_core::http::get_bytes(&agent, &job.url).ok().and_then(|b| decode(&b));
+                    let px = ot_core::http::get_bytes(agent, &job.url).ok().and_then(|b| decode(&b));
                     if tx.send((job, px)).is_err() {
                         return;
                     }
@@ -301,16 +309,21 @@ impl Images {
             _ => false,
         };
         if due {
-            self.next_job = self.next_job.wrapping_add(1);
-            let id = self.next_job;
-            if let Some(Slot::Ready(r)) = self.slots.get_mut(url) {
-                r.refresh = Refresh::Pending(id);
-            } else {
-                self.slots.insert(url.to_string(), Slot::Loading(id));
-            }
             let (lock, cvar) = &*self.jobs;
-            lock.lock().unwrap_or_else(|e| e.into_inner()).queue.push_back(ImageJob { url: url.to_string(), id });
-            cvar.notify_one();
+            let mut jobs = lock.lock().unwrap_or_else(|e| e.into_inner());
+            // Don't mark an unqueued picture as Loading. Visible items can
+            // try again on the next frame and existing previews stay valid.
+            if jobs.queue.len() < MAX_PENDING {
+                self.next_job = self.next_job.wrapping_add(1);
+                let id = self.next_job;
+                if let Some(Slot::Ready(r)) = self.slots.get_mut(url) {
+                    r.refresh = Refresh::Pending(id);
+                } else {
+                    self.slots.insert(url.to_string(), Slot::Loading(id));
+                }
+                jobs.queue.push_back(ImageJob { url: url.to_string(), id });
+                cvar.notify_one();
+            }
         }
         match self.slots.get_mut(url) {
             Some(Slot::Ready(r)) => {
@@ -468,6 +481,9 @@ impl Images {
     pub fn forget(&mut self, url: &str) {
         if let Some(slot) = self.slots.remove(url) {
             self.total_bytes -= slot.bytes();
+            if let Slot::Loading(id) | Slot::Ready(ReadyImg { refresh: Refresh::Pending(id), .. }) = slot {
+                self.jobs.0.lock().unwrap_or_else(|e| e.into_inner()).queue.retain(|j| j.id != id);
+            }
         }
     }
 
@@ -519,6 +535,45 @@ mod tests {
         let at = img.t0 + Duration::from_secs(10);
         assert_eq!(img.with_ready("emote", at, |r| r.used), Some(at));
         assert_eq!(img.jobs.0.lock().unwrap().queue.len(), 1);
+    }
+
+    #[test]
+    fn decode_limits_admit_uhd_and_serialize_only_large_inputs() {
+        assert_eq!(decode_budget(3840, 2160, false), Some(true));
+        assert_eq!(decode_budget(1280, 720, false), Some(false));
+        assert_eq!(decode_budget(512, 512, true), Some(false));
+        assert_eq!(decode_budget(1024, 1024, true), Some(true));
+        assert_eq!(decode_budget(4096, 4096, false), None);
+        assert_eq!(decode_budget(u32::MAX, u32::MAX, true), None);
+        assert_eq!(decode_budget(0, 12, false), None);
+        assert!(decode(b"not an image").is_none());
+    }
+
+    #[test]
+    fn wide_animation_respects_sheet_byte_limit_and_duration() {
+        let source = image::RgbaImage::new(SHEET_W, ANIM_H);
+        let frames = (0..MAX_FRAMES).map(|_| image::Frame::from_parts(
+            source.clone(), 0, 0, image::Delay::from_numer_denom_ms(50, 1),
+        ));
+        let sheet = animation_sheet(frames).unwrap();
+        assert!(sheet.px.len() <= SHEET_PIXELS as usize * 4);
+        assert_eq!(sheet.anim.unwrap().ends.last(), Some(&(50 * MAX_FRAMES as u32)));
+    }
+
+    #[test]
+    fn pending_requests_are_bounded_and_cancelled_urls_can_be_replaced() {
+        let mut img = Images::new(0);
+        for i in 0..MAX_PENDING * 3 {
+            assert!(img.get(&format!("x{i}")).is_none());
+        }
+        assert_eq!(img.slots.len(), MAX_PENDING);
+        assert_eq!(img.jobs.0.lock().unwrap().queue.len(), MAX_PENDING);
+        img.forget("x1");
+        img.get("current");
+        let queue = img.jobs.0.lock().unwrap();
+        assert_eq!(queue.queue.len(), MAX_PENDING);
+        assert!(!queue.queue.iter().any(|j| j.url == "x1"));
+        assert_eq!(queue.queue.back().unwrap().url, "current");
     }
 
     #[test]

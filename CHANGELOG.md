@@ -4,6 +4,16 @@ Each release's ipk is attached to its GitHub Release. Versions follow [Semantic 
 
 ## [Unreleased]
 
+## [0.4.4]
+
+- When the TV reports an empty buffer during a break, a ready recording can take over sooner.
+  Alternating copies of a stale ad playlist no longer keep resetting the recovery timer.
+- Busy chats now process a limited batch of updates at a time and preserve moderation order.
+  Changing channels skips later artwork requests for the old channel. If one emote provider
+  fails, the app can still reuse global emotes from the other providers.
+- Image workers share connections, limit the backlog and take turns decoding large images.
+  The app still accepts 4K still pictures. Oversized animated images have tighter memory limits.
+
 ## [0.4.3]
 
 - During an ad break, a slow backup request no longer holds up other feeds for its entire network timeout.

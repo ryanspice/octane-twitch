@@ -353,6 +353,36 @@ struct PendingBackup {
     discard: bool,
 }
 
+/// Two CDN nodes can alternate older and newer copies of a stopped playlist.
+/// Remember the furthest timestamp, or a short history when dates are absent.
+#[derive(Default)]
+struct AdProgress {
+    newest_ms: u64,
+    undated: std::collections::VecDeque<u64>,
+}
+
+impl AdProgress {
+    fn observe(&mut self, ad: &Segment) -> bool {
+        let at = Timeline::program_time(ad);
+        if at != 0 {
+            if at <= self.newest_ms { return false; }
+            self.newest_ms = at;
+            return true;
+        }
+        // Sequence numbers can restart on re-resolution. Exclude the rotating
+        // URL signature, but allow a new path with the same sequence number.
+        use std::hash::{DefaultHasher, Hash, Hasher};
+        let mut key = DefaultHasher::new();
+        ad.seq.hash(&mut key);
+        crate::http::strip_query(&ad.uri).hash(&mut key);
+        let key = key.finish();
+        if self.undated.contains(&key) { return false; }
+        if self.undated.len() >= 16 { self.undated.pop_front(); }
+        self.undated.push_back(key);
+        true
+    }
+}
+
 /// Main + backup upstreams of one channel feeding one timeline.
 pub struct LiveSession {
     pub login: String,
@@ -390,7 +420,7 @@ pub struct LiveSession {
     backup_gap: Vec<bool>,
     /// Fresh stitched media is evidence the broadcast has not ended during a hold.
     pub(crate) last_ad_at: Option<Instant>,
-    last_ad_edge: Option<u64>,
+    ad_progress: AdProgress,
     /// Ways whose pre-break sessions carry over a same-login restart
     /// (1440p break down-switch): (way, resolved URL, cursor) snapshots.
     pub pooled_backups: Vec<(Way, Option<String>, Cursor)>,
@@ -412,7 +442,7 @@ impl LiveSession {
             warm_small_turn: false, last_poll: Vec::new(), pending: tw.cfg.backup.iter().map(|_| None).collect(),
             starved_refreshes: 0, warm_backup: None, small_backup: false, last_backup: None,
             fresh: fresh::Trial::default(),
-            backup_gap: vec![false; tw.cfg.backup.len()], last_ad_at: None, last_ad_edge: None,
+            backup_gap: vec![false; tw.cfg.backup.len()], last_ad_at: None, ad_progress: AdProgress::default(),
             pooled_backups: Vec::new(), was_breaking: false, last_error: None, fake_break: None,
         }
     }
@@ -782,7 +812,7 @@ impl LiveSession {
 
     fn clear_break_supply(&mut self) {
         self.last_ad_at = None;
-        self.last_ad_edge = None;
+        self.ad_progress = AdProgress::default();
         self.last_backup = None;
         self.small_backup = false;
         self.starved_refreshes = 0;
@@ -803,21 +833,8 @@ impl LiveSession {
             self.clear_break_supply();
             return;
         }
-        if let Some(ad) = edge {
-            // A fresh token can rejoin the same frozen playlist. Only a
-            // changed edge counts as life, never a rotated URL signature.
-            use std::hash::{DefaultHasher, Hash, Hasher};
-            let mut key = DefaultHasher::new();
-            if let Some(date) = &ad.program_date_time {
-                date.hash(&mut key);
-            } else {
-                ad.seq.hash(&mut key);
-                crate::http::strip_query(&ad.uri).hash(&mut key);
-            }
-            let key = key.finish();
-            if self.last_ad_edge.replace(key) != Some(key) {
-                self.last_ad_at = Some(Instant::now());
-            }
+        if edge.is_some_and(|ad| self.ad_progress.observe(ad)) {
+            self.last_ad_at = Some(Instant::now());
         }
         if appended > 0 {
             self.last_backup = supply.as_ref().map(|(i, _)| *i);
@@ -1435,6 +1452,35 @@ mod tests {
         // Clean backup or break end resets.
         assert_eq!(starved_update(3, true, true, true), 0);
         assert_eq!(starved_update(3, false, false, false), 0);
+    }
+
+    #[test]
+    fn alternating_stale_ad_windows_cannot_keep_a_frozen_session_alive() {
+        let tw = crate::twitch::Twitch::new(Default::default(), None);
+        for dated in [false, true] {
+            let mut s = super::LiveSession::new(&tw, "ch", 1080);
+            let mut batch = segs(1, 3);
+            for (i, ad) in batch.iter_mut().enumerate() {
+                ad.ad_marker = true;
+                if dated {
+                    ad.program_date_time = Some(format!("#EXT-X-PROGRAM-DATE-TIME:2026-12-01T12:00:0{i}.000Z"));
+                }
+            }
+            s.push_clean(&batch[..1], None, "live");
+            s.push_clean(&batch[..2], None, "live");
+            let stale = std::time::Instant::now() - std::time::Duration::from_secs(240);
+            s.last_ad_at = Some(stale);
+            for i in 0..24 {
+                if dated { batch[i % 2].seq += 10; }
+                s.push_clean(&batch[..1 + i % 2], None, "live");
+            }
+            assert_eq!(s.last_ad_at, Some(stale));
+            s.push_clean(&batch, None, "live");
+            assert!(s.last_ad_at.unwrap() > stale);
+            s.push_clean(&segs(5, 1), None, "live");
+            s.push_clean(&batch, None, "live");
+            assert!(s.last_ad_at.is_some(), "a new break gets its own history");
+        }
     }
 
     #[test]

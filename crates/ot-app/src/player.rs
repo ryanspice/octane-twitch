@@ -58,6 +58,8 @@ pub struct Player {
     pub video: String,
     pub first_frame_ms: Option<u128>,
     pub buffering: u32,
+    /// An explicit buffering event on the live pipeline, cleared by motion.
+    buffering_since: Option<Instant>,
     pub seen_time: bool,
     /// This playback showed a frame or reported a position at some point. Unlike
     /// `first_frame_ms`/`seen_time` it survives a pipeline reload, so a stream that played,
@@ -117,6 +119,7 @@ impl Player {
             video: String::new(),
             first_frame_ms: None,
             buffering: 0,
+            buffering_since: None,
             seen_time: false,
             played_once: false,
             last_pos_at: None,
@@ -254,6 +257,7 @@ impl Player {
     }
 
     fn load(&mut self) {
+        self.buffering_since = None;
         if self.background {
             return;
         }
@@ -416,7 +420,7 @@ impl Player {
             self.proxy.request_replay(&self.login);
         } else if status == ReplayStatus::Ready && self.break_picture() == BreakPicture::Waiting {
             // Do not replace a moving live picture just because the archive
-            // resolved early. break_picture gives the live clock 1.5 s grace.
+            // resolved early. A moving live clock retains the screen.
             if let Some(url) = self.proxy.replay_url() {
                 self.start_replay(url);
             }
@@ -587,8 +591,12 @@ impl Player {
         if self.replaying() {
             return if self.phase == Phase::Playing { BreakPicture::Replay } else { BreakPicture::Waiting };
         }
+        // Sparse clock reports are normal on some TVs. Wait 1.5 seconds
+        // unless the decoder also tells us it has run out of live frames.
+        // Ignore brief buffer notifications that resolve within 300 ms.
         if self.break_picture == BreakPicture::Waiting && self.phase == Phase::Playing
-            && self.last_pos_at.is_some_and(|at| at.elapsed().as_millis() < 1500) {
+            && self.last_pos_at.is_some_and(|at| at.elapsed().as_millis() < 1500)
+            && !self.buffering_since.is_some_and(|at| at.elapsed().as_millis() >= 300) {
             return BreakPicture::Off;
         }
         self.break_picture
@@ -766,6 +774,12 @@ impl Player {
                     }
                     if v.get("bufferingStart").is_some() {
                         self.buffering += 1;
+                        if self.source == Source::Live && self.phase == Phase::Playing && !self.replaying() {
+                            self.buffering_since.get_or_insert_with(Instant::now);
+                        }
+                    }
+                    if v.get("bufferingEnd").is_some() || v.get("playing").is_some() {
+                        self.buffering_since = None;
                     }
                     if v.get("error").is_some() {
                         log(&format!("player: event {}", sanitize_luna_log(&payload)));
@@ -787,6 +801,7 @@ impl Player {
                                 self.played_once = true;
                                 self.position = s;
                                 self.last_pos_at = Some(Instant::now());
+                                self.buffering_since = None;
                             }
                         }
                         use ot_core::watchdog::{classify_live_event, LiveMediaEvent};
@@ -891,6 +906,29 @@ mod tests {
         assert_eq!(player.phase, Phase::Playing);
         assert_eq!(player.position, 12.0);
         (player, tx)
+    }
+
+    #[test]
+    fn confirmed_buffering_shortens_replay_wait_but_motion_or_recovery_cancels_it() {
+        let (mut player, tx) = playing_video();
+        player.source = Source::Live;
+        let tag = TAG_EVENTS_BIT | u64::from(player.load_seq);
+        player.last_pos_at = Some(Instant::now());
+        player.update_break_picture(BreakPicture::Waiting, Instant::now());
+        for recovered in [r#"{"currentTime":13000}"#, r#"{"bufferingEnd":{}}"#, r#"{"playing":{}}"#] {
+            tx.send((tag, r#"{"bufferingStart":{}}"#.into())).unwrap();
+            player.drain_replies();
+            assert!(player.buffering_since.is_some());
+            assert_eq!(player.break_picture(), BreakPicture::Off);
+            player.buffering_since = Some(Instant::now() - Duration::from_millis(400));
+            assert_eq!(player.break_picture(), BreakPicture::Waiting);
+            tx.send((tag, recovered.into())).unwrap();
+            player.drain_replies();
+            assert_eq!(player.break_picture(), BreakPicture::Off);
+        }
+        tx.send((tag + 1, r#"{"bufferingStart":{}}"#.into())).unwrap();
+        player.drain_replies();
+        assert!(player.buffering_since.is_none());
     }
 
     #[test]

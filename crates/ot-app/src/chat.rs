@@ -16,7 +16,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::time::Instant;
 use ot_core::emotes::EmoteKind;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
-use std::sync::mpsc::{channel, Receiver, Sender};
+use std::sync::mpsc::{channel, sync_channel, Receiver, Sender, SyncSender};
 use std::sync::Arc;
 use ot_core::chat::{ChatClient, ClientEvent};
 use ot_core::chatmsg::{ChatEvent, ChatMessage, Segment};
@@ -28,6 +28,10 @@ const LINE_H: f32 = 32.0;
 const EMOTE_H: f32 = 30.0;
 /// bolli types.ts KEPT
 const KEPT: usize = 150;
+// Backpressure applies only to the chat producer. Keep moderation and
+// messages in order without letting a burst monopolize the UI thread.
+const UPDATES_PER_TICK: usize = 32;
+const QUEUED_UPDATES: usize = 4 * UPDATES_PER_TICK;
 const MAX_AVATARS: usize = 2000;
 const MAX_AVATAR_PENDING: usize = 500;
 
@@ -230,7 +234,7 @@ impl AvatarAsker {
         }
     }
 
-    fn tick(&mut self, tw: &ot_core::twitch::Twitch, tx: &Sender<Up>) {
+    fn tick(&mut self, tw: &ot_core::twitch::Twitch, tx: &SyncSender<Up>) {
         if self.pending.is_empty() || !self.want.load(Relaxed) || self.last.elapsed().as_millis() < 1000 {
             return;
         }
@@ -306,11 +310,31 @@ fn with_emoji(t: &str, out: &mut Vec<Part>) {
     }
 }
 
+struct ChatAssets {
+    emotes: HashMap<String, ot_core::emotes::Emote>,
+    badges: HashMap<String, String>,
+    own: Option<HashSet<String>>,
+}
+
+/// The previous channel can still have a request in flight. Stop it between
+/// stages so it cannot launch another round of downloads after a channel hop.
+fn chat_assets(tw: &ot_core::twitch::Twitch, login: &str, stop: &AtomicBool) -> Option<ChatAssets> {
+    if stop.load(Relaxed) { return None; }
+    let id = ot_core::emotes::channel_id(tw, login);
+    if stop.load(Relaxed) { return None; }
+    let emotes = id.map(|id| ot_core::emotes::load(tw, &id)).unwrap_or_default();
+    if stop.load(Relaxed) { return None; }
+    let badges = ot_core::emotes::badges(tw, login);
+    if stop.load(Relaxed) { return None; }
+    let own = ot_core::emotes::own_emotes(tw, login).ok();
+    (!stop.load(Relaxed)).then_some(ChatAssets { emotes, badges, own })
+}
+
 impl ChatPanel {
     /// `account`: (the viewer's login, token) to post as them; read only (a guest) without it.
     pub fn start(login: &str, account: Option<(String, String)>, notices: bool) -> ChatPanel {
         let stop = Arc::new(AtomicBool::new(false));
-        let (tx, rx) = channel();
+        let (tx, rx) = sync_channel(QUEUED_UPDATES);
         let (out, out_rx) = channel::<String>();
         let (st, ch) = (stop.clone(), login.to_string());
         let want = Arc::new(AtomicBool::new(false));
@@ -320,13 +344,7 @@ impl ChatPanel {
             .name("ot-chat".into())
             .spawn(move || {
                 let tw = ot_core::twitch::Twitch::new(Default::default(), None);
-                let emotes = ot_core::emotes::channel_id(&tw, &ch).map(|id| ot_core::emotes::load(&tw, &id)).unwrap_or_default();
-                let badges = ot_core::emotes::badges(&tw, &ch);
-                // The channel's own emotes tell its emotes from other channels' (bolli emotes.ts OWN_QUERY).
-                let own = ot_core::emotes::own_emotes(&tw, &ch).map_err(|e| crate::log(&format!("chat: own emotes: {e:#}"))).ok();
-                if st.load(Relaxed) {
-                    return;
-                }
+                let Some(ChatAssets { emotes, badges, own }) = chat_assets(&tw, &ch, &st) else { return };
                 crate::log(&format!("chat: #{ch}, {} third-party emotes, {} badges, {} own emotes", emotes.len(), badges.len(), own.as_ref().map_or(0, |o| o.len())));
                 // Posting needs the chat:edit scope (a sign-in from before it was asked for has not got it).
                 let account = account.filter(|(_, token)| {
@@ -335,7 +353,7 @@ impl ChatPanel {
                     ot_core::auth::scopes(&tw).map(|s| s.iter().any(|x| x == "chat:edit")).unwrap_or(false)
                 });
                 let me = account.as_ref().map(|a| a.0.clone()).unwrap_or_default();
-                let _ = tx.send(Up::CanSend(account.is_some()));
+                if st.load(Relaxed) || tx.send(Up::CanSend(account.is_some())).is_err() { return; }
                 let mut client = ChatClient::new(&ch, account);
                 // Lines wait until the channel is joined (Twitch drops a PRIVMSG sent before the JOIN is done).
                 let mut joined = false;
@@ -414,7 +432,7 @@ impl ChatPanel {
     /// every TICK_MS what is due at the video's position goes to the panel, pages asked ahead, a seek starts over.
     pub fn start_replay(video_id: &str, login: &str) -> ChatPanel {
         let stop = Arc::new(AtomicBool::new(false));
-        let (tx, rx) = channel();
+        let (tx, rx) = sync_channel(QUEUED_UPDATES);
         let (out, _out_rx) = channel::<String>();
         let pos = Arc::new(AtomicU64::new(0));
         let playing = Arc::new(AtomicBool::new(false));
@@ -426,9 +444,7 @@ impl ChatPanel {
             .spawn(move || {
                 use ot_core::vodchat::{self, ChatReplay};
                 let tw = ot_core::twitch::Twitch::new(Default::default(), None);
-                let emotes = ot_core::emotes::channel_id(&tw, &ch).map(|id| ot_core::emotes::load(&tw, &id)).unwrap_or_default();
-                let badges = ot_core::emotes::badges(&tw, &ch);
-                let own = ot_core::emotes::own_emotes(&tw, &ch).ok();
+                let Some(ChatAssets { emotes, badges, own }) = chat_assets(&tw, &ch, &st) else { return };
                 let t0 = std::time::Instant::now();
                 let mut r = ChatReplay::new(false);
                 r.open(false);
@@ -491,7 +507,8 @@ impl ChatPanel {
 
     /// Takes what came in (a few hundred at most: the oldest are skipped as Twitch's app does when too many come).
     pub fn tick(&mut self) {
-        while let Ok(up) = self.rx.try_recv() {
+        for _ in 0..UPDATES_PER_TICK {
+            let Ok(up) = self.rx.try_recv() else { break };
             self.static_view = false;
             match up {
                 Up::Line(l) => self.push(l),
@@ -1114,6 +1131,30 @@ impl ChatPanel {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn chat_bursts_have_a_fixed_tick_budget_and_ordered_moderation() {
+        let (tx, rx) = sync_channel(QUEUED_UPDATES);
+        let (out, _) = channel();
+        let mut panel = ChatPanel::new(Arc::new(AtomicBool::new(false)), rx, out, "burst");
+        for i in 0..QUEUED_UPDATES {
+            let mut l = Line::system("hello");
+            l.id = i.to_string();
+            assert!(tx.try_send(Up::Line(l)).is_ok());
+        }
+        assert!(matches!(tx.try_send(Up::Clear(None)), Err(std::sync::mpsc::TrySendError::Full(_))));
+        panel.tick();
+        assert_eq!(panel.shown.len(), UPDATES_PER_TICK);
+        assert!(tx.try_send(Up::Clear(None)).is_ok());
+        assert!(tx.try_send(Up::Line(Line::system("new"))).is_ok());
+        for _ in 0..QUEUED_UPDATES / UPDATES_PER_TICK {
+            panel.tick();
+        }
+        assert_eq!(panel.shown.len(), 1);
+        assert_eq!(panel.seq, QUEUED_UPDATES + 1);
+        drop(panel);
+        assert!(tx.send(Up::Clear(None)).is_err());
+    }
 
     #[test]
     fn moderation_avatar_updates_and_timed_styles_invalidate_static_chat() {
