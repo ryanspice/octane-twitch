@@ -60,7 +60,7 @@ pub struct HomeData {
 
 pub enum Msg {
     /// The newest release, or why it could not be had.
-    Update(Result<ot_core::update::Release, String>),
+    Update(Result<Option<ot_core::update::Release>, String>),
     Home(u64, Result<HomeData, bool>),
     /// Immediately usable rows while optional game recommendations are still loading.
     HomeBase(u64, HomeData),

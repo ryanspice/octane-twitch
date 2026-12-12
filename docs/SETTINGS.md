@@ -40,7 +40,7 @@ app folder (`crates/ot-core/src/prefs.rs`). Unknown or missing keys fall back to
 | Favorites Previews | On, Off | Off | On: in Favorites' Latest Broadcasts, a past broadcast plays in its tile, with sound, once focus rests on it; OK takes it full screen as it is. Off: pictures only. |
 | Gift and Raid Notices | On, Off | On | Chat also shows gift subs and raids. |
 | Channel Points Bonus | On, Off | **Off** | When signed in, claims the bonus Twitch offers while you watch a live stream. Off by default because it acts on your account (bolli turns it on). |
-| Updates | — | — | OK looks for a newer release on GitHub. On a TV with the Homebrew Channel, OK on a newer version asks first, then downloads it, checks its SHA-256 and installs it; the app closes while it installs and is opened again from the TV's apps. Without the Homebrew Channel it only says a newer version is out. The app also looks once a day at start and shows a short notice. |
+| Updates | — | — | OK checks this fork's GitHub releases. Until a release manifest is available, install a local IPK. The Homebrew Channel asks for confirmation before downloading, verifying and installing a newer package. Reopen Octane from the TV's apps after installation. TVs without the Homebrew Channel still receive update notices. |
 | Version | — | — | The installed version. OK shows what's new in it (also shown once after an update). |
 
 ## Live Chat page

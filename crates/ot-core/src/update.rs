@@ -9,8 +9,8 @@ use serde::{Deserialize, Serialize};
 use std::path::Path;
 
 /// The newest release's manifest: GitHub redirects `latest` to the newest non-draft, non-prerelease release.
-pub const MANIFEST_URL: &str =
-    "https://github.com/andreswhr/octane-twitch/releases/latest/download/io.github.andreswhr.octane.twitch.manifest.json";
+pub const MANIFEST_URL: &str = concat!(env!("CARGO_PKG_REPOSITORY"),
+    "/releases/latest/download/io.github.andreswhr.octane.twitch.manifest.json");
 
 /// Where the app keeps [`State`] (`data/update.json`).
 pub const STATE_FILE: &str = "update.json";
@@ -114,10 +114,27 @@ pub fn notes_due(state: Option<&State>, had_prefs: bool, current: &str, notes: &
     }
 }
 
-/// Fetches and reads the newest release's manifest.
-pub fn fetch_latest(agent: &crate::http::Agent, url: &str, app_id: &str, loopback: bool) -> anyhow::Result<Release> {
-    let body = crate::http::get_text(agent, url)?;
-    parse_manifest(&body, app_id, loopback)
+/// The fork shares an app ID with upstream. A matching ID alone cannot
+/// tell us whether an install would replace the fork with a different build.
+fn channel_release(body: &str, app_id: &str) -> anyhow::Result<Release> {
+    let release = parse_manifest(body, app_id, false)?;
+    let version = &release.version;
+    let expected = format!("{}/releases/download/v{version}/{app_id}_{version}_arm.ipk", env!("CARGO_PKG_REPOSITORY"));
+    anyhow::ensure!(release.ipk_url == expected, "unexpected release channel or package");
+    Ok(release)
+}
+
+/// A fork without a published manifest yet has no downloadable release.
+pub fn fetch_latest(agent: &crate::http::Agent, url: &str, app_id: &str, loopback: bool) -> anyhow::Result<Option<Release>> {
+    if loopback && url.starts_with("http://127.0.0.1:") {
+        return parse_manifest(&crate::http::get_text(agent, url)?, app_id, true).map(Some);
+    }
+    anyhow::ensure!(url == MANIFEST_URL, "unexpected update source");
+    match crate::http::get_text(agent, url) {
+        Ok(body) => channel_release(&body, app_id).map(Some),
+        Err(e) if crate::http::status(&e) == Some(404) => Ok(None),
+        Err(e) => Err(e),
+    }
 }
 
 #[cfg(test)]
@@ -130,6 +147,19 @@ mod tests {
         format!(
             r#"{{"id":"{ID}","version":"{version}","type":"native","ipkUrl":"https://github.com/x/y/releases/download/v{version}/a.ipk","ipkHash":{{"sha256":"{hash}"}}}}"#
         )
+    }
+
+    #[test]
+    fn fork_channel_accepts_only_the_matching_release_package() {
+        let repo = env!("CARGO_PKG_REPOSITORY");
+        assert!(MANIFEST_URL.starts_with(&format!("{repo}/releases/latest/download/")));
+        let body = manifest("0.5.0", &"b".repeat(64))
+            .replace("https://github.com/x/y", repo).replace("a.ipk", &format!("{ID}_0.5.0_arm.ipk"));
+        assert!(channel_release(&body, ID).is_ok());
+        for other in [body.replace(repo, "https://github.com/other/octane-twitch"),
+                      body.replace("/v0.5.0/", "/v0.4.2/"), body.replace("_arm.ipk", "_arm-debug.ipk")] {
+            assert!(channel_release(&other, ID).is_err());
+        }
     }
 
     #[test]

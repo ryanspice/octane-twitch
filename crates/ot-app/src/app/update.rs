@@ -27,6 +27,7 @@ pub(super) struct Upd {
     error: bool,
     /// A check answered (Up to date is said only then).
     checked: bool,
+    no_manifest: bool,
     /// The day of a daily look under way (kept in the state only once it answers).
     day: u64,
     /// The Homebrew Channel's service answered (None: not asked yet, or no answer yet).
@@ -127,17 +128,24 @@ impl App {
         }
     }
 
-    pub(super) fn on_update(&mut self, r: Result<Release, String>) {
+    pub(super) fn on_update(&mut self, r: Result<Option<Release>, String>) {
         self.upd.checking = false;
+        self.upd.latest = None;
+        self.upd.checked = false;
+        self.upd.no_manifest = false;
         let quiet = std::mem::take(&mut self.upd.quiet);
         match r {
             Ok(rel) => {
-                crate::log(&format!("update: latest {}", rel.version));
-                self.upd.checked = true;
                 if quiet {
                     self.upd.state.checked_day = self.upd.day;
                     let _ = self.upd.state.save(&self.data_dir);
                 }
+                let Some(rel) = rel else {
+                    self.upd.no_manifest = true;
+                    return;
+                };
+                crate::log(&format!("update: latest {}", rel.version));
+                self.upd.checked = true;
                 let newer = upd::is_newer(&rel.version, VERSION);
                 if newer && quiet {
                     self.toast(&trf("Version {0} is available: see Settings › Updates.", &[&rel.version]));
@@ -241,7 +249,7 @@ impl App {
                 let v = rel.version.clone();
                 self.show_prompt(
                     &trf("Update to version {0}?", &[&v]),
-                    tr("Installing the original Octane release replaces this fork. Reopen Octane from your TV's apps when installation finishes."),
+                    tr("Install this fork's update? Reopen Octane from your TV's apps when installation finishes."),
                     vec![(tr("Not now").into(), Act::ToSettings), (tr("Update").into(), Act::Update)],
                 );
                 self.prompt.no_art = true;
@@ -292,6 +300,8 @@ impl App {
             (trf("{0} available", &[&rel.version]), line)
         } else if u.error {
             (String::new(), tr("GitHub could not be reached. OK tries again.").into())
+        } else if u.no_manifest {
+            (tr("No release available").into(), tr("No update package is available from this fork. OK checks again.").into())
         } else if u.checked {
             (tr("Up to date").into(), tr("This is the newest version. OK looks again.").into())
         } else {

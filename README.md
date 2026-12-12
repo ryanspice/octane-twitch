@@ -74,8 +74,9 @@ only establishes its starting point. Two more polls have to show clean video wit
 before Octane can use it. The check runs in parallel with normal playback and stops when live video returns.
 
 When every feed carries ads, Octane holds the last clean frame where possible and checks for a new channel
-thumbnail every five seconds. After four seconds of waiting, it also checks for a playable recording of
-the current broadcast. If available, **Delayed replay** shows recent footage at up to 720p. You may see
+thumbnail every five seconds. If the clean feeds stop advancing, it checks for a recording while the
+last buffered frames play. **Delayed replay** can show the current broadcast at up to 1080p. If the HD
+playlist fails its initial check, Octane tries an available rendition at 720p or below. You may see
 something twice or see chat reactions ahead of the video. Chat stays live. Octane keeps checking the live
 feeds and switches back automatically when clean video returns.
 
@@ -100,9 +101,10 @@ It was tested on a rooted TV with the Homebrew Channel. Developer Mode should wo
 To keep the fork's features, install the newer fork `.ipk` over the existing app. Local builds can be ahead
 of [published fork releases](https://github.com/ryanspice/octane-twitch/releases).
 
-**Settings › Updates** still checks the [original Octane releases](https://github.com/andreswhr/octane-twitch/releases).
-It offers only versions newer than the installed version. Confirming an installation through the Homebrew
-Channel replaces the fork because both builds use the same webOS app ID.
+**Settings › Updates** checks [this fork's releases](https://github.com/ryanspice/octane-twitch/releases).
+Only a newer release with a matching package address can be installed. Until a manifest is published,
+use the local IPK. Installing an original Octane IPK manually replaces this fork because both builds
+use the same webOS app ID.
 
 ## I want to see what it looks like!
 
@@ -152,6 +154,11 @@ sh tools/build-tv.sh
 cargo test -p ot-core
 cargo test -p ot-app
 ```
+
+For the smaller release download, install `zopfli==0.4.3` with pip and run
+`OT_COMPACT_IPK=1 sh tools/build-tv.sh`. The extra compression runs on the build machine.
+Both packages use the same gzip format on webOS. The bundled Inter font contains the default
+face and all glyphs. To reproduce it from the original variable font, see `tools/compact-inter.py`.
 
 `tools/build-tv.sh` builds `out/octane-twitch-arm`, `out/otctl-arm`, and the `.ipk` package in `out/ipk/`. `CARGO_TARGET_DIR` is optional; on Windows, setting it to an ASCII-only path helps if the user directory contains accented or non-ASCII characters. On Windows the desktop `ot-app` test binary links against `opengl32.lib`, so run its tests with `RUSTFLAGS='-C link-arg=opengl32.lib'`.
 

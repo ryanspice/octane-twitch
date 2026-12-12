@@ -6,6 +6,11 @@ Each release's ipk is attached to its GitHub Release. Versions follow [Semantic 
 
 ## [0.4.2]
 
+- Octane favors a clean HD feed over a preview and sticks with it when other feeds offer the same quality.
+  It tracks actual playback time before restoring high quality after a missed break. A codec change can
+  now end a delayed replay, and a backup with a skewed clock cannot replay recently shown segments.
+- The package uses Inter's default face with the full glyph set. Chat reuses text widths, emote addresses
+  and image buffers, and the text cache skips scans until a texture can expire.
 - If webOS loses a load reply when replay ends, Octane retries once live video is advancing again.
   Switching from 1440p to 1080p during a break now keeps the confirmed guest feed and its position.
 - A failed preview can no longer interrupt opening the same recording or hide its Watch Live option.
@@ -14,10 +19,11 @@ Each release's ipk is attached to its GitHub Release. Versions follow [Semantic 
   cached playlist can no longer interrupt delayed replay. If a returning backup stalls, replay can start
   again. Playback diagnostics now distinguish recording availability, network and decoder failures.
 - During a break with no clean feed, Octane can play a short rolling window from the current broadcast's
-  recording at up to 720p. A delayed replay label distinguishes it from live chat. Live polling continues,
+  recording at up to 1080p. Recording lookup can begin as the last live frames play. An unusable HD
+  playlist falls back to 720p or below at startup. A label distinguishes replay from live chat. Live polling continues,
   and a missing or stalled recording leaves the preview available.
 - Opening a channel directly now uses the saved quality from the first playlist, including Auto (max).
-- Settings warns before an update from the original Octane project replaces this fork.
+- Settings checks the fork's own release channel and verifies the package address before offering an update.
 - When the image cache exceeds its budget, it waits until an image can expire before scanning again.
 - Playback uses fewer UI redraws when live video fills the screen and chat and controls are hidden.
   Static glass backgrounds stop recomputing their blur when background animation is off.
