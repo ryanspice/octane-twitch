@@ -114,8 +114,9 @@ fn key_of(ev: &SdlEvent) -> Option<app::Key> {
         (261, _) | (_, 0x4000_0105) => app::Key::PlayPause,
         (451, _) | (286, _) | (_, 0x4000_011E) => app::Key::FastForward,
         (452, _) | (285, _) | (_, 0x4000_011D) => app::Key::Rewind,
-        (75, _) | (427, _) | (_, 0x4000_004B) | (_, 427) => app::Key::ChannelUp,
-        (78, _) | (428, _) | (_, 0x4000_004E) | (_, 428) => app::Key::ChannelDown,
+        // On the C3 webOS delivers CH+/CH- with a zero keysym.
+        (75 | 427 | 480, _) | (_, 0x4000_004B | 427) => app::Key::ChannelUp,
+        (78 | 428 | 481, _) | (_, 0x4000_004E | 428) => app::Key::ChannelDown,
         _ => return None,
     })
 }
@@ -695,6 +696,24 @@ mod host_imports {
 #[cfg(test)]
 mod tests {
     use super::{pick_surface, splash_ready, Duration};
+
+    #[test]
+    fn c3_channel_buttons_and_legacy_page_keys_keep_their_direction() {
+        use super::{app::Key, key_of, SdlEvent};
+        let key = |sc: u32, sym: u32| {
+            let mut ev = SdlEvent([0; 56]);
+            ev.0[20..24].copy_from_slice(&sc.to_ne_bytes());
+            ev.0[24..28].copy_from_slice(&sym.to_ne_bytes());
+            key_of(&ev)
+        };
+        for (up, down) in [(480, 481), (75, 78), (427, 428)] {
+            assert_eq!(key(up, 0), Some(Key::ChannelUp));
+            assert_eq!(key(down, 0), Some(Key::ChannelDown));
+        }
+        assert_eq!(key(0, 427), Some(Key::ChannelUp));
+        assert_eq!(key(0, 0x4000_004E), Some(Key::ChannelDown));
+        assert_eq!(key(482, 0), Some(Key::Back));
+    }
 
     /// The surface asked for: native up to 3840x2160, 1080p below that, never a zero size.
     #[test]

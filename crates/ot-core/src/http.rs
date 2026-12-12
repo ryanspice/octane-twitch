@@ -141,9 +141,56 @@ pub fn get_hls(a: &Agent, url: &str) -> anyhow::Result<String> {
     get_text(a, url)
 }
 
+/// Growing recordings can be hours long. A 304 saves both the transfer and
+/// the scan of the EVENT playlist. Only send bounded, quoted entity tags.
+pub(crate) fn recording_hls(a: &Agent, url: &str, previous: Option<&str>) -> anyhow::Result<Option<(String, Option<String>)>> {
+    let mut req = a.get(url);
+    if let Some(tag) = previous {
+        req = req.set("If-None-Match", tag);
+    }
+    let r = req.call().map_err(sanitize_error)?;
+    if r.status() == 304 {
+        anyhow::ensure!(previous.is_some(), "unexpected recording 304");
+        return Ok(None);
+    }
+    anyhow::ensure!(r.status() == 200, "unexpected recording status {}", r.status());
+    let tag = r.header("ETag").filter(|s| {
+        let tag = s.strip_prefix("W/").unwrap_or(s);
+        (2..=256).contains(&tag.len()) && tag.starts_with('"') && tag.ends_with('"')
+            && tag[1..tag.len()-1].bytes().all(|b| b.is_ascii_graphic() && b != b'"')
+    }).map(str::to_owned);
+    Ok(Some((capped_text(r, MAX_TEXT_BYTES)?, tag)))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn recording_revalidates_without_downloading_an_unchanged_body() {
+        use std::io::{BufRead, BufReader, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/event", listener.local_addr().unwrap());
+        let server = std::thread::spawn(move || {
+            for (i, response) in [
+                "200 OK\r\nETag: W/\"one\"\r\nContent-Length: 3\r\n\r\nabc",
+                "304 Not Modified\r\n\r\n",
+                "200 OK\r\nETag: *\r\nContent-Length: 3\r\n\r\ndef",
+            ].into_iter().enumerate() {
+                let (mut stream, _) = listener.accept().unwrap();
+                let sent = BufReader::new(&stream).lines().map(Result::unwrap)
+                    .take_while(|l| !l.is_empty()).filter(|l| l.eq_ignore_ascii_case("if-none-match: W/\"one\"")).count() == 1;
+                assert_eq!(sent, i == 1);
+                write!(stream, "HTTP/1.0 {response}").unwrap();
+            }
+        });
+        let a = agent_fast("test");
+        let (body, tag) = recording_hls(&a, &url, None).unwrap().unwrap();
+        assert_eq!(body, "abc");
+        assert!(recording_hls(&a, &url, tag.as_deref()).unwrap().is_none());
+        assert_eq!(recording_hls(&a, &url, None).unwrap(), Some(("def".into(), None)));
+        server.join().unwrap();
+    }
 
     #[test]
     fn strip_query_removes_signed_params() {

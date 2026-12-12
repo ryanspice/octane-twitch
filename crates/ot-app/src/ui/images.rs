@@ -91,6 +91,7 @@ struct Decoded {
     h: u32,
     palette: Palette,
     anim: Option<Anim>,
+    _reservation: Option<PixelReservation>,
 }
 
 struct ImageJob {
@@ -101,6 +102,46 @@ struct ImageJob {
 struct JobQueue {
     queue: VecDeque<ImageJob>,
     closed: bool,
+    reserved: usize,
+}
+
+// A full result channel also leaves one decoded picture per blocked sender.
+// Reserve *before* expanding the source, and release on upload or discard.
+// This covers RGBA output only, separate from decoder scratch and GPU memory.
+const OUTPUT_BYTES: usize = 16 * 1024 * 1024;
+// Separate waiters so uploading a picture never wakes idle downloaders.
+type Jobs = Arc<(Mutex<JobQueue>, Condvar, Condvar)>;
+
+struct PixelReservation {
+    jobs: Jobs,
+    bytes: usize,
+}
+
+impl PixelReservation {
+    fn acquire(jobs: &Jobs, bytes: usize) -> Option<Self> {
+        if bytes > OUTPUT_BYTES { return None; }
+        let (lock, _, wake) = &**jobs;
+        let mut q = lock.lock().unwrap_or_else(|e| e.into_inner());
+        while !q.closed && q.reserved > OUTPUT_BYTES - bytes {
+            q = wake.wait(q).unwrap_or_else(|e| e.into_inner());
+        }
+        if q.closed { return None; }
+        q.reserved += bytes;
+        Some(Self { jobs: jobs.clone(), bytes })
+    }
+
+    fn shrink(&mut self, bytes: usize) {
+        if self.bytes == bytes { return; }
+        let (lock, _, wake) = &*self.jobs;
+        let mut q = lock.lock().unwrap_or_else(|e| e.into_inner());
+        q.reserved -= self.bytes - bytes;
+        self.bytes = bytes;
+        wake.notify_all();
+    }
+}
+
+impl Drop for PixelReservation {
+    fn drop(&mut self) { self.shrink(0); }
 }
 
 pub struct Images {
@@ -111,7 +152,7 @@ pub struct Images {
     next_animation: Option<Instant>,
     next_job: u64,
     pub(crate) revision: u64,
-    jobs: Arc<(Mutex<JobQueue>, Condvar)>,
+    jobs: Jobs,
     done: Receiver<(ImageJob, Option<Decoded>)>,
     _tx: SyncSender<(ImageJob, Option<Decoded>)>,
     t0: Instant,
@@ -206,7 +247,7 @@ fn animation_sheet(mut iter: impl Iterator<Item = image::Frame>) -> Option<Decod
             sheet[d..d + src.len()].copy_from_slice(src);
         }
     }
-    Some(Decoded { px: sheet, w: sw, h: sh, palette, anim: Some(Anim { cols, fw, fh, ends }) })
+    Some(Decoded { px: sheet, w: sw, h: sh, palette, anim: Some(Anim { cols, fw, fh, ends }), _reservation: None })
 }
 
 fn decode_budget(w: u32, h: u32, animated: bool) -> Option<bool> {
@@ -216,28 +257,35 @@ fn decode_budget(w: u32, h: u32, animated: bool) -> Option<bool> {
     Some(pixels > if animated { 256 * 1024 } else { 1024 * 1024 })
 }
 
-fn decode(b: &[u8]) -> Option<Decoded> {
+fn decode(b: &[u8], jobs: &Jobs) -> Option<Decoded> {
     let animated = is_animated(b);
     let (w, h) = header_dimensions(b)?;
     let large = decode_budget(w, h, animated)?;
-    let _permit = large.then(|| LARGE_DECODE.lock().unwrap_or_else(|e| e.into_inner()));
-    if animated {
-        if let Some(d) = decode_anim(b) { return Some(d); }
-    }
-    let im = image::load_from_memory(b).ok()?;
     let cap = DECODE_MAX_W.load(std::sync::atomic::Ordering::Relaxed);
+    let pixels = if animated { SHEET_PIXELS } else { w.min(cap) * h.min(cap) };
+    let mut reservation = PixelReservation::acquire(jobs, pixels as usize * 4)?;
+    let _permit = large.then(|| LARGE_DECODE.lock().unwrap_or_else(|e| e.into_inner()));
+    let mut d = if animated { decode_anim(b) } else { None }.or_else(|| decode_still(b, cap))?;
+    if d.px.len() > reservation.bytes { return None; }
+    reservation.shrink(d.px.len());
+    d._reservation = Some(reservation);
+    Some(d)
+}
+
+fn decode_still(b: &[u8], cap: u32) -> Option<Decoded> {
+    let im = image::load_from_memory(b).ok()?;
     let im = if im.width().max(im.height()) > cap { im.thumbnail(cap, cap) } else { im };
     let rgba = im.into_rgba8();
     let (w, h) = rgba.dimensions();
     let raw = rgba.into_raw();
     let stride = (w / 96).max(2);
     let palette = Palette::from_rgba(&raw, w, h, stride);
-    Some(Decoded { px: raw, w, h, palette, anim: None })
+    Some(Decoded { px: raw, w, h, palette, anim: None, _reservation: None })
 }
 
 impl Images {
     pub fn new(workers: usize) -> Images {
-        let jobs = Arc::new((Mutex::new(JobQueue { queue: VecDeque::new(), closed: false }), Condvar::new()));
+        let jobs = Arc::new((Mutex::new(JobQueue { queue: VecDeque::new(), closed: false, reserved: 0 }), Condvar::new(), Condvar::new()));
         // The UI stops pumping while backgrounded. Block producers outside
         // the jobs lock and let receiver teardown release any blocked sends.
         let (tx, done) = sync_channel(4);
@@ -247,7 +295,7 @@ impl Images {
             let pool = pool.clone();
             let _ = std::thread::Builder::new().name(format!("ot-img{i}")).spawn(move || {
                 let agent = pool.get_or_init(|| ot_core::http::agent("Mozilla/5.0 (Web0S; Linux/SmartTV)"));
-                let (lock, cvar) = &*jobs;
+                let (lock, cvar, _) = &*jobs;
                 loop {
                     let job = {
                         let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -261,7 +309,7 @@ impl Images {
                         g.queue.pop_back()
                     };
                     let Some(job) = job else { continue };
-                    let px = ot_core::http::get_bytes(agent, &job.url).ok().and_then(|b| decode(&b));
+                    let px = ot_core::http::get_bytes(agent, &job.url).ok().and_then(|b| decode(&b, &jobs));
                     if tx.send((job, px)).is_err() {
                         return;
                     }
@@ -309,7 +357,7 @@ impl Images {
             _ => false,
         };
         if due {
-            let (lock, cvar) = &*self.jobs;
+            let (lock, cvar, _) = &*self.jobs;
             let mut jobs = lock.lock().unwrap_or_else(|e| e.into_inner());
             // Don't mark an unqueued picture as Loading. Visible items can
             // try again on the next frame and existing previews stay valid.
@@ -502,9 +550,10 @@ impl Images {
 
 impl Drop for Images {
     fn drop(&mut self) {
-        let (lock, cvar) = &*self.jobs;
+        let (lock, cvar, pixels) = &*self.jobs;
         lock.lock().unwrap_or_else(|e| e.into_inner()).closed = true;
         cvar.notify_all();
+        pixels.notify_all();
     }
 }
 
@@ -546,7 +595,37 @@ mod tests {
         assert_eq!(decode_budget(4096, 4096, false), None);
         assert_eq!(decode_budget(u32::MAX, u32::MAX, true), None);
         assert_eq!(decode_budget(0, 12, false), None);
-        assert!(decode(b"not an image").is_none());
+        assert!(decode(b"not an image", &Images::new(0).jobs).is_none());
+    }
+
+    #[test]
+    fn output_budget_covers_workers_and_queue_and_unblocks_on_shutdown() {
+        let img = Images::new(0);
+        let jobs = img.jobs.clone();
+        let mut full = PixelReservation::acquire(&jobs, OUTPUT_BYTES).unwrap();
+        assert!(PixelReservation::acquire(&jobs, OUTPUT_BYTES + 1).is_none());
+        let reserve = |jobs: Jobs| std::thread::spawn(move || PixelReservation::acquire(&jobs, 4));
+        let waiting = reserve(jobs.clone());
+        full.shrink(OUTPUT_BYTES - 4);
+        let small = waiting.join().unwrap().unwrap();
+        assert_eq!(jobs.0.lock().unwrap().reserved, OUTPUT_BYTES);
+        let waiting = reserve(jobs.clone());
+        drop(img);
+        assert!(waiting.join().unwrap().is_none());
+        drop((small, full));
+        assert_eq!(jobs.0.lock().unwrap().reserved, 0);
+    }
+
+    #[test]
+    fn forgotten_decoded_image_returns_its_budget_without_an_upload() {
+        let mut img = Images::new(0);
+        let mut png = std::io::Cursor::new(Vec::new());
+        image::RgbaImage::new(32, 16).write_to(&mut png, image::ImageFormat::Png).unwrap();
+        let result = decode(png.get_ref(), &img.jobs).unwrap();
+        assert_eq!(img.jobs.0.lock().unwrap().reserved, 32 * 16 * 4);
+        img._tx.send((ImageJob { url: "gone".into(), id: 1 }, Some(result))).unwrap();
+        img.pump(1);
+        assert_eq!(img.jobs.0.lock().unwrap().reserved, 0);
     }
 
     #[test]

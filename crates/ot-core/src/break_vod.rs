@@ -10,6 +10,7 @@ pub(crate) struct Recording {
     uri: String,
     lower: Option<String>,
     created_ms: u64,
+    etag: Option<String>,
 }
 
 pub(crate) struct Window {
@@ -77,23 +78,36 @@ impl Recording {
         let lower = if best.height > 720 {
             variants.find(|v| v.height <= 720).map(|v| v.uri)
         } else { None };
-        Some(Self { uri: best.uri, lower, created_ms })
+        Some(Self { uri: best.uri, lower, created_ms, etag: None })
     }
 
     pub fn poll(&mut self, tw: &Twitch, previous: Option<u64>) -> anyhow::Result<Option<Poll>> {
         let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_millis() as u64;
-        self.poll_with(&tw.cfg, now, previous, |url| http::get_hls(tw.fast_agent(), url))
+        self.poll_with(&tw.cfg, now, previous, |url, tag| http::recording_hls(tw.fast_agent(), url, tag))
     }
 
     fn poll_with(&mut self, cfg: &crate::config::Config, now: u64, previous: Option<u64>,
-                 mut fetch: impl FnMut(&str) -> anyhow::Result<String>) -> anyhow::Result<Option<Poll>> {
-        let first = fetch(&self.uri).map(|body| self.window(cfg, &body, now, previous));
+                 mut fetch: impl FnMut(&str, Option<&str>) -> anyhow::Result<Option<(String, Option<String>)>>) -> anyhow::Result<Option<Poll>> {
+        let mut read = |r: &mut Self| {
+            // Revalidate only the last accepted edge. After a 304, error or
+            // rollback force a full read so a bad validator cannot pin video.
+            let tag = r.etag.take().filter(|_| previous.is_some());
+            let Some((body, next)) = fetch(&r.uri, tag.as_deref())? else {
+                return Ok(tag.map(|_| Poll::Unchanged));
+            };
+            let poll = r.window(cfg, &body, now, previous);
+            if matches!(poll, Some(Poll::Advanced(_))) {
+                r.etag = next;
+            }
+            Ok(poll)
+        };
+        let first = read(self);
         // Keep the proven 720p path if the HD playlist is unusable. Once
         // video starts, switching clocks or init maps in place is unsafe.
         if let Some(lower) = self.lower.take() {
             if !matches!(first, Ok(Some(_))) {
                 self.uri = lower;
-                return fetch(&self.uri).map(|body| self.window(cfg, &body, now, previous));
+                return read(self);
             }
         }
         first
@@ -190,7 +204,28 @@ mod tests {
     }
 
     fn recording() -> Recording {
-        Recording { uri: "https://cdn.test/v/index.m3u8".into(), lower: None, created_ms: 100_000 }
+        Recording { uri: "https://cdn.test/v/index.m3u8".into(), lower: None, created_ms: 100_000, etag: None }
+    }
+
+    #[test]
+    fn a_cached_recording_is_rechecked_and_unusable_tails_never_seed_a_validator() {
+        let mut r = recording();
+        let cfg = Default::default();
+        let first = r.poll_with(&cfg, 180_000, None, |_, tag| {
+            assert!(tag.is_none());
+            Ok(Some((RAW.into(), Some("\"a\"".into()))))
+        }).unwrap();
+        assert!(matches!(first, Some(Poll::Advanced(_))));
+        let cached = r.poll_with(&cfg, 181_000, Some(4), |_, tag| {
+            assert_eq!(tag, Some("\"a\""));
+            Ok(None)
+        }).unwrap();
+        assert!(matches!(cached, Some(Poll::Unchanged)));
+        let bad = r.poll_with(&cfg, 182_000, Some(4), |_, tag| {
+            assert!(tag.is_none());
+            Ok(Some((format!("{RAW}#EXT-X-CUE-OUT:30\n#EXTINF:10,live\n5.m4s"), Some("\"b\"".into()))))
+        }).unwrap();
+        assert!(bad.is_none() && r.etag.is_none());
     }
 
     #[test]
@@ -217,16 +252,17 @@ mod tests {
         let cfg = Default::default();
         assert!(r.uri.ends_with("/hd.m3u8"));
         let mut tries = 0;
-        let result = r.poll_with(&cfg, 180_000, None, |url| {
+        let result = r.poll_with(&cfg, 180_000, None, |url, tag| {
+            assert!(tag.is_none());
             tries += 1;
             if url.ends_with("/hd.m3u8") { anyhow::bail!("expired variant"); }
-            Ok(RAW.into())
+            Ok(Some((RAW.into(), None)))
         }).unwrap();
         assert!(result.is_some() && r.uri.ends_with("/prior.m3u8"));
         assert_eq!(tries, 2);
         let mut hd = select(1080).unwrap();
-        assert!(hd.poll_with(&cfg, 180_000, None, |_| Ok(RAW.into())).unwrap().is_some());
-        assert!(hd.poll_with(&cfg, 180_000, Some(4), |_| anyhow::bail!("temporary")).is_err());
+        assert!(hd.poll_with(&cfg, 180_000, None, |_, _| Ok(Some((RAW.into(), None)))).unwrap().is_some());
+        assert!(hd.poll_with(&cfg, 180_000, Some(4), |_, _| anyhow::bail!("temporary")).is_err());
         assert!(hd.uri.ends_with("/hd.m3u8") && hd.lower.is_none());
     }
 

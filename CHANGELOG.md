@@ -4,6 +4,16 @@ Each release's ipk is attached to its GitHub Release. Versions follow [Semantic 
 
 ## [Unreleased]
 
+## [0.4.5]
+
+- Channel Up and Down now recognize the remote codes seen on the LG C3.
+- During a break, a recording server that supports ETags can confirm an unchanged
+  playlist without sending the entire broadcast history again. The next request
+  checks the full playlist to protect playback from stale cache entries.
+- Each image loader reserves up to 16 MiB in total for decoded pictures awaiting
+  upload, including workers waiting for queue space. Decoder scratch buffers and
+  graphics textures have separate costs.
+
 ## [0.4.4]
 
 - When the TV reports an empty buffer during a break, a ready recording can take over sooner.
