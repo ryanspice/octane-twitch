@@ -4,6 +4,21 @@
 use super::*;
 use std::borrow::Cow;
 
+// Keep consecutive captions visually separate without moving the artwork or hit targets.
+fn draw_card_caption(g: &mut Gfx, t: &mut Text, caption: &str, x: f32, bottom: f32, w: f32) {
+    let line = t.fit(caption, 21, Weight::Regular, w - 24.0);
+    t.draw(g, &line, x, bottom + 49.0, 21, Weight::Regular, MUTED);
+}
+
+fn draw_browse_count(g: &mut Gfx, t: &mut Text, c: &Card, x: f32, y: f32, focused: bool) {
+    let (weight, color) = if focused { (Weight::Bold, TEXT) } else { (Weight::Regular, MUTED) };
+    let label = catalog::viewers(c.viewers);
+    // Keep the number visible even when the localized suffix is long.
+    let px = if t.measure(&label, 22, weight) <= BROWSE_W { 22 } else { 20 };
+    let line = t.fit(&label, px, weight, BROWSE_W);
+    t.draw(g, &line, x, y + BROWSE_H + 46.0, px, weight, color);
+}
+
 /// Conservative range for a uniformly spaced shelf. Keep a neighbour on
 /// each side for fractional scroll and retain the exact draw/hit tests below.
 fn shelf_range(origin: f32, step: f32, lo: f32, hi: f32, count: usize) -> std::ops::Range<usize> {
@@ -253,22 +268,20 @@ impl App {
 
                 if c.viewers > 0 {
                     let v = catalog::viewers(c.viewers);
-                    let vw = t.measure(&v, 18, Weight::Bold) + 22.0;
+                    let vw = t.measure(&v, 21, Weight::Bold) + 24.0;
                     if !self.lg_plus() {
-                        theme::chip(g, cx + 12.0, cy + ch - 40.0, vw, 28.0, theme::CHIP);
+                        theme::chip(g, cx + 12.0, cy + ch - 46.0, vw, 34.0, theme::CHIP);
                     }
-                    t.draw(g, &v, cx + 23.0, cy + ch - 36.0, 18, Weight::Bold, TEXT);
+                    t.draw(g, &v, cx + 24.0, cy + ch - 42.0, 21, Weight::Bold, TEXT);
                 }
                 let name = t.fit(&c.id, 25, Weight::Bold, w);
                 t.draw(g, &name, x, y + h + 16.0, 25, Weight::Bold, TEXT);
-                let title = t.fit(&c.title, 21, Weight::Regular, w);
-                t.draw(g, &title, x, y + h + 49.0, 21, Weight::Regular, MUTED);
+                draw_card_caption(g, t, &c.title, x, y + h, w);
             }
             Kind::Channel => {
                 let name = t.fit(if c.title.is_empty() { &c.id } else { &c.title }, 25, Weight::Bold, w);
                 t.draw(g, &name, x, y + h + 16.0, 25, Weight::Bold, TEXT);
-                let line = t.fit(if c.subtitle.is_empty() { tr("Offline") } else { &c.subtitle }, 21, Weight::Regular, w);
-                t.draw(g, &line, x, y + h + 49.0, 21, Weight::Regular, MUTED);
+                draw_card_caption(g, t, if c.subtitle.is_empty() { tr("Offline") } else { &c.subtitle }, x, y + h, w);
             }
             Kind::Fav => {}
             Kind::Category => {
@@ -284,11 +297,11 @@ impl App {
                 }
                 t.draw(g, &len, cx + 23.0, cy + 16.0, 17, Weight::Bold, TEXT);
                 let v = trf("{0} views", &[&catalog::count(c.viewers)]);
-                let vw = t.measure(&v, 18, Weight::Bold) + 22.0;
+                let vw = t.measure(&v, 21, Weight::Bold) + 24.0;
                 if !self.lg_plus() {
-                    theme::chip(g, cx + 12.0, cy + ch - 40.0, vw, 28.0, theme::CHIP);
+                    theme::chip(g, cx + 12.0, cy + ch - 46.0, vw, 34.0, theme::CHIP);
                 }
-                t.draw(g, &v, cx + 23.0, cy + ch - 36.0, 18, Weight::Bold, TEXT);
+                t.draw(g, &v, cx + 24.0, cy + ch - 42.0, 21, Weight::Bold, TEXT);
                 if c.kind == Kind::Video {
                     let part = vodplay::watched_part(&self.resume, &c.id, c.position, c.length) as f32;
                     if part > 0.0 {
@@ -299,8 +312,7 @@ impl App {
                 let title = t.fit(&c.title, 23, Weight::Bold, w);
                 t.draw(g, &title, x, y + h + 16.0, 23, Weight::Bold, TEXT);
                 let sub = if c.kind == Kind::Clip { format!("{}  •  {}", c.login, c.date) } else { format!("{}  •  {}", c.subtitle, c.date) };
-                let sub = t.fit(&sub, 21, Weight::Regular, w);
-                t.draw(g, &sub, x, y + h + 49.0, 21, Weight::Regular, MUTED);
+                draw_card_caption(g, t, &sub, x, y + h, w);
             }
         }
     }
@@ -475,8 +487,7 @@ impl App {
                         theme::focus_ring(g, x, y, w, h, theme::CARD_R, &acc);
                         let title = t.fit(&c.title, 23, Weight::Bold, w);
                         t.draw(g, &title, x, y + h + 16.0, 23, Weight::Bold, TEXT);
-                        let sub = t.fit(&format!("{}  •  {}", c.subtitle, c.date), 21, Weight::Regular, w);
-                        t.draw(g, &sub, x, y + h + 49.0, 21, Weight::Regular, MUTED);
+                        draw_card_caption(g, t, &format!("{}  •  {}", c.subtitle, c.date), x, y + h, w);
                     } else {
                         self.draw_card(g, t, img, c, x, y, w, h, true);
                     }
@@ -628,7 +639,7 @@ impl App {
                 continue;
             }
             self.draw_card(g, t, img, c, x, y, BROWSE_W, BROWSE_H, false);
-            t.draw(g, &catalog::viewers(c.viewers), x, y + BROWSE_H + 46.0, 20, Weight::Regular, MUTED);
+            draw_browse_count(g, t, c, x, y, false);
             if y > 128.0 {
                 self.hit(x, y, BROWSE_W, BROWSE_H + 70.0, Hit::Browse(i));
             }
@@ -638,7 +649,7 @@ impl App {
                 let (x, y) = pos(self.browse_focus);
                 let y = y - self.browse_scroll;
                 self.draw_card(g, t, img, c, x, y, BROWSE_W, BROWSE_H, true);
-                t.draw(g, &catalog::viewers(c.viewers), x, y + BROWSE_H + 46.0, 20, Weight::Bold, TEXT);
+                draw_browse_count(g, t, c, x, y, true);
                 self.hit(x, y, BROWSE_W, BROWSE_H + 70.0, Hit::Browse(self.browse_focus));
             }
         }
