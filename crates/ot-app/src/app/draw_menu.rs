@@ -25,7 +25,8 @@ impl App {
         let bar_cy = 58.0;
 
         // 1. Top-left sleek Liquid Glass brand pill (wider, measured against "Octane").
-        let brand_w = 12.0 + 44.0 + 12.0 + t.measure("Octane", 30, Weight::Bold) + 28.0;
+        let brand_pad = 20.0;
+        let brand_w = 2.0 * brand_pad + 44.0 + 12.0 + t.measure("Octane", 30, Weight::Bold);
         let brand_h = 64.0;
         let (bx, by) = (56.0, bar_cy - brand_h / 2.0);
         glass::lglass_liquid(g, btex, bx, by, brand_w, brand_h, brand_h / 2.0, 0.92, 0.10, 1, self.time_s, &acc);
@@ -33,8 +34,8 @@ impl App {
             let im = image::load_from_memory(include_bytes!("../ui/logo-menu.png")).expect("logo").to_rgba8();
             crate::ui::gfx::Texture::upload(im.as_raw(), im.width() as i32, im.height() as i32, false, 1.0)
         });
-        g.image(logo, bx + 12.0, bar_cy - 22.0, 44.0, 44.0, 0.0, rgba(255, 255, 255, 255));
-        t.draw(g, "Octane", bx + 68.0, bar_cy - 18.0, 30, Weight::Bold, TEXT);
+        g.image(logo, bx + brand_pad, bar_cy - 22.0, 44.0, 44.0, 0.0, rgba(255, 255, 255, 255));
+        t.draw(g, "Octane", bx + brand_pad + 44.0 + 12.0, bar_cy - 18.0, 30, Weight::Bold, TEXT);
 
         // 1b. Circular Home refresh button right of the brand pill.
         if self.screen == Screen::Home {
@@ -193,8 +194,10 @@ impl App {
             g.ring(tx, ty, tw, th, th / 2.0, 1.0, rgba(255, 255, 255, 52));
         }
 
-        // Sliding elastic Liquid Accent pill when top bar has focus.
-        if self.nav_pill_a > 0.01 {
+        // Clip the moving glass to the selected tab. While focus crosses
+        // several icons it must not light up a second, unrelated button.
+        if self.nav_pill_a > 0.01 && self.in_menu && !self.menu_refresh && self.menu < menu.len() {
+            g.clip_push(target_x, bar_cy - 30.0, target_w, 60.0);
             glass::lglass_nav_pill(
                 g,
                 btex,
@@ -208,12 +211,18 @@ impl App {
                 self.time_s,
                 &acc,
             );
+            g.clip_pop();
         }
 
         // Tab icons and labels (always crisp white on the translucent Liquid Glass pill, matching Stremio Origin).
         for (i, m) in menu.iter().enumerate() {
             let focused = self.in_menu && !self.menu_refresh && i == self.menu;
             let is_cur = i == current && (!self.in_menu || self.menu_refresh);
+            // Keep the selected label legible over bright artwork, even while the glass slides in.
+            if focused {
+                g.rrect(tab_x[i], bar_cy - 30.0, widths[i], 60.0, 30.0, rgba(12, 11, 22, 205));
+                g.ring(tab_x[i], bar_cy - 30.0, widths[i], 60.0, 30.0, 2.5, TEXT);
+            }
             let col = if focused || is_cur {
                 TEXT
             } else {
