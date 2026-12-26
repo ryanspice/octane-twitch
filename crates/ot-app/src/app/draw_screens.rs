@@ -3,6 +3,27 @@
 
 use super::*;
 
+/// Conservative range for a uniformly spaced shelf. Keep a neighbour on
+/// each side for fractional scroll and retain the exact draw/hit tests below.
+fn shelf_range(origin: f32, step: f32, lo: f32, hi: f32, count: usize) -> std::ops::Range<usize> {
+    let first = ((lo - origin) / step).floor() as usize;
+    let end = ((hi - origin) / step).ceil() as usize;
+    first.saturating_sub(1).min(count)..end.saturating_add(1).min(count)
+}
+
+#[test]
+fn shelf_iteration_stays_bounded_at_both_ends_and_during_scroll() {
+    for count in [0usize, 1, 100, 10_000] {
+        for offset in [0.0, 3.5, 1400.1, 1_400_000.75, 3_799_000.0] {
+            let origin = 90.0 - offset;
+            let range = shelf_range(origin, 380.0, -400.0, 1960.0, count);
+            assert!(range.len() <= 10);
+            let visible = |i: &usize| (-400.0..=1960.0).contains(&(origin + *i as f32 * 380.0));
+            assert!(range.filter(visible).eq((0..count).filter(visible)));
+        }
+    }
+}
+
 impl App {
     /// Determines the active artwork URL for dynamic palette & hero backdrop on the current screen.
     pub(super) fn active_art(&self) -> (Option<String>, Option<String>) {
@@ -349,7 +370,8 @@ impl App {
             3
         };
         g.clip_push(0.0, clip_top, W, H - clip_top);
-        for (ri, r) in rows.rows.iter().enumerate() {
+        for ri in shelf_range(row_y - rows.scroll, ROW_STEP, clip_top - 320.0, H + 40.0, rows.rows.len()) {
+            let r = &rows.rows[ri];
             let y = row_y + ri as f32 * ROW_STEP - rows.scroll;
             if y < clip_top - 320.0 || y > H + 40.0 {
                 continue;
@@ -394,7 +416,8 @@ impl App {
             let col = rows.col[ri];
             let (w, h) = r.cards.first().map(Self::card_size).unwrap_or((STREAM_W, STREAM_H));
             let shift = rows.col_scroll.get(ri).copied().unwrap_or(0.0);
-            for (ci, c) in r.cards.iter().enumerate() {
+            for ci in shelf_range(LEFT - shift, w + GAP, -40.0 - w, W + 40.0, r.cards.len()) {
+                let c = &r.cards[ci];
                 let x = LEFT + ci as f32 * (w + GAP) - shift;
                 if x > W + 40.0 || x + w < -40.0 {
                     continue;
