@@ -85,6 +85,9 @@ const STREAM_H: f32 = 225.0;
 const CAT_W: f32 = 210.0;
 const CAT_H: f32 = 280.0;
 const GAP: f32 = 28.0;
+/// The four main shelves and the Favorites video cutout share this origin.
+const SHELF_Y: f32 = if glass::MINIMAL_PLUS { 210.0 } else { 558.0 };
+const SHELF_CLIP: f32 = SHELF_Y - 92.0;
 const ROW_STEP: f32 = 400.0;
 
 // Browse (bolli browse.ts): 8 per row, the first row at y 234, rows 414 apart.

@@ -101,6 +101,7 @@ pub fn backdrop_uv(x: f32, y: f32, w: f32, h: f32) -> [f32; 4] {
 
 /// Keep this opt-in paint treatment separate from preferences and navigation.
 pub const MINIMAL: bool = cfg!(feature = "lg-minimal");
+pub const MINIMAL_PLUS: bool = cfg!(feature = "lg-minimal-plus");
 
 #[allow(clippy::too_many_arguments)]
 fn matte_panel(g: &mut Gfx, x: f32, y: f32, w: f32, h: f32, r: f32, k: f32) {
@@ -134,6 +135,11 @@ pub fn lglass_liquid(
     accent: &Accent,
 ) {
     if k <= 0.004 {
+        return;
+    }
+    // Bare navigation, fields, channel panels and settings rows. Keep shells
+    // for dialogs and overlays where the content behind them is still visible.
+    if MINIMAL_PLUS {
         return;
     }
     if MINIMAL {
