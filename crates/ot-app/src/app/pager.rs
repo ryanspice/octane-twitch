@@ -18,7 +18,7 @@ impl App {
             Screen::Following => ListKey::Following(self.following_refresh.session()),
             Screen::Category => ListKey::Category(self.cat_name.clone()),
             Screen::Channel => ListKey::Channel(self.ch_login.clone()),
-            Screen::Search if !self.results_for.is_empty() => ListKey::Search(self.results_for.clone()),
+            Screen::Search if !self.results_for.is_empty() => ListKey::Search(self.results_for.clone(), self.search_run.generation),
             _ => return None,
         })
     }
@@ -46,11 +46,15 @@ impl App {
                 return;
             }
         }
-        self.loading = false;
-        self.searching = false;
+        if let ListKey::Search(_, generation) = &key {
+            if !self.search_run.finish(*generation) {
+                return;
+            }
+        }
         if self.current_list().as_ref() != Some(&key) {
             return;
         }
+        self.loading = false;
         // (a page asked in two parts fails twice in one round: the wait is set once)
         if self.list_fail.as_ref().is_some_and(|(k, r)| *k == key && *r == refused) && (refused || self.retry_due.is_some()) {
             return;
@@ -76,7 +80,14 @@ impl App {
             return;
         }
         self.retry_due = None;
-        self.loading = true;
+        if let ListKey::Search(_, generation) = key {
+            if self.search_run.generation != *generation || self.search_run.pending {
+                return;
+            }
+            self.search_run.pending = true;
+        } else {
+            self.loading = true;
+        }
         for a in key.asks() {
             catalog.ask(a);
         }

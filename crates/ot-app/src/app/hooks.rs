@@ -78,10 +78,11 @@ impl App {
         self.menu = self.menu_index("Search");
         self.text = term.to_string();
         self.results = Rows::default();
-        self.results_for = term.to_string();
-        self.searching = true;
         self.sfocus = SearchFocus::Results;
-        catalog.ask(Ask::Search(term.to_string()));
+        let Some(generation) = self.search_run.start(self.results_for == term) else { return };
+        self.list_answered();
+        self.results_for = term.to_string();
+        catalog.ask(Ask::Search(term.to_string(), generation));
     }
 
     /// A past broadcast from a launch parameter (id, its channel), at `at` s.

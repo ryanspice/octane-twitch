@@ -13,7 +13,7 @@
 use crate::twitch::{enc, LiveStream, Twitch};
 use anyhow::{bail, ensure, Context};
 use serde_json::{json, Value};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 const HELIX: &str = "https://api.twitch.tv/helix";
 
@@ -200,35 +200,73 @@ pub fn merge_followed(mut channels: Vec<FollowedChannel>, live: Vec<(String, Liv
     on
 }
 
-/// Full list of followed channels (live and offline) for the signed-in account, following every
-/// pagination cursor (capped at `max_pages` to avoid infinite loops if Twitch repeats a cursor).
+/// Follow updates can move a channel across page boundaries. Keep its first
+/// occurrence and stop at any repeated cursor, including multi-page cycles.
+fn collect_pages<T>(
+    mut fetch: impl FnMut(Option<&str>) -> anyhow::Result<Page<T>>,
+    id: impl Fn(&T) -> &str,
+) -> anyhow::Result<Vec<T>> {
+    let mut result = Vec::new();
+    let mut ids = HashSet::new();
+    let mut cursors = HashSet::new();
+    let mut cursor = None;
+    loop {
+        let page = fetch(cursor.as_deref())?;
+        result.extend(page.items.into_iter().filter(|item| ids.insert(id(item).to_owned())));
+        let Some(next) = page.next.filter(|c| !c.is_empty()) else {
+            ensure!(page.total.is_none_or(|total| total <= result.len() as u64), "missing remaining Following pages");
+            return Ok(result);
+        };
+        if !cursors.insert(next.clone()) || cursors.len() >= 50 {
+            // A truncated live page would label unseen live channels as offline.
+            // Only accept a cycle if the service confirms we already have every ID.
+            ensure!(page.total == Some(result.len() as u64), "incomplete Following pagination");
+            return Ok(result);
+        }
+        cursor = Some(next);
+    }
+}
+
 pub fn followed_all(tw: &Twitch) -> anyhow::Result<Vec<FollowedChannel>> {
     let uid = current_user_id(tw)?;
-    let max_pages = 50usize;
-
-    let mut channels = Vec::new();
-    let mut cursor: Option<String> = None;
-    for _ in 0..max_pages {
-        let page = followed_channels_page(tw, &uid, 100, cursor.as_deref())?;
-        channels.extend(page.items);
-        if page.next.is_none() || page.next == cursor {
-            break;
-        }
-        cursor = page.next;
-    }
-
-    let mut live = Vec::new();
-    let mut live_cursor: Option<String> = None;
-    for _ in 0..max_pages {
-        let page = followed_streams_page(tw, &uid, 100, live_cursor.as_deref())?;
-        live.extend(page.items);
-        if page.next.is_none() || page.next == live_cursor {
-            break;
-        }
-        live_cursor = page.next;
-    }
-
+    let channels = collect_pages(|c| followed_channels_page(tw, &uid, 100, c), |channel| &channel.id)?;
+    let live = collect_pages(|c| followed_streams_page(tw, &uid, 100, c), |stream| &stream.0)?;
     Ok(merge_followed(channels, live))
+}
+
+#[test]
+fn following_deduplicates_overlaps_and_stops_longer_cursor_cycles() {
+    let mut calls = 0;
+    let items = collect_pages(|cursor| {
+        calls += 1;
+        let (items, next) = match cursor {
+            None => (vec![("one", 1)], "a"),
+            Some("a") => (vec![("one", 2), ("two", 1)], "b"),
+            Some("b") => (vec![("two", 2), ("three", 1)], "a"),
+            _ => unreachable!(),
+        };
+        Ok(Page { items, next: Some(next.into()), total: Some(3) })
+    }, |entry| entry.0).unwrap();
+    assert_eq!(calls, 3);
+    assert_eq!(items, [("one", 1), ("two", 1), ("three", 1)]);
+}
+
+#[test]
+fn partial_following_pages_do_not_replace_a_complete_snapshot() {
+    for (cycle, cap) in [(true, 2), (false, 50)] {
+        let mut calls = 0;
+        let result = collect_pages(|_| {
+            calls += 1;
+            let cursor = if cycle { 1 } else { calls };
+            Ok(Page { items: vec![calls.to_string()], next: Some(cursor.to_string()), total: None })
+        }, |id| id);
+        assert!(result.is_err());
+        assert_eq!(calls, cap);
+    }
+    // Losing a cursor must not silently truncate a known larger channel list.
+    assert!(collect_pages(|_| Ok(Page { items: vec!["one"], next: None, total: Some(2) }), |id| *id).is_err());
+    let rows = collect_pages(|_| Ok(Page { items: vec!["one"], next: None, total: None }), |id| *id).unwrap();
+    assert_eq!(rows, ["one"]);
 }
 
 /// Parses the `data` object returned by `FollowState` (bolli `api/follow.ts` `followsChannel`).

@@ -56,7 +56,7 @@ pub enum Msg {
     Update(Result<ot_core::update::Release, String>),
     Home(Vec<Row>),
     Browse(Vec<Card>),
-    Search(String, Vec<Row>),
+    Search(u64, Vec<Row>),
     Suggest(String, Vec<ot_core::browse::Suggestion>),
     Category(String, Vec<Card>),
     Channel(ot_core::browse::ChannelInfo),
@@ -116,7 +116,7 @@ pub enum ListKey {
     Following(u64),
     Category(String),
     Channel(String),
-    Search(String),
+    Search(String, u64),
 }
 
 impl ListKey {
@@ -127,7 +127,7 @@ impl ListKey {
             Ask::Following(session) => ListKey::Following(*session),
             Ask::Category(n) => ListKey::Category(n.clone()),
             Ask::Channel(l) | Ask::ChannelRows(l) => ListKey::Channel(l.clone()),
-            Ask::Search(t) => ListKey::Search(t.clone()),
+            Ask::Search(t, generation) => ListKey::Search(t.clone(), *generation),
             _ => return None,
         })
     }
@@ -140,7 +140,7 @@ impl ListKey {
             ListKey::Following(session) => vec![Ask::Following(*session)],
             ListKey::Category(n) => vec![Ask::Category(n.clone())],
             ListKey::Channel(l) => vec![Ask::Channel(l.clone()), Ask::ChannelRows(l.clone())],
-            ListKey::Search(t) => vec![Ask::Search(t.clone())],
+            ListKey::Search(t, generation) => vec![Ask::Search(t.clone(), *generation)],
         }
     }
 }
@@ -188,7 +188,7 @@ pub enum Ask {
     Ahead(u64, Box<Ask>),
     Home,
     Browse,
-    Search(String),
+    Search(String, u64),
     Suggest(String),
     Category(String),
     Channel(String),
@@ -549,7 +549,7 @@ impl Catalog {
                         Ask::Home => home(&tw).map(Msg::Home),
                         // Browse: 24 then 16 more in Twitch's order (bolli browse.ts), asked as one page of 40.
                         Ask::Browse => ot_core::browse::top_categories(&tw, 40).map(|v| Msg::Browse(v.iter().map(category_card).collect())),
-                        Ask::Search(term) => search(&tw, &term).map(|r| Msg::Search(term, r)),
+                        Ask::Search(term, generation) => search(&tw, &term).map(|r| Msg::Search(generation, r)),
                         Ask::Suggest(text) => ot_core::browse::suggest(&tw, &text).map(|mut v| {
                             v.truncate(7);
                             Msg::Suggest(text, v)
