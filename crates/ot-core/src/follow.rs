@@ -210,13 +210,21 @@ fn collect_pages<T>(
     let mut ids = HashSet::new();
     let mut cursors = HashSet::new();
     let mut cursor = None;
-    for _ in 0..50 {
+    loop {
         let page = fetch(cursor.as_deref())?;
         result.extend(page.items.into_iter().filter(|item| ids.insert(id(item).to_owned())));
-        let Some(next) = page.next.filter(|c| !c.is_empty() && cursors.insert(c.clone())) else { break };
+        let Some(next) = page.next.filter(|c| !c.is_empty()) else {
+            ensure!(page.total.is_none_or(|total| total <= result.len() as u64), "missing remaining Following pages");
+            return Ok(result);
+        };
+        if !cursors.insert(next.clone()) || cursors.len() >= 50 {
+            // A truncated live page would label unseen live channels as offline.
+            // Only accept a cycle if the service confirms we already have every ID.
+            ensure!(page.total == Some(result.len() as u64), "incomplete Following pagination");
+            return Ok(result);
+        }
         cursor = Some(next);
     }
-    Ok(result)
 }
 
 pub fn followed_all(tw: &Twitch) -> anyhow::Result<Vec<FollowedChannel>> {
@@ -237,10 +245,28 @@ fn following_deduplicates_overlaps_and_stops_longer_cursor_cycles() {
             Some("b") => (vec![("two", 2), ("three", 1)], "a"),
             _ => unreachable!(),
         };
-        Ok(Page { items, next: Some(next.into()), total: None })
+        Ok(Page { items, next: Some(next.into()), total: Some(3) })
     }, |entry| entry.0).unwrap();
     assert_eq!(calls, 3);
     assert_eq!(items, [("one", 1), ("two", 1), ("three", 1)]);
+}
+
+#[test]
+fn partial_following_pages_do_not_replace_a_complete_snapshot() {
+    for (cycle, cap) in [(true, 2), (false, 50)] {
+        let mut calls = 0;
+        let result = collect_pages(|_| {
+            calls += 1;
+            let cursor = if cycle { 1 } else { calls };
+            Ok(Page { items: vec![calls.to_string()], next: Some(cursor.to_string()), total: None })
+        }, |id| id);
+        assert!(result.is_err());
+        assert_eq!(calls, cap);
+    }
+    // Losing a cursor must not silently truncate a known larger channel list.
+    assert!(collect_pages(|_| Ok(Page { items: vec!["one"], next: None, total: Some(2) }), |id| *id).is_err());
+    let rows = collect_pages(|_| Ok(Page { items: vec!["one"], next: None, total: None }), |id| *id).unwrap();
+    assert_eq!(rows, ["one"]);
 }
 
 /// Parses the `data` object returned by `FollowState` (bolli `api/follow.ts` `followsChannel`).

@@ -3,7 +3,7 @@
 
 use crate::config::Config;
 use crate::http::{self, Agent};
-use anyhow::{anyhow, bail, Context};
+use anyhow::{anyhow, bail};
 use serde_json::{json, Value};
 
 const GQL_URL: &str = "https://gql.twitch.tv/gql";
@@ -108,6 +108,7 @@ impl Twitch {
         let mut out: Vec<LiveStream> = Vec::new();
         let mut after: Option<String> = None;
         let mut cursors = std::collections::HashSet::new();
+        let mut logins = std::collections::HashSet::new();
         // Live rankings can repeat pages, even under a new cursor. Allow a couple of
         // overlap pages, but never strand the catalog waiting for n distinct logins.
         for _ in 0..n.div_ceil(30).saturating_add(2) {
@@ -122,17 +123,26 @@ impl Twitch {
                 Err(e) => return Err(e),
             };
             let streams = &d["streams"];
-            let edges = streams["edges"].as_array().context("streams.edges")?;
+            let Some(edges) = streams["edges"].as_array() else {
+                if out.is_empty() {
+                    bail!("streams.edges");
+                }
+                break; // As with a failed request, keep the earlier valid pages.
+            };
             for e in edges {
                 let node = &e["node"];
-                let s = LiveStream {
-                    login: node["broadcaster"]["login"].as_str().unwrap_or_default().into(),
+                let Some(login) = node["broadcaster"]["login"].as_str() else { continue };
+                if login.is_empty() || !logins.insert(login.to_ascii_lowercase()) {
+                    continue;
+                }
+                out.push(LiveStream {
+                    login: login.into(),
                     viewers: node["viewersCount"].as_u64().unwrap_or(0),
                     game: node["game"]["name"].as_str().unwrap_or_default().into(),
                     title: node["title"].as_str().unwrap_or_default().into(),
-                };
-                if !s.login.is_empty() && !out.iter().any(|o: &LiveStream| o.login.eq_ignore_ascii_case(&s.login)) {
-                    out.push(s);
+                });
+                if out.len() == n as usize {
+                    break;
                 }
             }
             if out.len() == before {
@@ -276,6 +286,27 @@ mod tests {
             assert_eq!(streams.len(), match mode { "cursor" => 2, "slow progress" => 4, _ => 1 });
             assert_eq!(streams[0].login, "channel0");
         }
+    }
+
+    #[test]
+    fn top_streams_keeps_a_valid_prefix_and_caps_oversized_pages() {
+        let (tw, calls) = mock_gql(|n| {
+            let body = match n {
+                0 => r#"{"data":{"streams":{"edges":[{"node":{"broadcaster":{"login":"One"}}},{"node":{"broadcaster":{"login":"ONE"}}},{"node":{"broadcaster":{"login":"Two"}}}],"pageInfo":{"hasNextPage":true,"endCursor":"more"}}}}"#,
+                _ => r#"{"data":{"streams":null}}"#,
+            };
+            ureq::Response::new(200, "OK", body)
+        });
+        assert!(tw.top_streams(0).unwrap().is_empty());
+        let rows = tw.top_streams(3).unwrap();
+        assert_eq!(rows.iter().map(|s| s.login.as_str()).collect::<Vec<_>>(), ["One", "Two"]);
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        assert!(tw.top_streams(1).is_err());
+
+        let (tw, calls) = mock_gql(|_| ureq::Response::new(200, "OK",
+            r#"{"data":{"streams":{"edges":[{"node":{"broadcaster":{"login":"one"}}},{"node":{"broadcaster":{"login":"two"}}}]}}}"#));
+        assert_eq!(tw.top_streams(1).unwrap().len(), 1);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
     }
 
     #[test]
