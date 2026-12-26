@@ -100,22 +100,51 @@ impl Twitch {
         }
     }
 
+    /// The top `n` live streams (as GQL orders them). The streams connection
+    /// caps `first` at 30, so larger asks page through with cursors (live
+    /// rankings shift between pages, so logins are deduped keeping the first).
     pub fn top_streams(&self, n: u32) -> anyhow::Result<Vec<LiveStream>> {
-        let q = "query($n: Int) { streams(first: $n) { edges { node { title viewersCount broadcaster { login } game { name } } } } }";
-        let d = self.gql(q, json!({ "n": n }), true)?;
-        let edges = d["streams"]["edges"].as_array().context("streams.edges")?;
-        Ok(edges
-            .iter()
-            .map(|e| {
-                let n = &e["node"];
-                LiveStream {
-                    login: n["broadcaster"]["login"].as_str().unwrap_or_default().into(),
-                    viewers: n["viewersCount"].as_u64().unwrap_or(0),
-                    game: n["game"]["name"].as_str().unwrap_or_default().into(),
-                    title: n["title"].as_str().unwrap_or_default().into(),
+        let q = "query($n: Int, $after: Cursor) { streams(first: $n, after: $after) { pageInfo { hasNextPage endCursor } edges { node { title viewersCount broadcaster { login } game { name } } } } }";
+        let mut out: Vec<LiveStream> = Vec::new();
+        let mut after: Option<String> = None;
+        let mut cursors = std::collections::HashSet::new();
+        // Live rankings can repeat pages, even under a new cursor. Allow a couple of
+        // overlap pages, but never strand the catalog waiting for n distinct logins.
+        for _ in 0..n.div_ceil(30).saturating_add(2) {
+            if out.len() >= n as usize {
+                break;
+            }
+            let before = out.len();
+            let want = (n - out.len() as u32).min(30);
+            let d = match self.gql(q, json!({ "n": want, "after": after }), true) {
+                Ok(page) => page,
+                Err(_) if !out.is_empty() => break, // the first page is still usable
+                Err(e) => return Err(e),
+            };
+            let streams = &d["streams"];
+            let edges = streams["edges"].as_array().context("streams.edges")?;
+            for e in edges {
+                let node = &e["node"];
+                let s = LiveStream {
+                    login: node["broadcaster"]["login"].as_str().unwrap_or_default().into(),
+                    viewers: node["viewersCount"].as_u64().unwrap_or(0),
+                    game: node["game"]["name"].as_str().unwrap_or_default().into(),
+                    title: node["title"].as_str().unwrap_or_default().into(),
+                };
+                if !s.login.is_empty() && !out.iter().any(|o: &LiveStream| o.login.eq_ignore_ascii_case(&s.login)) {
+                    out.push(s);
                 }
-            })
-            .collect())
+            }
+            if out.len() == before {
+                break;
+            }
+            let page = &streams["pageInfo"];
+            match page["endCursor"].as_str().filter(|c| !c.is_empty()).filter(|_| page["hasNextPage"].as_bool() == Some(true)) {
+                Some(c) if cursors.insert(c.to_string()) => after = Some(c.to_string()),
+                _ => break,
+            }
+        }
+        Ok(out)
     }
 
     /// A live playback token as `player_type` / `platform`, asked as a guest (a signed-in token
@@ -224,6 +253,29 @@ mod tests {
             .middleware(move |_: ureq::Request, _: ureq::MiddlewareNext| respond(count.fetch_add(1, Ordering::SeqCst)))
             .build();
         (tw, calls)
+    }
+
+    #[test]
+    fn home_pagination_stops_on_repeated_cursors_duplicate_pages_and_late_failure() {
+        for mode in ["cursor", "duplicates", "failure", "slow progress"] {
+            let (tw, calls) = mock_gql(move |n| {
+                assert!(n < 4, "pagination exceeded its request budget");
+                if mode == "failure" && n == 1 {
+                    return ureq::Response::new(503, "Service Unavailable", "");
+                }
+                let id = if mode == "duplicates" { 0 } else { n };
+                let cursor = if mode == "cursor" { 0 } else { n };
+                let body = serde_json::json!({"data":{"streams":{
+                    "edges":[{"node":{"broadcaster":{"login":format!("channel{id}")}}}],
+                    "pageInfo":{"hasNextPage":true,"endCursor":format!("page{cursor}")}
+                }}});
+                ureq::Response::new(200, "OK", &body.to_string())
+            });
+            let streams = tw.top_streams(60).unwrap();
+            assert_eq!(calls.load(Ordering::SeqCst), if mode == "slow progress" { 4 } else { 2 });
+            assert_eq!(streams.len(), match mode { "cursor" => 2, "slow progress" => 4, _ => 1 });
+            assert_eq!(streams[0].login, "channel0");
+        }
     }
 
     #[test]
