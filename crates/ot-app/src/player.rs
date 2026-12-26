@@ -374,6 +374,7 @@ impl Player {
         }
         self.drain_replies();
         self.background = false;
+        crate::plane::invalidate();
         if self.phase == Phase::Loading {
             match self.source {
                 Source::Live => {
@@ -396,6 +397,22 @@ impl Player {
         }
         if let Some(tok) = self.sub_tok.take() {
             self.luna.cancel(tok);
+        }
+    }
+
+    /// Do not mask the plane until webOS has attached and started the
+    /// matching live decoder. Recordings, paused and background sessions
+    /// never own a live preview.
+    pub fn break_picture(&self) -> ot_core::server::BreakPicture {
+        use ot_core::server::BreakPicture;
+        if self.source != Source::Live || self.hold || self.background || self.paused
+            || !matches!(self.phase, Phase::Playing | Phase::Loading)
+        {
+            return BreakPicture::None;
+        }
+        match self.proxy.break_picture() {
+            BreakPicture::Video { .. } if self.phase != Phase::Playing || self.media_id.is_none() => BreakPicture::None,
+            picture => picture,
         }
     }
 
@@ -462,6 +479,7 @@ impl Player {
                     match v["mediaId"].as_str() {
                         Some(mid) if !self.background && seq == self.load_seq && self.phase == Phase::Loading && self.media_id.is_none() => {
                             self.media_id = Some(mid.to_string());
+                            crate::plane::invalidate();
                             self.sub_tok = self.luna.call("luna://com.webos.media/subscribe", &format!(r#"{{"mediaId":"{mid}","subscribe":true}}"#), TAG_EVENTS_BIT | seq as u64).ok();
                             let _ = self.luna.call("luna://com.webos.media/notifyForeground", &format!(r#"{{"connectionId":"{mid}"}}"#), TAG_OTHER);
                             if self.silent {

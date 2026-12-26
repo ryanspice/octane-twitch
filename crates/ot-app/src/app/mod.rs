@@ -23,6 +23,7 @@ use std::time::{Duration, Instant};
 use ot_core::browse::{ChannelInfo, SuggestKind, Suggestion};
 use ot_core::gate::{self, Failure, GateInfo};
 use ot_core::i18n::{self, tr, trf, trn, Lang};
+use ot_core::server::BreakPicture;
 use ot_core::live::Wait;
 use ot_core::vodplay::{self, ResumeEntry, SeekTrack};
 use ot_core::favorites::{self as favcore, FavoriteState, FavoritesList, FeedCache, LatestFeed};
@@ -574,6 +575,9 @@ pub struct App {
     // Player
     back_to: Screen,
     playing: Option<Card>,
+    /// The picture used to position the plane this frame. Draw from that
+    /// same snapshot even if the proxy changes during composition.
+    break_picture: BreakPicture,
     pip: Option<PipState>,
     overlay_until: Instant,
     toast: Option<Toast>,
@@ -775,6 +779,7 @@ impl App {
             searching: false,
             back_to: Screen::Home,
             playing: None,
+            break_picture: BreakPicture::None,
             pip: None,
             overlay_until: Instant::now(),
             toast: None,

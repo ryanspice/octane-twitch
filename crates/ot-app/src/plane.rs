@@ -15,7 +15,13 @@ struct Plane {
 }
 
 static PLANE: OnceLock<Plane> = OnceLock::new();
-static LAST: std::sync::Mutex<(i32, i32, i32, i32)> = std::sync::Mutex::new((0, 0, 1920, 1080));
+type Destination = (i32, i32, i32, i32);
+static LAST: std::sync::Mutex<Option<Destination>> = std::sync::Mutex::new(None);
+
+/// A newly attached decoder can reset the destination to full screen.
+pub fn invalidate() {
+    *LAST.lock().unwrap_or_else(|e| e.into_inner()) = None;
+}
 
 pub fn init(id: &str, set: SetFn) {
     if let Ok(id) = CString::new(id) {
@@ -33,10 +39,10 @@ pub fn set(x: i32, y: i32, w: i32, h: i32) {
     let Some(p) = PLANE.get() else { return };
     {
         let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
-        if *last == (x, y, w, h) {
+        if *last == Some((x, y, w, h)) {
             return;
         }
-        *last = (x, y, w, h);
+        *last = Some((x, y, w, h));
     }
     let mut src = SdlRect { x: 0, y: 0, w: 1920, h: 1080 };
     let mut dst = SdlRect { x, y, w, h };

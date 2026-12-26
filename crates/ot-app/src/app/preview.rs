@@ -223,8 +223,7 @@ impl App {
         self.playing_kind_live = p.live;
         let login = if card.login.is_empty() { card.id.clone() } else { card.login.clone() };
         if p.live {
-            if self.stalls.high_off.take().is_some() || self.stalls.high_stay {
-                self.stalls.high_stay = false;
+            if self.stalls.high.clear() {
                 player.proxy.set_max_height(self.qpick.or(self.stalls.cap).unwrap_or(1080));
             }
             self.rewind_open(&login, catalog);

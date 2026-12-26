@@ -170,6 +170,7 @@ pub const RU: &[(&str, &str)] = &[
     ("Live channels we think you'll like", "Каналы в эфире, которые могут вам понравиться"),
     ("Live channels you follow", "Отслеживаемые каналы в эфире"),
     ("Live now", "В эфире"),
+    ("Live preview", "Предпросмотр трансляции"),
     ("Live {0}", "В эфире {0}"),
     ("Loading…", "Загрузка…"),
     ("Looking for a newer version on GitHub.", "Поиск новой версии на GitHub."),
