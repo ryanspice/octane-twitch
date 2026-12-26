@@ -19,6 +19,9 @@ say-hook = []
 test-hooks = []
 # Debug build: verbose scrubbed com.webos.media event logging and read-only /debug/log + /debug/status on 127.0.0.1.
 debug-log = []
+# Opt in to a static traced loading label, or also sweep its accent on existing frames.
+traced-loading = []
+loading-sweep = ["traced-loading"]
 
 [dependencies]
 anyhow.workspace = true

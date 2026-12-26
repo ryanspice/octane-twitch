@@ -10,3 +10,5 @@ pub mod images;
 pub mod orbs;
 pub mod palette;
 pub mod text;
+#[cfg(feature = "traced-loading")]
+pub mod trace;

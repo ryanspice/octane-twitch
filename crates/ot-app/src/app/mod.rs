@@ -471,6 +471,8 @@ impl Rows {
 pub struct App {
     /// The Octane mark in the menu's brand pill (made on first draw, once GL is up).
     logo: Option<crate::ui::gfx::Texture>,
+    #[cfg(feature = "traced-loading")]
+    loading_word: Option<crate::ui::gfx::Texture>,
     icons: Icons,
     sys_lang: Lang,
     menu_refresh: bool,
@@ -677,6 +679,8 @@ impl App {
         let recent = std::fs::read_to_string(data_dir.join("recent.json")).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default();
         App {
             logo: None,
+            #[cfg(feature = "traced-loading")]
+            loading_word: None,
             icons: Icons::default(),
             sys_lang: Lang::En,
             menu_refresh: false,
