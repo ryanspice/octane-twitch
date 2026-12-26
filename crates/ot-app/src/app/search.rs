@@ -2,6 +2,44 @@
 
 use super::*;
 
+/// A term can be re-entered while an older request for that same term is in the queue.
+#[derive(Default)]
+pub(super) struct SearchRun {
+    pub(super) generation: u64,
+    pub(super) pending: bool,
+}
+
+impl SearchRun {
+    pub(super) fn start(&mut self, same_term: bool) -> Option<u64> {
+        if same_term && self.pending {
+            return None;
+        }
+        self.generation = self.generation.wrapping_add(1);
+        self.pending = true;
+        Some(self.generation)
+    }
+
+    pub(super) fn finish(&mut self, generation: u64) -> bool {
+        self.generation == generation && std::mem::take(&mut self.pending)
+    }
+}
+
+#[test]
+fn only_the_current_search_can_clear_pending_or_publish_rows() {
+    let mut run = SearchRun::default();
+    let first_a = run.start(false).unwrap();
+    let b = run.start(false).unwrap();
+    assert!(!run.finish(first_a));
+    assert!(run.start(true).is_none());
+    let second_a = run.start(false).unwrap();
+    assert!(!run.finish(first_a));
+    assert!(!run.finish(b));
+    assert!(run.start(true).is_none());
+    assert!(run.finish(second_a));
+    assert!(!run.finish(second_a));
+    assert!(run.start(true).is_some()); // retry the same term after completion
+}
+
 impl App {
     pub(super) fn list_items(&self) -> Vec<ListItem> {
         if self.text.is_empty() {
@@ -30,19 +68,16 @@ impl App {
             return;
         }
         self.text = term.clone();
-        if self.searching && self.results_for == term {
-            self.sfocus = SearchFocus::Results;
-            return;
-        }
+        self.sfocus = SearchFocus::Results;
+        let Some(generation) = self.search_run.start(self.results_for == term) else { return };
+        self.list_answered(); // disarm any retry left over from the previous search
         self.recent.retain(|t| !t.eq_ignore_ascii_case(&term));
         self.recent.insert(0, term.clone());
         self.recent.truncate(RECENT_MAX);
         let _ = favcore::atomic_write_json(&self.data_dir, "recent.json", &self.recent);
         self.results = Rows::default();
         self.results_for = term.clone();
-        self.searching = true;
-        self.sfocus = SearchFocus::Results;
-        catalog.ask(Ask::Search(term));
+        catalog.ask(Ask::Search(term, generation));
     }
 
     pub(super) fn search_key(&mut self, k: Key, player: &mut Player, catalog: &Catalog) {
@@ -167,7 +202,7 @@ impl App {
             t.draw(g, heading, LEFT, 144.0, 25, Weight::Regular, MUTED);
             t.draw(g, &format!("\u{201C}{}\u{201D}", self.results_for), LEFT + lw + 14.0, 140.0, 29, Weight::Bold, self.accent.cur.acc2);
             if self.results.rows.is_empty() {
-                let msg = if self.searching { tr("Searching…") } else if self.failed_shown() { tr("Something went wrong") } else { tr("No results") };
+                let msg = if self.search_run.pending { tr("Searching…") } else if self.failed_shown() { tr("Something went wrong") } else { tr("No results") };
                 t.draw_centered(g, msg, W / 2.0, 600.0, 32, Weight::Regular, MUTED);
             } else {
                 self.draw_rows(g, t, img, &self.results, !self.in_menu, 558.0, 466.0);

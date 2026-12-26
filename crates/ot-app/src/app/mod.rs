@@ -517,7 +517,7 @@ pub struct App {
     suggest_at: Option<Instant>,
     results: Rows,
     results_for: String,
-    searching: bool,
+    search_run: search::SearchRun,
     // Player
     back_to: Screen,
     playing: Option<Card>,
@@ -719,7 +719,7 @@ impl App {
             suggest_at: None,
             results: Rows::default(),
             results_for: String::new(),
-            searching: false,
+            search_run: search::SearchRun::default(),
             back_to: Screen::Home,
             playing: None,
             pip: None,
@@ -884,11 +884,12 @@ impl App {
                 self.cat_cards = cards;
                 self.loading = false;
             }
-            Msg::Search(term, rows) if term == self.results_for => {
-                self.list_answered();
+            Msg::Search(generation, rows) if self.search_run.finish(generation) => {
+                if self.screen == Screen::Search {
+                    self.list_answered();
+                }
                 self.results = Rows::default();
                 self.results.set(rows);
-                self.searching = false;
             }
             Msg::Suggest(text, s) if text == self.text => {
                 self.suggestions = s;
@@ -1053,7 +1054,6 @@ impl App {
                 crate::log(&format!("catalog: {e}"));
                 self.error = Some(e);
                 self.loading = false;
-                self.searching = false;
             }
         }
     }
