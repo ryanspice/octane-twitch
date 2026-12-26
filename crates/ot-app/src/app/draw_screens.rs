@@ -7,6 +7,9 @@ impl App {
     /// Determines the active artwork URL for dynamic palette & hero backdrop on the current screen.
     pub(super) fn active_art(&self) -> (Option<String>, Option<String>) {
         let card_art = |c: &Card| -> (Option<String>, Option<String>) {
+            if glass::MINIMAL {
+                return (None, Some(c.image.clone()));
+            }
             match c.kind {
                 Kind::Stream => (Some(c.image.replace("440x248", "1280x720")), Some(c.image.clone())),
                 Kind::Category => (Some(c.image.clone()), Some(c.image.clone())),
@@ -50,6 +53,9 @@ impl App {
         if matches!(self.screen, Screen::Player | Screen::Qr | Screen::NotInterested | Screen::ChatSettings) {
             return;
         }
+        if glass::MINIMAL && fixed > 0 {
+            return;
+        }
         let (hero_url, pal_url) = self.active_art();
         // 1. Update dynamic cover-art accent (Settings' fixed one is held above, players included).
         if fixed > 0 {
@@ -65,6 +71,12 @@ impl App {
             self.accent.set_target(Accent::base());
         }
 
+        // Neither matte theme uses the full-size hero or refractive backdrop.
+        // Retain palette extraction from the existing thumbnail above.
+        if glass::MINIMAL {
+            return;
+        }
+
         // 2. Smooth hero backdrop crossfade (never snap to black while loading the next image).
         let want_bg = hero_url.unwrap_or_default();
         if want_bg != self.bg_cur {
@@ -76,11 +88,6 @@ impl App {
                 self.bg_prev = std::mem::replace(&mut self.bg_cur, want_bg);
                 self.bg_fade = 0.0;
             }
-        }
-
-        // Matte panels never sample the refractive backdrop.
-        if glass::MINIMAL {
-            return;
         }
 
         // 3. Bake 240x135 blurred Liquid Glass backdrop texture when dirty (~0.5 ms).
