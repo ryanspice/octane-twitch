@@ -195,8 +195,7 @@ impl App {
                 t.draw(g, live_lbl, cx + 36.0, cy + 16.0, 17, Weight::Bold, TEXT);
 
                 if c.viewers > 0 {
-                    let v = catalog::viewers(c.viewers);
-                    let vw = t.measure(&v, 21, Weight::Bold) + 22.0;
+                    let (v, vw) = count_label(t, catalog::viewers(c.viewers), c.viewers, cw);
                     g.rrect(cx + 12.0, cy + ch - 46.0, vw, 34.0, 17.0, rgba(14, 13, 22, 180));
                     g.ring(cx + 12.0, cy + ch - 46.0, vw, 34.0, 17.0, 1.0, rgba(255, 255, 255, 36));
                     t.draw(g, &v, cx + 23.0, cy + ch - 42.0, 21, Weight::Bold, TEXT);
@@ -225,8 +224,7 @@ impl App {
                 g.rrect(cx + 12.0, cy + 12.0, lw, 30.0, 15.0, rgba(16, 14, 22, 185));
                 g.ring(cx + 12.0, cy + 12.0, lw, 30.0, 15.0, 1.0, rgba(255, 255, 255, 42));
                 t.draw(g, &len, cx + 23.0, cy + 16.0, 17, Weight::Bold, TEXT);
-                let v = catalog::views(c.viewers);
-                let vw = t.measure(&v, 21, Weight::Bold) + 22.0;
+                let (v, vw) = count_label(t, catalog::views(c.viewers), c.viewers, cw);
                 g.rrect(cx + 12.0, cy + ch - 46.0, vw, 34.0, 17.0, rgba(14, 13, 22, 180));
                 t.draw(g, &v, cx + 23.0, cy + ch - 42.0, 21, Weight::Bold, TEXT);
                 if c.kind == Kind::Video {
@@ -900,4 +898,20 @@ fn draw_browse_count(g: &mut Gfx, t: &mut Text, c: &Card, x: f32, y: f32, focuse
     let px = if t.measure(&label, 22, weight) <= BROWSE_W { 22 } else { 20 };
     let line = t.fit(&label, px, weight, BROWSE_W);
     t.draw(g, &line, x, y + BROWSE_H + 46.0, px, weight, color);
+}
+
+/// Keep all digits. For an exceptionally long translated label, drop
+/// the unit first, and only then the grouping separators.
+fn count_label(t: &mut Text, label: String, count: u64, width: f32) -> (String, f32) {
+    let mut text = label;
+    let mut size = t.measure(&text, 21, Weight::Bold);
+    if size > width - 46.0 {
+        text = catalog::count(count);
+        size = t.measure(&text, 21, Weight::Bold);
+        if size > width - 46.0 {
+            text = count.to_string();
+            size = t.measure(&text, 21, Weight::Bold);
+        }
+    }
+    (text, size + 22.0)
 }
