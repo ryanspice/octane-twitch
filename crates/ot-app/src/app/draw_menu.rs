@@ -194,8 +194,10 @@ impl App {
             g.ring(tx, ty, tw, th, th / 2.0, 1.0, rgba(255, 255, 255, 52));
         }
 
-        // Sliding elastic Liquid Accent pill when top bar has focus.
-        if self.nav_pill_a > 0.01 {
+        // Clip the moving glass to the selected tab. While focus crosses
+        // several icons it must not light up a second, unrelated button.
+        if self.nav_pill_a > 0.01 && self.in_menu && !self.menu_refresh && self.menu < menu.len() {
+            g.clip_push(target_x, bar_cy - 30.0, target_w, 60.0);
             glass::lglass_nav_pill(
                 g,
                 btex,
@@ -209,6 +211,7 @@ impl App {
                 self.time_s,
                 &acc,
             );
+            g.clip_pop();
         }
 
         // Tab icons and labels (always crisp white on the translucent Liquid Glass pill, matching Stremio Origin).
