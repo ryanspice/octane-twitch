@@ -9,6 +9,7 @@ use serde_json::{json, Value};
 const GQL_URL: &str = "https://gql.twitch.tv/gql";
 const USHER: &str = "https://usher.ttvnw.net";
 
+#[derive(Clone)]
 pub struct Twitch {
     pub cfg: Config,
     agent: Agent,
