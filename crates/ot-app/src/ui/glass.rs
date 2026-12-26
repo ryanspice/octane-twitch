@@ -99,6 +99,16 @@ pub fn backdrop_uv(x: f32, y: f32, w: f32, h: f32) -> [f32; 4] {
     [x / W, 1.0 - y / H, (x + w) / W, 1.0 - (y + h) / H]
 }
 
+/// Keep this opt-in paint treatment separate from preferences and navigation.
+pub const MINIMAL: bool = cfg!(feature = "lg-minimal");
+
+#[allow(clippy::too_many_arguments)]
+fn matte_panel(g: &mut Gfx, x: f32, y: f32, w: f32, h: f32, r: f32, k: f32) {
+    let radius = r.min(12.0);
+    g.rrect(x, y, w, h, radius, alpha(rgba(23, 23, 27, 255), k));
+    g.ring(x, y, w, h, radius, 1.0, alpha(rgba(255, 255, 255, 38), k));
+}
+
 /// Specular top-left glint + glass rim (`glass.c` `lglass_rim`).
 pub fn lglass_rim(g: &mut Gfx, x: f32, y: f32, w: f32, h: f32, r: f32, a: f32, light_at: f32) {
     if a <= 0.004 {
@@ -124,6 +134,10 @@ pub fn lglass_liquid(
     accent: &Accent,
 ) {
     if k <= 0.004 {
+        return;
+    }
+    if MINIMAL {
+        matte_panel(g, x, y, w, h, r, k);
         return;
     }
     let small = w < 300.0;
@@ -159,6 +173,10 @@ pub fn lglass_shell(g: &mut Gfx, x: f32, y: f32, w: f32, h: f32, r: f32, body: C
     if k <= 0.004 {
         return;
     }
+    if MINIMAL {
+        matte_panel(g, x, y, w, h, r, k);
+        return;
+    }
     g.shadow(x, y + h * 0.16, w, h, r, (h * 0.55).min(36.0), rgba(0, 0, 0, (72.0 * k.min(1.0)) as u8));
     if (body >> 24) > 0 {
         g.rrect(x, y, w, h, r, alpha(body, k.min(1.0)));
@@ -174,6 +192,10 @@ pub fn lglass_shell(g: &mut Gfx, x: f32, y: f32, w: f32, h: f32, r: f32, body: C
 #[allow(clippy::too_many_arguments)]
 pub fn lglass_accent(g: &mut Gfx, x: f32, y: f32, w: f32, h: f32, r: f32, a: f32, accent: &Accent) {
     if a <= 0.004 {
+        return;
+    }
+    if MINIMAL {
+        g.rrect(x, y, w, h, r.min(12.0), alpha(accent.acc, a));
         return;
     }
     g.shadow(x, y + h * 0.18, w, h, r, (h * 0.55).min(36.0), rgba(0, 0, 0, (72.0 * a.min(1.0)) as u8));
@@ -195,6 +217,11 @@ pub fn lglass_accent(g: &mut Gfx, x: f32, y: f32, w: f32, h: f32, r: f32, a: f32
 #[allow(clippy::too_many_arguments)]
 pub fn lglass_nav_pill(g: &mut Gfx, backdrop_tex: GLuint, x: f32, y: f32, w: f32, h: f32, stretch: f32, dir: f32, a: f32, now_s: f32, accent: &Accent) {
     if a <= 0.004 {
+        return;
+    }
+    if MINIMAL {
+        g.rrect(x, y, w, h, 10.0, alpha(rgba(62, 62, 72, 255), a));
+        g.ring(x, y, w, h, 10.0, 2.5, alpha(0xffff_ffff, a));
         return;
     }
     let sw = w * (1.0 + 0.20 * stretch);

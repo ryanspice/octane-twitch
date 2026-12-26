@@ -189,8 +189,9 @@ impl App {
         if (!self.in_menu || self.menu_refresh) && current < menu.len() {
             let (tx, tw) = (tab_x[current], widths[current]);
             let (ty, th) = (bar_cy - 29.0, 58.0);
-            g.rrect(tx, ty, tw, th, th / 2.0, rgba(255, 255, 255, 22));
-            g.ring(tx, ty, tw, th, th / 2.0, 1.0, rgba(255, 255, 255, 52));
+            let r = if glass::MINIMAL { 10.0 } else { th / 2.0 };
+            g.rrect(tx, ty, tw, th, r, rgba(255, 255, 255, 22));
+            g.ring(tx, ty, tw, th, r, 1.0, rgba(255, 255, 255, 52));
         }
 
         // Sliding elastic Liquid Accent pill when top bar has focus.

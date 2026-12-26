@@ -12,6 +12,8 @@ name = "octane-twitch"
 path = "src/main.rs"
 
 [features]
+# Opt in to matte surfaces on a TV build. Original glass remains the default.
+lg-minimal = []
 # Test hook: the {"say":"<line>"} launch parameter posts a chat line with the signed-in account.
 say-hook = []
 # Test hooks: scripted remote keys (keys/key_ms), proxy fault injection (fake_break/fake_stuck/fake_error/allow_repeats),

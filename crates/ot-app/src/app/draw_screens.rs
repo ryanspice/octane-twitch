@@ -78,6 +78,11 @@ impl App {
             }
         }
 
+        // Matte panels never sample the refractive backdrop.
+        if glass::MINIMAL {
+            return;
+        }
+
         // 3. Bake 240x135 blurred Liquid Glass backdrop texture when dirty (~0.5 ms).
         let hero_tex_ref = if !self.bg_cur.is_empty() {
             img.get(&self.bg_cur)
@@ -92,6 +97,10 @@ impl App {
 
     /// Draws the full-bleed crossfading backdrop, smooth oval vignette, and breathing ambient orbs.
     pub(super) fn draw_backdrop(&self, g: &mut Gfx, img: &mut Images, detail: bool, orb_strength: f32) {
+        if glass::MINIMAL {
+            g.rect(0.0, 0.0, W, H, rgba(10, 10, 12, 255));
+            return;
+        }
         let k = ease(self.bg_fade);
         let has_prev = !self.bg_prev.is_empty();
         let has_cur = !self.bg_cur.is_empty();
@@ -126,7 +135,7 @@ impl App {
         let k = if focused { 1.0 + 0.06 * ease(self.lift) } else { 1.0 };
         let (cw, ch) = (w * k, h * k);
         let (cx, cy) = (x - (cw - w) / 2.0, y - (ch - h) / 2.0 - if focused { 8.0 * ease(self.lift) } else { 0.0 });
-        let rad = 16.0;
+        let rad = if glass::MINIMAL { 12.0 } else { 16.0 };
         if c.kind == Kind::Fav {
             self.draw_fav_card(g, t, img, c, x, y, w, focused, (cx, cy, cw));
             return;
@@ -134,19 +143,21 @@ impl App {
 
         // Under a picture that hides them, the card's base and the middle of its shadows aren't drawn.
         let covered = c.kind != Kind::Channel && g.is_solid() && img.covers(&c.image);
-        let mut shadow = |y: f32, blur: f32, col: Color| {
-            if covered {
-                g.shadow_under(cx, y, cw, ch, rad, blur, col, [cx, cy, cw, ch, rad]);
+        if !glass::MINIMAL {
+            let mut shadow = |y: f32, blur: f32, col: Color| {
+                if covered {
+                    g.shadow_under(cx, y, cw, ch, rad, blur, col, [cx, cy, cw, ch, rad]);
+                } else {
+                    g.shadow(cx, y, cw, ch, rad, blur, col);
+                }
+            };
+            if focused {
+                // Deep soft elevation shadow + dynamic cover-art ambient glow.
+                shadow(cy + 16.0, 34.0, rgba(0, 0, 0, 150));
+                shadow(cy + 6.0, 28.0, alpha(acc.acc, 0.36));
             } else {
-                g.shadow(cx, y, cw, ch, rad, blur, col);
+                shadow(cy + 8.0, 14.0, rgba(0, 0, 0, 80));
             }
-        };
-        if focused {
-            // Deep soft elevation shadow + dynamic cover-art ambient glow.
-            shadow(cy + 16.0, 34.0, rgba(0, 0, 0, 150));
-            shadow(cy + 6.0, 28.0, alpha(acc.acc, 0.36));
-        } else {
-            shadow(cy + 8.0, 14.0, rgba(0, 0, 0, 80));
         }
 
         let fade = img.fade(&c.image);
@@ -173,7 +184,9 @@ impl App {
         }
 
         // Top subtle specular sheen + sleek Stremio Origin focus frame.
-        if focused {
+        if glass::MINIMAL && focused {
+            g.ring_out(cx, cy, cw, ch, rad, 4.0, TEXT);
+        } else if focused {
             g.rrect_v(cx, cy, cw, ch * 0.28, rad, rgba(255, 255, 255, 24), rgba(255, 255, 255, 0));
             let rim = col_mix(acc.acc2, 0xffff_ffff, 0.58);
             g.ring_out(cx, cy, cw, ch, rad, 2.8, alpha(rim, 0.96));
