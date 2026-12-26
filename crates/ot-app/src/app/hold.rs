@@ -280,7 +280,7 @@ impl App {
             self.fav_rows.rows[ri].cards = cards;
         }
         let from = self.fav_rows.rows[ri].cards.iter().position(|c| c.login.eq_ignore_ascii_case(login)).unwrap_or(0);
-        self.fav_rows.col[ri] = from;
+        self.fav_rows.set_col(ri, from);
         self.hold.moving = Some(Moving { id, row: ri, from });
     }
 
@@ -293,11 +293,11 @@ impl App {
         match k {
             Key::Left if col > 0 => {
                 self.fav_rows.rows[ri].cards.swap(col, col - 1);
-                self.fav_rows.col[ri] = col - 1;
+                self.fav_rows.set_col(ri, col - 1);
             }
             Key::Right if col + 1 < n => {
                 self.fav_rows.rows[ri].cards.swap(col, col + 1);
-                self.fav_rows.col[ri] = col + 1;
+                self.fav_rows.set_col(ri, col + 1);
             }
             Key::Ok => self.end_move(true),
             Key::Back => self.end_move(false),

@@ -12,14 +12,32 @@ fn shelf_range(origin: f32, step: f32, lo: f32, hi: f32, count: usize) -> std::o
 }
 
 #[test]
-fn shelf_iteration_stays_bounded_at_both_ends_and_during_scroll() {
-    for count in [0usize, 1, 100, 10_000] {
-        for offset in [0.0, 3.5, 1400.1, 1_400_000.75, 3_799_000.0] {
-            let origin = 90.0 - offset;
-            let range = shelf_range(origin, 380.0, -400.0, 1960.0, count);
-            assert!(range.len() <= 10);
-            let visible = |i: &usize| (-400.0..=1960.0).contains(&(origin + *i as f32 * 380.0));
-            assert!(range.filter(visible).eq((0..count).filter(visible)));
+fn clipped_shelves_keep_hit_order_and_absolute_focus_at_real_pitches() {
+    for count in [0usize, 1, 6, 100, 10_000] {
+        for w in [STREAM_W, CAT_W, FAV_W] {
+            let step = w + GAP;
+            let end = count.saturating_sub(1) as f32 * step;
+            for shift in [0.0, 3.5, LEFT + w + 40.0, step * 3.25, end / 2.0, end - 0.25, end, end + W] {
+                let visible = |i: &usize| {
+                    let x = LEFT + *i as f32 * step - shift;
+                    x <= W + 40.0 && x + w >= -40.0
+                };
+                let range = shelf_range(LEFT - shift, step, -40.0 - w, W + 40.0, count);
+                assert!(range.len() <= 13);
+                let hits: Vec<_> = range.filter(visible).collect();
+                assert!(hits.iter().copied().eq((0..count).filter(visible)));
+                for focus in [0, count / 2, count.saturating_sub(1)] {
+                    assert_eq!(hits.contains(&focus), focus < count && visible(&focus));
+                }
+            }
+        }
+        for (top, clip) in [(558.0, 420.0), (210.0, 118.0), (360.5, 212.0)] {
+            for offset in [0.0, ROW_STEP * 0.25, count as f32 * ROW_STEP - 33.5] {
+                let range = shelf_range(top - offset, ROW_STEP, clip - 320.0, H + 40.0, count);
+                let visible = |i: &usize| (clip - 320.0..=H + 40.0).contains(&(top + *i as f32 * ROW_STEP - offset));
+                assert!(range.len() <= 7);
+                assert!(range.filter(visible).eq((0..count).filter(visible)));
+            }
         }
     }
 }
