@@ -101,10 +101,16 @@ pub fn backdrop_uv(x: f32, y: f32, w: f32, h: f32) -> [f32; 4] {
 
 /// Keep this opt-in paint treatment separate from preferences and navigation.
 pub const MINIMAL: bool = cfg!(feature = "lg-minimal");
+pub const MINIMAL_PLUS: bool = cfg!(feature = "lg-minimal-plus");
 
 #[allow(clippy::too_many_arguments)]
 fn matte_panel(g: &mut Gfx, x: f32, y: f32, w: f32, h: f32, r: f32, k: f32) {
     let radius = r.min(12.0);
+    if MINIMAL_PLUS {
+        g.rrect(x, y, w, h, radius, alpha(rgba(10, 10, 12, 175), k));
+        g.ring(x, y, w, h, radius, 2.0, alpha(rgba(255, 255, 255, 148), k));
+        return;
+    }
     g.rrect(x, y, w, h, radius, alpha(rgba(23, 23, 27, 255), k));
     g.ring(x, y, w, h, radius, 1.0, alpha(rgba(255, 255, 255, 38), k));
 }

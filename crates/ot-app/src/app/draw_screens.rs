@@ -97,7 +97,7 @@ impl App {
 
     /// Draws the full-bleed crossfading backdrop, smooth oval vignette, and breathing ambient orbs.
     pub(super) fn draw_backdrop(&self, g: &mut Gfx, img: &mut Images, detail: bool, orb_strength: f32) {
-        if glass::MINIMAL {
+        if glass::MINIMAL && !glass::MINIMAL_PLUS {
             g.rect(0.0, 0.0, W, H, rgba(10, 10, 12, 255));
             return;
         }
@@ -117,6 +117,12 @@ impl App {
         }
         if has_prev || has_cur {
             g.draw_vignette(detail, BG);
+        }
+        if glass::MINIMAL_PLUS {
+            // Keep the art above the shelf and the captions on a dark surface.
+            g.grad_v(0.0, 0.0, W, H * 0.62, rgba(10, 10, 12, 68), rgba(10, 10, 12, 255));
+            g.rect(0.0, H * 0.62, W, H * 0.38, rgba(10, 10, 12, 255));
+            return;
         }
         self.orbs.draw(g, orb_strength, &self.accent.cur);
     }
@@ -185,7 +191,8 @@ impl App {
 
         // Top subtle specular sheen + sleek Stremio Origin focus frame.
         if glass::MINIMAL && focused {
-            g.ring_out(cx, cy, cw, ch, rad, 4.0, TEXT);
+            let outline = if glass::MINIMAL_PLUS { col_mix(acc.acc2, TEXT, 0.42) } else { TEXT };
+            g.ring_out(cx, cy, cw, ch, rad, 4.0, outline);
         } else if focused {
             g.rrect_v(cx, cy, cw, ch * 0.28, rad, rgba(255, 255, 255, 24), rgba(255, 255, 255, 0));
             let rim = col_mix(acc.acc2, 0xffff_ffff, 0.58);
@@ -282,7 +289,8 @@ impl App {
 
                 // Channel headline with soft dark shadow for crisp OLED contrast.
                 t.draw(g, &c.id, LEFT + 2.0, y0 + 52.0, 62, Weight::Bold, rgba(0, 0, 0, 140));
-                t.draw(g, &c.id, LEFT, y0 + 50.0, 62, Weight::Bold, TEXT);
+                let title = if glass::MINIMAL_PLUS { col_mix(acc.acc2, TEXT, 0.53) } else { TEXT };
+                t.draw(g, &c.id, LEFT, y0 + 50.0, 62, Weight::Bold, title);
 
                 // Metadata line with dynamic accent dot.
                 if c.viewers > 0 {
