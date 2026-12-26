@@ -104,7 +104,7 @@ impl App {
 
     /// Draws the full-bleed crossfading backdrop, smooth oval vignette, and breathing ambient orbs.
     pub(super) fn draw_backdrop(&self, g: &mut Gfx, img: &mut Images, detail: bool, orb_strength: f32) {
-        if glass::MINIMAL && !glass::MINIMAL_PLUS {
+        if glass::MINIMAL {
             g.rect(0.0, 0.0, W, H, rgba(10, 10, 12, 255));
             return;
         }
@@ -125,12 +125,6 @@ impl App {
         if has_prev || has_cur {
             g.draw_vignette(detail, BG);
         }
-        if glass::MINIMAL_PLUS {
-            // Keep the art above the shelf and the captions on a dark surface.
-            g.grad_v(0.0, 0.0, W, H * 0.62, rgba(10, 10, 12, 68), rgba(10, 10, 12, 255));
-            g.rect(0.0, H * 0.62, W, H * 0.38, rgba(10, 10, 12, 255));
-            return;
-        }
         self.orbs.draw(g, orb_strength, &self.accent.cur);
     }
 
@@ -145,9 +139,9 @@ impl App {
     #[allow(clippy::too_many_arguments)]
     pub(super) fn draw_card(&self, g: &mut Gfx, t: &mut Text, img: &mut Images, c: &Card, x: f32, y: f32, w: f32, h: f32, focused: bool) {
         let acc = self.accent.cur;
-        let k = if focused { 1.0 + 0.06 * ease(self.lift) } else { 1.0 };
+        let k = if focused { 1.0 + (if glass::MINIMAL_PLUS { 0.035 } else { 0.06 }) * ease(self.lift) } else { 1.0 };
         let (cw, ch) = (w * k, h * k);
-        let (cx, cy) = (x - (cw - w) / 2.0, y - (ch - h) / 2.0 - if focused { 8.0 * ease(self.lift) } else { 0.0 });
+        let (cx, cy) = (x - (cw - w) / 2.0, y - (ch - h) / 2.0 - if focused { (if glass::MINIMAL_PLUS { 4.0 } else { 8.0 }) * ease(self.lift) } else { 0.0 });
         let rad = if glass::MINIMAL { 12.0 } else { 16.0 };
         if c.kind == Kind::Fav {
             self.draw_fav_card(g, t, img, c, x, y, w, focused, (cx, cy, cw));
@@ -175,7 +169,9 @@ impl App {
 
         let fade = img.fade(&c.image);
         if c.kind == Kind::Channel {
-            g.rrect_v(cx, cy, cw, ch, rad, rgba(34, 31, 48, 230), rgba(20, 18, 30, 235));
+            if !glass::MINIMAL_PLUS {
+                g.rrect_v(cx, cy, cw, ch, rad, rgba(34, 31, 48, 230), rgba(20, 18, 30, 235));
+            }
             let d = ch * 0.58;
             let fade = if c.ghost { fade * 0.45 } else { fade };
             match img.get(&c.image) {
@@ -184,7 +180,7 @@ impl App {
             }
             g.ring(cx + (cw - d) / 2.0, cy + (ch - d) / 2.0 - 8.0, d, d, d / 2.0, 2.0, rgba(255, 255, 255, 40));
         } else {
-            if !covered {
+            if !covered && !glass::MINIMAL_PLUS {
                 g.rrect(cx, cy, cw, ch, rad, SURFACE);
             }
             if let Some(tex) = img.get(&c.image) {
@@ -198,18 +194,21 @@ impl App {
 
         // Top subtle specular sheen + sleek Stremio Origin focus frame.
         if glass::MINIMAL && focused {
-            let outline = if glass::MINIMAL_PLUS { col_mix(acc.acc2, TEXT, 0.42) } else { TEXT };
-            g.ring_out(cx, cy, cw, ch, rad, 4.0, outline);
+            let (width, ink) = if glass::MINIMAL_PLUS { (3.0, col_mix(acc.acc2, TEXT, 0.30)) } else { (4.0, TEXT) };
+            g.ring_out(cx, cy, cw, ch, rad, width, ink);
         } else if focused {
             g.rrect_v(cx, cy, cw, ch * 0.28, rad, rgba(255, 255, 255, 24), rgba(255, 255, 255, 0));
             let rim = col_mix(acc.acc2, 0xffff_ffff, 0.58);
             g.ring_out(cx, cy, cw, ch, rad, 2.8, alpha(rim, 0.96));
             g.ring(cx, cy, cw, ch, rad, 1.0, rgba(255, 255, 255, 70));
-        } else {
+        } else if !glass::MINIMAL_PLUS {
             g.ring(cx, cy, cw, ch, rad, 1.0, rgba(255, 255, 255, 26));
         }
 
         match c.kind {
+            Kind::Stream | Kind::Video | Kind::Clip if glass::MINIMAL_PLUS => {
+                self.draw_plain_metadata(g, t, c, Rect::new(cx, cy, cw, ch), Rect::new(x, y, w, h), focused);
+            }
             Kind::Stream => {
                 // Frosted LIVE badge with pulsing red dot.
                 let live_lbl = tr("LIVE");
@@ -272,6 +271,46 @@ impl App {
         }
     }
 
+    /// Keep text anchored to the shelf while the focused image lifts.
+    fn draw_plain_metadata(&self, g: &mut Gfx, t: &mut Text, c: &Card, tile: Rect, slot: Rect, focused: bool) {
+        let (x, y, w, h) = (tile.x, tile.y, tile.w, tile.h);
+        let live = c.kind == Kind::Stream;
+        if live {
+            let label = tr("LIVE");
+            let width = t.measure(label, 17, Weight::Bold) + 24.0;
+            g.rrect(x + 12.0, y + 12.0, width, 30.0, 6.0, LIVE);
+            t.draw(g, label, x + 24.0, y + 16.0, 17, Weight::Bold, TEXT);
+        } else {
+            t.draw(g, &catalog::clock(c.length), x + 24.0, y + 16.0, 17, Weight::Bold, TEXT);
+        }
+        if !live || c.viewers > 0 {
+            let mut count = if live { catalog::viewers(c.viewers) } else { catalog::views(c.viewers) };
+            if t.measure(&count, 21, Weight::Bold) > w - 48.0 {
+                count = c.viewers.to_string();
+            }
+            t.draw(g, &count, x + 24.0, y + h - 42.0, 21, Weight::Bold, TEXT);
+        }
+        if c.kind == Kind::Video {
+            let part = vodplay::watched_part(&self.resume, &c.id, c.position, c.length) as f32;
+            if part > 0.0 {
+                g.rect(x, y + h - 6.0, w, 6.0, rgba(255, 255, 255, 60));
+                g.rect(x, y + h - 6.0, w * part, 6.0, self.accent.cur.acc2);
+            }
+        }
+        let (title, size) = if live { (&c.id, 25) } else { (&c.title, 23) };
+        let title = t.fit(title, size, Weight::Bold, slot.w);
+        let detail;
+        let line = if live { &c.title } else {
+            let source = if c.kind == Kind::Clip { &c.login } else { &c.subtitle };
+            detail = format!("{}  •  {}", source, c.date);
+            &detail
+        };
+        let sub = t.fit(line, 21, Weight::Regular, slot.w - 24.0);
+        let ink = if focused { self.accent.cur.acc2 } else { TEXT };
+        t.draw(g, &title, slot.x, slot.y + slot.h + 16.0, size, Weight::Bold, ink);
+        t.draw(g, &sub, slot.x, slot.y + slot.h + 49.0, 21, Weight::Regular, MUTED);
+    }
+
     pub(super) fn draw_hero_text(&self, g: &mut Gfx, t: &mut Text, c: &Card, y0: f32) {
         let acc = self.accent.cur;
         match c.kind {
@@ -296,8 +335,7 @@ impl App {
 
                 // Channel headline with soft dark shadow for crisp OLED contrast.
                 t.draw(g, &c.id, LEFT + 2.0, y0 + 52.0, 62, Weight::Bold, rgba(0, 0, 0, 140));
-                let title = if glass::MINIMAL_PLUS { col_mix(acc.acc2, TEXT, 0.53) } else { TEXT };
-                t.draw(g, &c.id, LEFT, y0 + 50.0, 62, Weight::Bold, title);
+                t.draw(g, &c.id, LEFT, y0 + 50.0, 62, Weight::Bold, TEXT);
 
                 // Metadata line with dynamic accent dot.
                 if c.viewers > 0 {
@@ -461,8 +499,10 @@ impl App {
 
     pub(super) fn draw_home(&mut self, g: &mut Gfx, t: &mut Text, img: &mut Images) {
         self.draw_backdrop(g, img, false, 0.55);
-        if let Some(c) = self.home.focused().cloned() {
-            self.draw_hero_text(g, t, &c, 152.0);
+        if !glass::MINIMAL_PLUS {
+            if let Some(c) = self.home.focused() {
+                self.draw_hero_text(g, t, c, 152.0);
+            }
         }
         if self.home.rows.is_empty() && self.failed_shown() {
             self.draw_failed(g, t, 520.0);
@@ -470,7 +510,7 @@ impl App {
             let msg = if self.loading { tr("Loading…").to_string() } else { self.error.clone().unwrap_or_else(|| tr("Nothing to show").into()) };
             t.draw_centered(g, &msg, W / 2.0, 600.0, 32, Weight::Regular, MUTED);
         } else {
-            self.draw_rows(g, t, img, &self.home, !self.in_menu, 558.0, 466.0);
+            self.draw_rows(g, t, img, &self.home, !self.in_menu, SHELF_Y, SHELF_CLIP);
         }
         self.draw_menu(g, t);
     }
@@ -478,8 +518,10 @@ impl App {
     /// Following (bolli account/following.ts): Home's look over the followed rows.
     pub(super) fn draw_following(&mut self, g: &mut Gfx, t: &mut Text, img: &mut Images) {
         self.draw_backdrop(g, img, false, 0.55);
-        if let Some(c) = self.following.focused().cloned() {
-            self.draw_hero_text(g, t, &c, 152.0);
+        if !glass::MINIMAL_PLUS {
+            if let Some(c) = self.following.focused() {
+                self.draw_hero_text(g, t, c, 152.0);
+            }
         }
         if self.following.rows.is_empty() {
             if self.failed_shown() {
@@ -491,7 +533,7 @@ impl App {
                 t.draw_centered(g, tr("They'll show up here for easy access!"), W / 2.0, 590.0, 28, Weight::Regular, MUTED);
             }
         } else {
-            self.draw_rows(g, t, img, &self.following, !self.in_menu, 558.0, 466.0);
+            self.draw_rows(g, t, img, &self.following, !self.in_menu, SHELF_Y, SHELF_CLIP);
         }
         self.draw_menu(g, t);
     }
@@ -500,8 +542,10 @@ impl App {
     /// menu).
     pub(super) fn draw_favorites(&mut self, g: &mut Gfx, t: &mut Text, img: &mut Images) {
         self.draw_backdrop(g, img, false, 0.55);
-        if let Some(c) = self.fav_rows.focused().cloned() {
-            self.draw_hero_text(g, t, &c, 152.0);
+        if !glass::MINIMAL_PLUS {
+            if let Some(c) = self.fav_rows.focused() {
+                self.draw_hero_text(g, t, c, 152.0);
+            }
         }
         if self.fav_rows.rows.is_empty() {
             if !self.favs.is_empty() && !self.fav_answered {
@@ -511,7 +555,7 @@ impl App {
                 t.draw_centered(g, tr("Hold OK on a channel, or use the star on its page."), W / 2.0, 590.0, 28, Weight::Regular, MUTED);
             }
         } else {
-            self.draw_rows(g, t, img, &self.fav_rows, !self.in_menu, 558.0, 466.0);
+            self.draw_rows(g, t, img, &self.fav_rows, !self.in_menu, SHELF_Y, SHELF_CLIP);
         }
         self.draw_menu(g, t);
     }
@@ -519,14 +563,16 @@ impl App {
     /// Watch History's own page (bolli history.ts).
     pub(super) fn draw_history(&mut self, g: &mut Gfx, t: &mut Text, img: &mut Images) {
         self.draw_backdrop(g, img, false, 0.55);
-        if let Some(c) = self.hist_rows.focused().cloned() {
-            self.draw_hero_text(g, t, &c, 152.0);
+        if !glass::MINIMAL_PLUS {
+            if let Some(c) = self.hist_rows.focused() {
+                self.draw_hero_text(g, t, c, 152.0);
+            }
         }
         if self.hist_rows.rows.is_empty() {
             t.draw_centered(g, tr("Nothing watched yet"), W / 2.0, 520.0, 44, Weight::Bold, TEXT);
             t.draw_centered(g, tr("Streams and past broadcasts you watch show here, newest first."), W / 2.0, 590.0, 28, Weight::Regular, MUTED);
         } else {
-            self.draw_rows(g, t, img, &self.hist_rows, !self.in_menu, 558.0, 466.0);
+            self.draw_rows(g, t, img, &self.hist_rows, !self.in_menu, SHELF_Y, SHELF_CLIP);
         }
         self.draw_menu(g, t);
     }

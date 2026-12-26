@@ -177,8 +177,10 @@ impl App {
         self.orbs.draw(g, 0.95, &acc);
 
         // Heading with circular Liquid Glass magnifier badge.
-        glass::lglass_accent(g, LEFT, 148.0, 58.0, 58.0, 29.0, 0.95, &acc);
-        self.icons.draw(g, Icon::Search, LEFT + 14.0, 162.0, 30.0, acc.fg);
+        if !glass::MINIMAL_PLUS {
+            glass::lglass_accent(g, LEFT, 148.0, 58.0, 58.0, 29.0, 0.95, &acc);
+        }
+        self.icons.draw(g, Icon::Search, LEFT + 14.0, 162.0, 30.0, if glass::MINIMAL_PLUS { acc.acc2 } else { acc.fg });
         t.draw(g, tr("Find your favorite category or channel:"), LEFT + 76.0, 160.0, 32, Weight::Bold, TEXT);
 
         // Liquid Glass search input bar.
@@ -199,7 +201,7 @@ impl App {
                 let focused = !self.in_menu && self.sfocus == SearchFocus::Keyboard && self.kb == (r, c);
                 if focused {
                     glass::lglass_accent(g, x, y, w, h, 16.0, 1.0, &acc);
-                } else {
+                } else if !glass::MINIMAL_PLUS {
                     let fill = if label.len() > 1 { rgba(255, 255, 255, 26) } else { rgba(255, 255, 255, 16) };
                     g.rrect(x, y, w, h, 16.0, fill);
                     g.rrect_v(x, y, w, h * 0.45, 16.0, rgba(255, 255, 255, 14), rgba(255, 255, 255, 0));
@@ -224,7 +226,7 @@ impl App {
             let focused = !self.in_menu && self.sfocus == SearchFocus::List && self.list_focus == i;
             if focused {
                 glass::lglass_accent(g, LIST_X - 18.0, y - 4.0, 540.0, 66.0, 18.0, 0.95, &acc);
-            } else {
+            } else if !glass::MINIMAL_PLUS {
                 g.rrect(LIST_X - 18.0, y - 4.0, 540.0, 66.0, 18.0, rgba(255, 255, 255, 12));
                 g.ring(LIST_X - 18.0, y - 4.0, 540.0, 66.0, 18.0, 1.0, rgba(255, 255, 255, 22));
             }

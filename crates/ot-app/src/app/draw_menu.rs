@@ -15,11 +15,19 @@ fn tab_icon(name: &str) -> Icon {
 }
 
 impl App {
+    fn upload_menu_logo(png: &[u8]) -> crate::ui::gfx::Texture {
+        let im = image::load_from_memory(png).expect("logo").to_rgba8();
+        crate::ui::gfx::Texture::upload(im.as_raw(), im.width() as i32, im.height() as i32, false, 1.0)
+    }
+
     /// Floating Stremio Origin Liquid Glass top bar:
     /// - Left: Liquid Glass brand pill (the Octane mark and name), plus a circular refresh button on Home
     /// - Center: refractive Liquid Glass capsule (`Home · History · Favorites · Following · Browse · Search`) with elastic sliding accent pill
     /// - Right: Liquid Glass Account pill + Liquid Glass 24h live Clock pill (`23:21`)
     pub(super) fn draw_menu(&mut self, g: &mut Gfx, t: &mut Text) {
+        if glass::MINIMAL_PLUS {
+            return self.draw_plain_menu(g, t);
+        }
         let acc = self.accent.cur;
         let btex = self.glass_bg.tex_id();
         let bar_cy = 58.0;
@@ -30,8 +38,7 @@ impl App {
         let (bx, by) = (56.0, bar_cy - brand_h / 2.0);
         glass::lglass_liquid(g, btex, bx, by, brand_w, brand_h, brand_h / 2.0, 0.92, 0.10, 1, self.time_s, &acc);
         let logo = self.logo.get_or_insert_with(|| {
-            let im = image::load_from_memory(include_bytes!("../ui/logo-menu.png")).expect("logo").to_rgba8();
-            crate::ui::gfx::Texture::upload(im.as_raw(), im.width() as i32, im.height() as i32, false, 1.0)
+            Self::upload_menu_logo(include_bytes!("../ui/logo-menu.png"))
         });
         g.image(logo, bx + 12.0, bar_cy - 22.0, 44.0, 44.0, 0.0, rgba(255, 255, 255, 255));
         t.draw(g, "Octane", bx + 68.0, bar_cy - 18.0, 30, Weight::Bold, TEXT);
@@ -265,6 +272,90 @@ impl App {
             let pfg = if pip_focused { acc.fg } else { TEXT };
             self.icons.draw(g, Icon::Pip, px + 18.0, bar_cy - 13.0, 26.0, pfg);
             t.draw(g, &pip_label, px + 52.0, bar_cy - 13.0, 22, Weight::Bold, pfg);
+        }
+    }
+}
+
+/// LG Minimal+ reuses the same command indices as the glass menu. Only the
+/// focused item has an accent. Home's mark refreshes, the clock opens Account.
+impl App {
+    fn draw_plain_menu(&mut self, g: &mut Gfx, t: &mut Text) {
+        let acc = self.accent.cur;
+        let highlight = col_mix(acc.acc2, TEXT, 0.32);
+        let cy = 58.0;
+        let bx = 56.0;
+        let loading = self.loading;
+        let logo = self.logo.get_or_insert_with(|| {
+            Self::upload_menu_logo(include_bytes!("../ui/logo-menu.png"))
+        });
+        g.image(logo, bx + 12.0, cy - 22.0, 44.0, 44.0, 0.0, if loading { 0x80ff_ffff } else { 0xffff_ffff });
+        if self.screen == Screen::Home {
+            self.hit(bx, cy - 32.0, 68.0, 64.0, Hit::Refresh);
+            if self.in_menu && self.menu_refresh {
+                g.ring(bx + 4.0, cy - 30.0, 60.0, 60.0, 12.0, 3.0, highlight);
+            }
+        }
+
+        let menu = self.menu_items();
+        let selected = |i| self.in_menu && !self.menu_refresh && self.menu == i;
+        let mut right = W - 56.0;
+        if self.pip.is_some() {
+            let i = menu.len() + 1;
+            right -= 64.0;
+            self.hit(right, cy - 32.0, 64.0, 64.0, Hit::Menu(i));
+            self.icons.draw(g, Icon::Pip, right + 17.0, cy - 15.0, 30.0, if selected(i) { highlight } else { TEXT });
+            if selected(i) {
+                g.rect(right + 12.0, cy + 24.0, 40.0, 3.0, highlight);
+            }
+            right -= 32.0; // Leave space for the 20 px clock hit inset.
+        }
+        let clock = local_clock();
+        let cw = t.measure(&clock, 28, Weight::Bold);
+        self.hit(right - cw - 20.0, cy - 32.0, cw + 40.0, 64.0, Hit::Menu(menu.len()));
+        let clock_focus = selected(menu.len());
+        t.draw(g, &clock, right - cw, cy - 17.0, 28, Weight::Bold, if clock_focus { highlight } else { TEXT });
+        if clock_focus {
+            g.rect(right - cw, cy + 24.0, cw, 3.0, highlight);
+        }
+
+        // Reserve room on both sides for the clock and optional PiP action.
+        // Keep translated labels stable under the pointer. Fall back to icons if necessary.
+        let available = W - 2.0 * (W - right + cw + 42.0);
+        let mut widths = [0.0; MENU_ALL.len()];
+        for (w, m) in widths.iter_mut().zip(&menu) {
+            *w = t.measure(tr(m), 28, Weight::Bold);
+        }
+        let used = widths.iter().sum::<f32>();
+        let count = menu.len() as f32;
+        let icons = used + 24.0 * count > available;
+        let pad = ((available - used) / count).clamp(24.0, 54.0);
+        let mut x = (W - if icons { 78.0 * count } else { used + pad * count }) / 2.0;
+        let here = match self.screen {
+            Screen::Home => "Home",
+            Screen::Favorites => "Favorites",
+            Screen::Following => "Following",
+            Screen::History => "History",
+            Screen::Browse => "Browse",
+            Screen::Search => "Search",
+            _ => "",
+        };
+        for (i, &m) in menu.iter().enumerate() {
+            let focused = selected(i);
+            let w = if icons { 78.0 } else { widths[i] + pad };
+            let ink = if focused { highlight } else if here == m { TEXT } else { MUTED };
+            let cx = x + w / 2.0;
+            if icons {
+                self.icons.draw(g, tab_icon(m), cx - 15.0, cy - 15.0, 30.0, ink);
+            } else {
+                let weight = if focused || here == m { Weight::Bold } else { Weight::Regular };
+                t.draw_centered(g, tr(m), cx, cy - 17.0, 28, weight, ink);
+            }
+            if focused {
+                let line = if icons { 40.0 } else { widths[i] };
+                g.rect(cx - line / 2.0, cy + 24.0, line, 3.0, highlight);
+            }
+            self.hit(x, cy - 37.0, w, 74.0, Hit::Menu(i));
+            x += w;
         }
     }
 }

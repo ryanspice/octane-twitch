@@ -14,7 +14,7 @@ path = "src/main.rs"
 [features]
 # Opt in to matte surfaces on a TV build. Original glass remains the default.
 lg-minimal = []
-# Keep the matte geometry and add outlined controls over subdued artwork.
+# Bare menu, compact shelves and no hero artwork. Retain the existing input actions.
 lg-minimal-plus = ["lg-minimal"]
 # Test hook: the {"say":"<line>"} launch parameter posts a chat line with the signed-in account.
 say-hook = []

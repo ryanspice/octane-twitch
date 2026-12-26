@@ -11,9 +11,6 @@
 
 use super::*;
 
-/// Where Favorites draws its rows (draw_favorites).
-const FAV_ROW_Y: f32 = 558.0;
-
 /// The box (1920 units) under the header, and raised beside the shrunk header (Keep Preview).
 pub(super) const PV_BOX: (f32, f32, f32, f32) = (1216.0, 188.0, 576.0, 324.0);
 pub(super) const PV_RAISED: (f32, f32, f32, f32) = (1216.0, 96.0, 576.0, 324.0);
@@ -81,7 +78,7 @@ impl App {
         let (w, h) = row.cards.first().map(Self::card_size)?;
         let col = r.col.get(r.row).copied()?;
         let shift = r.col_scroll.get(r.row).copied().unwrap_or(0.0);
-        Some((LEFT + col as f32 * (w + GAP) - shift, FAV_ROW_Y + r.row as f32 * ROW_STEP - r.scroll, w, h))
+        Some((LEFT + col as f32 * (w + GAP) - shift, SHELF_Y + r.row as f32 * ROW_STEP - r.scroll, w, h))
     }
 
 

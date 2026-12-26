@@ -30,6 +30,7 @@ impl App {
                 g.rect(vx, vy, vw, vh, BG);
             }
             if wait.is_none() {
+                #[cfg(not(feature = "lg-minimal-plus"))]
                 glass::lglass_shell(g, vx + vw / 2.0 - 150.0, vy + vh / 2.0 - 40.0, 300.0, 80.0, 40.0, rgba(16, 15, 24, 200), 1.0, &acc, 0.2);
                 t.draw_centered(g, tr("Loading…"), vx + vw / 2.0, vy + vh / 2.0 - 18.0, 32, Weight::Bold, TEXT);
             }
@@ -59,7 +60,9 @@ impl App {
 
             let clock = local_clock();
             let cw = t.measure(&clock, 26, Weight::Bold) + 44.0;
-            glass::lglass_shell(g, vr - 56.0 - cw, 38.0, cw, 54.0, 27.0, rgba(18, 17, 28, 175), 1.0, &acc, 0.3);
+            if !glass::MINIMAL_PLUS {
+                glass::lglass_shell(g, vr - 56.0 - cw, 38.0, cw, 54.0, 27.0, rgba(18, 17, 28, 175), 1.0, &acc, 0.3);
+            }
             t.draw_centered(g, &clock, vr - 56.0 - cw / 2.0, 50.0, 26, Weight::Bold, TEXT);
 
             if c.kind == Kind::Video || c.kind == Kind::Clip {
@@ -200,6 +203,14 @@ impl App {
         let btex = self.glass_bg.tex_id();
         let h = 54.0;
         let r = h / 2.0;
+        if glass::MINIMAL_PLUS {
+            self.hit(x, y, h, h, Hit::Back);
+            if focused {
+                g.ring(x, y, h, h, 12.0, 2.5, acc.acc2);
+            }
+            self.icons.draw(g, Icon::Back, x + 12.0, y + 12.0, 30.0, acc.acc2);
+            return;
+        }
         let fg = if focused { acc.fg } else { TEXT };
         match self.prefs.button_style {
             ButtonStyle::Icons => {
