@@ -23,6 +23,7 @@ use std::time::{Duration, Instant};
 use ot_core::browse::{ChannelInfo, SuggestKind, Suggestion};
 use ot_core::gate::{self, Failure, GateInfo};
 use ot_core::i18n::{self, tr, trf, trn, Lang};
+use ot_core::server::BreakPicture;
 use ot_core::live::Wait;
 use ot_core::vodplay::{self, ResumeEntry, SeekTrack};
 use ot_core::favorites::{self as favcore, FavoriteState, FavoritesList, FeedCache, LatestFeed};
@@ -388,6 +389,38 @@ fn is_grid(title: &str) -> bool {
     title == LATEST_TITLE || title.starts_with(GRID_MARK)
 }
 
+#[test]
+fn scroll_finishes_after_leaving_a_row_and_restarts_on_rebuild() {
+    let row = |title: &str| Row {
+        title: title.into(),
+        cards: (0..6).map(|i| Card { id: i.to_string(), ..Default::default() }).collect(),
+    };
+    let mut rows = Rows::default();
+    rows.set(vec![row("one"), row("two")]);
+    rows.key(Key::Right);
+    rows.key(Key::Right);
+    rows.key(Key::Down);
+    rows.set_col(1, 4);
+    rows.tick_scroll(0.0);
+    assert_eq!(rows.sliding, [0, 1]);
+    rows.tick_scroll(0.025);
+    assert!(rows.col_scroll[0] > 0.0 && rows.col_scroll[0] < STREAM_W + GAP);
+    for _ in 0..200 {
+        rows.tick_scroll(1.0 / 60.0);
+    }
+    assert_eq!(rows.col_scroll, [STREAM_W + GAP, 3.0 * (STREAM_W + GAP)]);
+    assert!(rows.sliding.is_empty());
+    let mut shorter = row("two");
+    shorter.cards.truncate(2);
+    rows.keep(vec![shorter]);
+    rows.tick_scroll(0.1);
+    assert_eq!(rows.col_scroll, [0.0]);
+    rows.set_col(0, 1);
+    rows.set(Vec::new());
+    rows.tick_scroll(0.1);
+    assert!(rows.sliding.is_empty());
+}
+
 /// Rows with smooth vertical & horizontal scrolling (Home, Search's results).
 #[derive(Default)]
 struct Rows {
@@ -395,6 +428,8 @@ struct Rows {
     row: usize,
     col: Vec<usize>,
     col_scroll: Vec<f32>,
+    /// Only columns whose target changed or whose animation is still running.
+    sliding: Vec<usize>,
     scroll: f32,
 }
 
@@ -402,6 +437,7 @@ impl Rows {
     fn set(&mut self, rows: Vec<Row>) {
         self.col = vec![0; rows.len()];
         self.col_scroll = vec![0.0; rows.len()];
+        self.sliding.clear();
         self.rows = rows;
         self.row = self.row.min(self.rows.len().saturating_sub(1));
     }
@@ -430,16 +466,34 @@ impl Rows {
         self.col_scroll = rows.iter().map(|r| was.iter().find(|w| w.0 == r.title).map(|w| w.3).unwrap_or(0.0)).collect();
         self.row = at.and_then(|t| rows.iter().position(|r| r.title == t)).unwrap_or(self.row.min(rows.len().saturating_sub(1)));
         self.rows = rows;
+        // A rebuild can also change the width or index of a previously settled tile.
+        self.sliding.clear();
+        self.sliding.extend(0..self.rows.len());
+    }
+
+    fn set_col(&mut self, row: usize, col: usize) {
+        self.col[row] = col;
+        if !self.sliding.contains(&row) {
+            self.sliding.push(row);
+        }
     }
 
     fn tick_scroll(&mut self, dt: f32) {
         let k = (dt * 12.0).min(1.0);
         self.scroll += (self.row as f32 * ROW_STEP - self.scroll) * k;
-        for (ri, r) in self.rows.iter().enumerate() {
+        self.sliding.retain(|&ri| {
+            let r = &self.rows[ri];
             let (w, _) = r.cards.first().map(App::card_size).unwrap_or((STREAM_W, STREAM_H));
             let target = if is_grid(&r.title) { 0.0 } else { self.col[ri].saturating_sub(1) as f32 * (w + GAP) };
-            self.col_scroll[ri] += (target - self.col_scroll[ri]) * k;
-        }
+            let x = &mut self.col_scroll[ri];
+            let next = *x + (target - *x) * k;
+            if next == target || (k > 0.0 && next == *x) {
+                *x = target;
+                return false;
+            }
+            *x = next;
+            true
+        });
     }
 
     /// Arrow keys; false when Up leaves the first row.
@@ -456,12 +510,12 @@ impl Rows {
                 }
                 // In a grid the column goes along (the last tile of a shorter row).
                 if is_grid(&self.rows[self.row].title) && is_grid(&self.rows[to].title) {
-                    self.col[to] = self.col[self.row].min(self.rows[to].cards.len().saturating_sub(1));
+                    self.set_col(to, self.col[self.row].min(self.rows[to].cards.len().saturating_sub(1)));
                 }
                 self.row = to;
             }
-            Key::Left => self.col[self.row] = self.col[self.row].saturating_sub(1),
-            Key::Right if self.col[self.row] + 1 < self.rows[self.row].cards.len() => self.col[self.row] += 1,
+            Key::Left => self.set_col(self.row, self.col[self.row].saturating_sub(1)),
+            Key::Right if self.col[self.row] + 1 < self.rows[self.row].cards.len() => self.set_col(self.row, self.col[self.row] + 1),
             _ => {}
         }
         true
@@ -521,6 +575,9 @@ pub struct App {
     // Player
     back_to: Screen,
     playing: Option<Card>,
+    /// The picture used to position the plane this frame. Draw from that
+    /// same snapshot even if the proxy changes during composition.
+    break_picture: BreakPicture,
     pip: Option<PipState>,
     overlay_until: Instant,
     toast: Option<Toast>,
@@ -722,6 +779,7 @@ impl App {
             searching: false,
             back_to: Screen::Home,
             playing: None,
+            break_picture: BreakPicture::None,
             pip: None,
             overlay_until: Instant::now(),
             toast: None,

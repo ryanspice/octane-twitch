@@ -11,6 +11,78 @@ const STALL_WINDOW: Duration = Duration::from_secs(30);
 /// A wait this soon after a load or a seek is the start filling up, not a stall.
 const SETTLE: Duration = Duration::from_secs(3);
 
+/// Retry history belongs to one channel and quality choice. A short
+/// return to HEVC increases the delay without locking the viewer to AVC.
+#[derive(Default)]
+pub(super) struct HighRecovery {
+    off: Option<Instant>,
+    back: Option<Instant>,
+    saw_break: bool,
+    retry: Duration,
+    stable_since: Option<Instant>,
+}
+
+impl HighRecovery {
+    pub(super) fn clear(&mut self) -> bool {
+        std::mem::take(self).off.is_some()
+    }
+
+    fn begin(&mut self, now: Instant) {
+        self.retry = if self.back.is_some_and(|at| now.saturating_duration_since(at) < Duration::from_secs(60)) {
+            (self.retry * 2).clamp(Duration::from_secs(240), Duration::from_secs(900))
+        } else {
+            Duration::ZERO
+        };
+        self.off = Some(now);
+        self.saw_break = false;
+        self.stable_since = None;
+    }
+
+    fn ready(&mut self, now: Instant, breaking: bool, progress: Option<Instant>) -> bool {
+        let Some(start) = self.off else { return false };
+        self.saw_break |= breaking;
+        let Some(at) = progress.filter(|&at| !breaking && at >= start && now.saturating_duration_since(at) < SETTLE) else {
+            self.stable_since = None;
+            return false;
+        };
+        let elapsed = now.saturating_duration_since(start);
+        let stable = at.saturating_duration_since(*self.stable_since.get_or_insert(at));
+        if elapsed < SETTLE.max(self.retry) {
+            return false;
+        }
+        // A guest who never saw the account's break needs a longer grace
+        // period and ten seconds of actual decoder movement before retrying.
+        self.saw_break || (elapsed >= Duration::from_secs(120) && stable >= Duration::from_secs(10))
+    }
+}
+
+#[test]
+fn guest_decoder_recovery_requires_progress_and_backs_off_per_channel() {
+    let mut h = HighRecovery::default();
+    let at = Instant::now();
+    let t = |s| at + Duration::from_secs(s);
+    h.begin(at);
+    assert!(!h.ready(t(120), false, Some(t(1))));
+    assert!(!h.ready(t(120), false, Some(t(120))));
+    assert!(!h.ready(t(130), false, None));
+    for s in 131..141 {
+        assert!(!h.ready(t(s), false, Some(t(s))));
+    }
+    assert!(h.ready(t(141), false, Some(t(141))));
+    for wait in [240, 480, 900] {
+        h.back = Some(t(141));
+        h.begin(t(145));
+        assert!(!h.ready(t(148), true, Some(t(148))));
+        assert!(!h.ready(t(144 + wait), false, Some(t(144 + wait))));
+        assert!(h.ready(t(145 + wait), false, Some(t(145 + wait))));
+    }
+    assert!(h.clear());
+    h.begin(t(146));
+    assert!(!h.ready(t(149), true, Some(t(149))));
+    assert!(!h.ready(t(150), false, None));
+    assert!(h.ready(t(150), false, Some(t(150))));
+}
+
 /// What the stalls of the playback on screen tell.
 pub(super) struct Stalls {
     /// The player's stall count last seen.
@@ -23,12 +95,7 @@ pub(super) struct Stalls {
     pub(super) cap: Option<u32>,
     /// Test hook {"stalls":N}: N stalls made up, one every 8 s of settled playback.
     fake: u32,
-    /// The account's 1440p was left for a commercial break: when, and whether the guest's playback saw the break.
-    pub(super) high_off: Option<Instant>,
-    saw_break: bool,
-    /// When the 1440p came back after a break; a break again soon after: this stream stays at the guest's qualities.
-    high_back: Option<Instant>,
-    pub(super) high_stay: bool,
+    pub(super) high: HighRecovery,
     pub(super) wd: ot_core::watchdog::LiveWatchdog,
 }
 
@@ -41,10 +108,7 @@ impl Default for Stalls {
             last: None,
             cap: None,
             fake: 0,
-            high_off: None,
-            saw_break: false,
-            high_back: None,
-            high_stay: false,
+            high: HighRecovery::default(),
             wd: ot_core::watchdog::LiveWatchdog::new(),
         }
     }
@@ -113,47 +177,41 @@ impl App {
         }
     }
 
-    /// Twitch's 1440p is HEVC and a commercial break's backup is H.264: the TV's player cannot switch codec in the
-    /// same playback (the picture stops). As bolli on a webOS without changeType, the stream starts again at the
-    /// guest's best for the break, and at the 1440p once the guest's playback saw the break end (or after a minute,
-    /// when it does not see it). A break again within a minute of coming back keeps the guest's for the stream.
+    /// webOS needs a new decoder when 1440p HEVC yields to an AVC backup.
+    /// Keep a working guest picture until the live break is over.
     pub(super) fn high_tick(&mut self, player: &mut Player) {
-        if (self.screen != Screen::Player && self.pip.is_none()) || self.stalls.high_stay {
+        let high = &mut self.stalls.high;
+        if (self.screen != Screen::Player && self.pip.is_none()) || player.paused || player.hold
+            || player.is_vod() || self.gating != Gating::Open || !matches!(player.phase, Phase::Playing | Phase::Loading)
+            || !self.playing.as_ref().is_some_and(|c| c.kind == Kind::Stream && c.id.eq_ignore_ascii_case(&player.login))
+        {
+            high.stable_since = None;
             return;
         }
-        // (a live stream rewound plays its recording: no live session to start again)
-        if !self.playing.as_ref().is_some_and(|c| c.kind == Kind::Stream) {
-            self.stalls.high_off = None;
-            return;
+        let now = Instant::now();
+        if high.off.is_none() {
+            if !player.proxy.high() || !player.in_break() {
+                return;
+            }
+            high.begin(now);
+            crate::log("high: starting the guest AVC decoder for this break");
+            player.proxy.set_max_height(1080);
+        } else {
+            let progress = player.last_pos_at.filter(|_| player.phase == Phase::Playing && player.seen_time);
+            if !high.ready(now, player.in_break(), progress) {
+                return;
+            }
+            high.off = None;
+            high.back = Some(now);
+            let height = self.qpick.or(self.stalls.cap).unwrap_or(1080);
+            if height <= 1080 {
+                return;
+            }
+            crate::log("high: guest video advancing, restoring the selected quality");
+            player.proxy.set_max_height(height);
         }
         let login = player.login.clone();
-        match self.stalls.high_off {
-            None if player.proxy.high() && player.in_break() => {
-                if self.stalls.high_back.is_some_and(|t| t.elapsed() < Duration::from_secs(60)) {
-                    self.stalls.high_stay = true;
-                    crate::log("high: a break again soon after the 1440p came back: this stream stays at 1080p");
-                } else {
-                    crate::log("high: a commercial break under the 1440p: the stream starts again at 1080p");
-                }
-                self.stalls.high_off = Some(Instant::now());
-                self.stalls.saw_break = false;
-                player.proxy.set_max_height(1080);
-                player.play(&login);
-            }
-            // (the guest's session is published within a moment: what showed before is the 1440p's)
-            Some(t) if !self.stalls.high_stay && t.elapsed() >= SETTLE => {
-                self.stalls.saw_break |= player.in_break();
-                let over = (self.stalls.saw_break && !player.in_break()) || (!self.stalls.saw_break && t.elapsed() >= Duration::from_secs(60));
-                if over {
-                    crate::log("high: the break is over: back to the 1440p");
-                    self.stalls.high_off = None;
-                    self.stalls.high_back = Some(Instant::now());
-                    player.proxy.set_max_height(self.qpick.or(self.stalls.cap).unwrap_or(1080));
-                    player.play(&login);
-                }
-            }
-            _ => {}
-        }
+        player.play(&login);
     }
 
     /// Auto one quality below the one playing, for the rest of the run.

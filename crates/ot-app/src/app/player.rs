@@ -255,8 +255,7 @@ impl App {
         self.play_ready = None;
         self.failed = None;
         // (a stream left at 1080p for a 1440p's break: the next one starts at the quality chosen)
-        if self.stalls.high_off.take().is_some() || self.stalls.high_stay {
-            self.stalls.high_stay = false;
+        if self.stalls.high.clear() {
             player.proxy.set_max_height(self.qpick.or(self.stalls.cap).unwrap_or(1080));
         }
         self.stalls.wd.reset_for_channel();
@@ -505,8 +504,35 @@ impl App {
         Rect::new((v.x + (v.w - w) / 2.0).round(), (v.y + (v.h - h) / 2.0).round(), w.round(), h.round())
     }
 
-    pub(super) fn place_video(&self) {
-        let v = self.video_rect();
+    /// Integer 16:9 units keep the native plane and its transparent
+    /// opening aligned, also with chat beside or above the picture.
+    pub(super) fn small_video(v: Rect) -> Rect {
+        let units = (v.w * 0.55 / 16.0).min(v.h * 0.55 / 9.0).min(48.0).floor();
+        let (w, h) = (16.0 * units, 9.0 * units);
+        Rect::new((v.x + (v.w - w) * 0.5).round(), (v.y + (v.h - h) * 0.45).round(), w, h)
+    }
+
+    fn player_picture(&self, player: &Player) -> BreakPicture {
+        if self.screen != Screen::Player || self.pip.is_some() || self.gating != Gating::Open
+            || !self.playing.as_ref().is_some_and(|c| c.kind == Kind::Stream && c.id.eq_ignore_ascii_case(&player.login))
+        {
+            return BreakPicture::None;
+        }
+        match player.break_picture() {
+            BreakPicture::Video { .. } if !crate::plane::available() => BreakPicture::Video { small: false },
+            picture => picture,
+        }
+    }
+
+    pub(super) fn place_video(&mut self, player: &Player) {
+        self.break_picture = self.player_picture(player);
+        if self.pip.is_none() && self.place_preview() {
+            return;
+        }
+        let mut v = self.video_rect();
+        if self.break_picture == (BreakPicture::Video { small: true }) {
+            v = Self::small_video(v);
+        }
         crate::plane::set(v.x as i32, v.y as i32, v.w as i32, v.h as i32);
     }
 
@@ -656,5 +682,17 @@ impl App {
         self.screen = self.back_to;
         self.playing = None;
         self.orbs.push(OrbPush::Back, 1.0);
+    }
+}
+
+#[test]
+fn small_video_fits_the_chat_adjusted_picture() {
+    let whole = Rect::new(0.0, 0.0, W, H);
+    assert_eq!(App::small_video(whole), Rect::new(576.0, 292.0, 768.0, 432.0));
+    for v in [whole, Rect::new(480.0, 135.0, 1440.0, 810.0), Rect::new(264.0, 288.0, 1392.0, 783.0)] {
+        let p = App::small_video(v);
+        assert!(p.x >= v.x && p.y >= v.y && p.x + p.w <= v.x + v.w && p.y + p.h <= v.y + v.h);
+        assert_eq!(p.w * 9.0, p.h * 16.0);
+        assert!(p.w <= 768.0 && p.h <= 432.0 && p.w <= 0.55 * v.w && p.h <= 0.55 * v.h);
     }
 }

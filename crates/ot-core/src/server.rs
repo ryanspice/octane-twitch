@@ -2,7 +2,7 @@
 //! http://127.0.0.1:<port>/ (master.m3u8, live.m3u8, status). The TV's media pipeline reads it; the
 //! segments themselves come straight from Twitch's CDN. `Proxy::switch` changes channel in place.
 
-use crate::live::{LiveSession, Wait};
+use crate::live::{Handoff, LiveSession, Wait, FRESH};
 use crate::twitch::Twitch;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -24,6 +24,15 @@ impl Drop for ClientGuard {
 
 pub type Log = Arc<dyn Fn(&str) + Send + Sync>;
 pub type DebugFn = Arc<dyn Fn() -> String + Send + Sync>;
+
+/// One snapshot for both the video plane and the overlay.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum BreakPicture {
+    #[default]
+    None,
+    Video { small: bool },
+    Waiting(Wait),
+}
 
 pub struct State {
     pub session: Option<LiveSession>,
@@ -51,6 +60,10 @@ pub struct State {
     pub offline: bool,
     /// The break the viewer waits out: every way has it (kept here as `in_break` is).
     pub waiting: Option<Wait>,
+    supply: Option<(Instant, bool)>,
+    break_end: Option<Instant>,
+    handoff: Option<Arc<Handoff>>,
+    allow_handoff: bool,
     /// Breaks left behind with a clean picture in this session.
     pub skipped: u64,
     /// Bumped by stop/switch: a session lent to the refresher before it is not published again.
@@ -79,13 +92,34 @@ impl State {
     fn no_break(&mut self) {
         self.in_break = false;
         self.waiting = None;
+        self.supply = None;
+        self.break_end = None;
         self.skipped = 0;
     }
 
     fn set_break(&mut self, s: &LiveSession) {
         self.in_break = s.timeline.in_break();
         self.waiting = s.waiting();
+        self.supply = s.supply;
+        self.break_end = s.main.break_end();
+        if self.allow_handoff {
+            self.handoff = s.handoff.clone();
+        }
         self.skipped = s.timeline.stats.skipped;
+    }
+
+    fn picture(&self, now: Instant) -> BreakPicture {
+        if !self.in_break {
+            return BreakPicture::None;
+        }
+        if let Some(w) = self.waiting {
+            return BreakPicture::Waiting(w);
+        }
+        match self.supply {
+            Some((at, small)) if now.saturating_duration_since(at) < FRESH => BreakPicture::Video { small },
+            Some(_) => BreakPicture::Waiting(Wait { ends_at: self.break_end }),
+            None => BreakPicture::None,
+        }
     }
 }
 
@@ -116,6 +150,10 @@ impl State {
             in_break: false,
             offline: false,
             waiting: None,
+            supply: None,
+            break_end: None,
+            handoff: None,
+            allow_handoff: true,
             skipped: 0,
             epoch: 0,
             max_height,
@@ -134,6 +172,12 @@ impl State {
     /// Discard all published state for the old live channel, even if the next lookup fails.
     fn reset_live(&mut self, want: Option<String>) {
         self.epoch += 1;
+        // A switch spends the chance to resume. Only the immediate
+        // same-channel HEVC -> AVC restart may keep unconsumed video.
+        self.handoff = self.handoff.take().filter(|h| {
+            self.allow_handoff && self.high && self.in_break && want.as_deref().is_some_and(|login| h.matches(login, self.max_height))
+        });
+        self.allow_handoff = true;
         self.want = want;
         self.session = None;
         self.playlist.clear();
@@ -194,7 +238,12 @@ impl Proxy {
 
     /// The account (None: signed out): a subscribers-only stream is asked again with it.
     pub fn set_auth(&self, token: Option<String>) {
-        self.state.lock().unwrap().auth = token;
+        let mut g = self.state.lock().unwrap();
+        if g.auth != token {
+            g.handoff = None;
+            g.allow_handoff = false;
+            g.auth = token;
+        }
     }
 
     /// Stop serving the current live channel when leaving the player.
@@ -224,7 +273,14 @@ impl Proxy {
 
     /// The break the viewer waits out, no clean picture meanwhile.
     pub fn waiting(&self) -> Option<Wait> {
-        self.state.lock().unwrap().waiting
+        match self.break_picture() {
+            BreakPicture::Waiting(w) => Some(w),
+            _ => None,
+        }
+    }
+
+    pub fn break_picture(&self) -> BreakPicture {
+        self.state.lock().unwrap().picture(Instant::now())
     }
 
     pub fn master_url(&self) -> String {
@@ -269,6 +325,7 @@ fn status_json(g: &State, s: &LiveSession, refreshing: bool) -> serde_json::Valu
         "repeats": x.repeats, "main_quality": s.main.quality, "main_resets": s.main.resets(),
         "backup_quality": s.backup_quality(), "backup_way": s.backup_way(),
         "playlist_seq": g.playlist_seq,
+        "small_backup": matches!(g.picture(Instant::now()), BreakPicture::Video { small: true }),
         "last_publish_age_s": g.last_publish.map(|t| t.elapsed().as_secs()),
         "refreshing": refreshing,
         "last_error": s.last_error, "error": g.error, "qualities": g.qualities.len(), "max_height": g.max_height,
@@ -285,10 +342,13 @@ fn refresher(mut tw: Twitch, st: Arc<Mutex<State>>, log: Log) {
         let init = {
             let mut g = st.lock().unwrap();
             tw.auth = g.auth.clone();
-            g.want.take().map(|login| (login, g.epoch, g.max_height, g.fake_break, g.fake_all, g.fake_stuck, g.fake_error, g.allow_repeats))
+            g.want.take().map(|login| (login, g.epoch, g.max_height, g.fake_break, g.fake_all, g.fake_stuck, g.fake_error, g.allow_repeats, g.handoff.take()))
         };
-        if let Some((login, want_epoch, max_height, fake_break, fake_all, fake_stuck, fake_error, allow_repeats)) = init {
+        if let Some((login, want_epoch, max_height, fake_break, fake_all, fake_stuck, fake_error, allow_repeats, handoff)) = init {
             let mut s = LiveSession::new(&tw, &login, max_height);
+            if let Some(h) = handoff {
+                s.resume(h);
+            }
             if let Some((from, len)) = fake_break {
                 let t = Instant::now() + from;
                 s.fake_break = Some((t, t + len));
@@ -373,14 +433,21 @@ fn refresher(mut tw: Twitch, st: Arc<Mutex<State>>, log: Log) {
         let mut g = st.lock().unwrap();
         if g.session.is_none() && g.want.is_none() && g.epoch == lent_at {
             if let Some(s) = taken {
-                if !s.timeline.segments().is_empty() {
-                    let was_empty = g.playlist.is_empty();
-                    g.playlist = s.timeline.render();
-                    g.playlist_seq = s.timeline.stats.main + s.timeline.stats.backup;
-                    g.last_publish = Some(Instant::now());
-                    if was_empty {
+                let seq = s.timeline.stats.main + s.timeline.stats.backup;
+                if seq != g.playlist_seq {
+                    if g.playlist.is_empty() {
                         g.generation += 1;
                     }
+                    g.playlist = s.timeline.render();
+                    g.playlist_seq = seq;
+                    g.last_publish = Some(Instant::now());
+                }
+                // A carried guest feed can start playback before main resolves.
+                if g.inf.is_empty() && !s.main.inf.is_empty() {
+                    g.qualities = s.main.variants.clone();
+                    g.quality = s.main.quality.clone();
+                    g.inf = s.main.inf.clone();
+                    g.high = s.main.playing_high;
                 }
                 g.set_break(&s);
                 g.last_status = Some(status_json(&g, &s, false));
@@ -579,6 +646,48 @@ mod tests {
         let long = vec![b'A'; 100];
         let mut bad = BufReader::new(&long[..]);
         assert!(read_line_limited(&mut bad, &mut buf, 64).is_err());
+    }
+
+    #[test]
+    fn stale_video_expires_even_while_the_refresher_owns_the_session() {
+        use super::{BreakPicture, FRESH};
+        let mut state = State::new(1080);
+        let at = std::time::Instant::now();
+        state.in_break = true;
+        state.supply = Some((at, true));
+        assert_eq!(state.picture(at), BreakPicture::Video { small: true });
+        assert!(matches!(state.picture(at + FRESH), BreakPicture::Waiting(_)));
+        state.supply = Some((at, false));
+        assert_eq!(state.picture(at), BreakPicture::Video { small: false });
+        state.reset_live(Some("another".into()));
+        assert_eq!(state.picture(at), BreakPicture::None);
+        assert!(state.supply.is_none());
+    }
+
+    #[test]
+    fn the_carry_is_consumed_by_only_one_matching_guest_switch() {
+        let make = || {
+            let mut st = State::new(1080);
+            st.high = true;
+            st.in_break = true;
+            st.handoff = Some(super::Handoff::fixture());
+            Proxy { state: Arc::new(std::sync::Mutex::new(st)), port: 0 }
+        };
+        let proxy = make();
+        proxy.switch("CHANNEL");
+        assert!(proxy.state.lock().unwrap().handoff.is_some());
+        proxy.switch("channel");
+        assert!(proxy.state.lock().unwrap().handoff.is_none());
+        let proxy = make();
+        proxy.set_auth(Some("test-account".into()));
+        proxy.switch("channel");
+        assert!(proxy.state.lock().unwrap().handoff.is_none());
+        let proxy = make();
+        proxy.switch("other");
+        assert!(proxy.state.lock().unwrap().handoff.is_none());
+        let proxy = make();
+        proxy.stop();
+        assert!(proxy.state.lock().unwrap().handoff.is_none());
     }
 
     #[test]

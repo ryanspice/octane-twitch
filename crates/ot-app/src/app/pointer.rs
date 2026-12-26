@@ -144,7 +144,7 @@ impl App {
                 };
                 if r < rows.rows.len() && c < rows.rows[r].cards.len() {
                     rows.row = r;
-                    rows.col[r] = c;
+                    rows.set_col(r, c);
                 }
             }
             Hit::Browse(i) => {

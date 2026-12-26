@@ -174,8 +174,7 @@ impl App {
                 let _ = self.prefs.save(&self.data_dir);
                 if let Some(c) = self.playing.clone() {
                     if c.kind == Kind::Stream {
-                        self.stalls.high_off = None;
-                        self.stalls.high_stay = false;
+                        self.stalls.high.clear();
                         player.proxy.set_max_height(self.qpick.or(self.stalls.cap).unwrap_or(1080));
                         player.play(&c.id);
                     } else {

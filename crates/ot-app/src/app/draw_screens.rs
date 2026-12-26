@@ -3,6 +3,45 @@
 
 use super::*;
 
+/// Conservative range for a uniformly spaced shelf. Keep a neighbour on
+/// each side for fractional scroll and retain the exact draw/hit tests below.
+fn shelf_range(origin: f32, step: f32, lo: f32, hi: f32, count: usize) -> std::ops::Range<usize> {
+    let first = ((lo - origin) / step).floor() as usize;
+    let end = ((hi - origin) / step).ceil() as usize;
+    first.saturating_sub(1).min(count)..end.saturating_add(1).min(count)
+}
+
+#[test]
+fn clipped_shelves_keep_hit_order_and_absolute_focus_at_real_pitches() {
+    for count in [0usize, 1, 6, 100, 10_000] {
+        for w in [STREAM_W, CAT_W, FAV_W] {
+            let step = w + GAP;
+            let end = count.saturating_sub(1) as f32 * step;
+            for shift in [0.0, 3.5, LEFT + w + 40.0, step * 3.25, end / 2.0, end - 0.25, end, end + W] {
+                let visible = |i: &usize| {
+                    let x = LEFT + *i as f32 * step - shift;
+                    x <= W + 40.0 && x + w >= -40.0
+                };
+                let range = shelf_range(LEFT - shift, step, -40.0 - w, W + 40.0, count);
+                assert!(range.len() <= 13);
+                let hits: Vec<_> = range.filter(visible).collect();
+                assert!(hits.iter().copied().eq((0..count).filter(visible)));
+                for focus in [0, count / 2, count.saturating_sub(1)] {
+                    assert_eq!(hits.contains(&focus), focus < count && visible(&focus));
+                }
+            }
+        }
+        for (top, clip) in [(558.0, 420.0), (210.0, 118.0), (360.5, 212.0)] {
+            for offset in [0.0, ROW_STEP * 0.25, count as f32 * ROW_STEP - 33.5] {
+                let range = shelf_range(top - offset, ROW_STEP, clip - 320.0, H + 40.0, count);
+                let visible = |i: &usize| (clip - 320.0..=H + 40.0).contains(&(top + *i as f32 * ROW_STEP - offset));
+                assert!(range.len() <= 7);
+                assert!(range.filter(visible).eq((0..count).filter(visible)));
+            }
+        }
+    }
+}
+
 impl App {
     /// Determines the active artwork URL for dynamic palette & hero backdrop on the current screen.
     pub(super) fn active_art(&self) -> (Option<String>, Option<String>) {
@@ -349,7 +388,8 @@ impl App {
             3
         };
         g.clip_push(0.0, clip_top, W, H - clip_top);
-        for (ri, r) in rows.rows.iter().enumerate() {
+        for ri in shelf_range(row_y - rows.scroll, ROW_STEP, clip_top - 320.0, H + 40.0, rows.rows.len()) {
+            let r = &rows.rows[ri];
             let y = row_y + ri as f32 * ROW_STEP - rows.scroll;
             if y < clip_top - 320.0 || y > H + 40.0 {
                 continue;
@@ -394,7 +434,8 @@ impl App {
             let col = rows.col[ri];
             let (w, h) = r.cards.first().map(Self::card_size).unwrap_or((STREAM_W, STREAM_H));
             let shift = rows.col_scroll.get(ri).copied().unwrap_or(0.0);
-            for (ci, c) in r.cards.iter().enumerate() {
+            for ci in shelf_range(LEFT - shift, w + GAP, -40.0 - w, W + 40.0, r.cards.len()) {
+                let c = &r.cards[ci];
                 let x = LEFT + ci as f32 * (w + GAP) - shift;
                 if x > W + 40.0 || x + w < -40.0 {
                     continue;

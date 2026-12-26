@@ -22,6 +22,7 @@ impl App {
         self.tick_refresh(catalog);
         self.tick_scroll(dt);
         self.update_tick(player);
+        self.place_video(player);
         if let Some(dl) = &self.dl {
             if self.screen != Screen::Qr {
                 self.dl = None;
@@ -165,7 +166,6 @@ impl App {
                 c.set_position(self.seek.pending.unwrap_or(player.position), player.phase == Phase::Playing && !player.paused);
                 c.tick();
             }
-            self.place_video();
             return;
         }
         match live_login.filter(|_| self.chat_on) {
@@ -182,16 +182,8 @@ impl App {
                         }
                     }
                 }
-                self.place_video();
             }
-            None => {
-                self.chat = None;
-                if self.pip.is_some() {
-                    self.place_video();
-                } else if !self.place_preview() {
-                    crate::plane::full();
-                }
-            }
+            None => self.chat = None,
         }
     }
 

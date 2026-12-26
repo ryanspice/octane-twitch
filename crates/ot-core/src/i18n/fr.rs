@@ -170,6 +170,7 @@ pub const FR: &[(&str, &str)] = &[
     ("Live channels we think you'll like", "Chaînes en direct susceptibles de vous plaire"),
     ("Live channels you follow", "Chaînes en direct que vous suivez"),
     ("Live now", "En direct"),
+    ("Live preview", "Aperçu en direct"),
     ("Live {0}", "En direct {0}"),
     ("Loading…", "Chargement…"),
     ("Looking for a newer version on GitHub.", "Recherche d'une version plus récente sur GitHub."),

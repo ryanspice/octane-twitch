@@ -97,15 +97,38 @@ impl Timeline {
         &self.segs
     }
 
-    fn append(&mut self, s: &Segment, src: Source) {
-        let at = s.program_date_time.as_deref().map(|d| crate::favorites::parse_iso_ms(d.trim_start_matches("#EXT-X-PROGRAM-DATE-TIME:"))).unwrap_or(0);
+    /// A decoder restart enters the same break with a fresh playlist.
+    pub(crate) fn resume_break(&mut self) {
+        self.in_break = true;
+        self.unskipped = true;
+        self.stats.breaks = 1;
+    }
+
+    fn program_time(s: &Segment) -> u64 {
+        s.program_date_time.as_deref().map(|d| crate::favorites::parse_iso_ms(d.trim_start_matches("#EXT-X-PROGRAM-DATE-TIME:"))).unwrap_or(0)
+    }
+
+    fn repeated(&self, at: u64, src: Source) -> bool {
         let same_src_last = match src {
             Source::Main => self.last_main_at,
             Source::Backup => self.last_backup_at,
         };
         let same_src_repeat = at > 0 && same_src_last > 0 && at <= same_src_last;
-        let cross_overlap = at > 0 && self.last_at > 0 && at <= self.last_at && (self.last_at - at) <= MAX_CROSS_SKEW_MS;
-        if same_src_repeat || cross_overlap {
+        // A newly selected backup may be minutes out of date. Never wind
+        // the picture back for it. Only the returning main can override a
+        // large clock skew introduced by a backup.
+        let cross_overlap = at > 0 && at <= self.last_at
+            && (src == Source::Backup || self.last_at - at <= MAX_CROSS_SKEW_MS);
+        same_src_repeat || cross_overlap
+    }
+
+    pub(crate) fn advances_backup(&self, s: &Segment) -> bool {
+        !s.uri.is_empty() && !self.repeated(Self::program_time(s), Source::Backup)
+    }
+
+    fn append(&mut self, s: &Segment, src: Source) {
+        let at = Self::program_time(s);
+        if self.repeated(at, src) {
             self.stats.repeats += 1;
             // (the test hook keeps it, as 0.1.0 did: counted only)
             if !self.allow_repeats {
@@ -148,42 +171,58 @@ impl Timeline {
 
     /// One refresh: the new segments of each upstream (oldest first). `live_title`: see hls::Segment::is_ad.
     pub fn push(&mut self, main_new: &[Segment], backup_new: &[Segment], live_title: &str) {
-        let ads = main_new.iter().filter(|s| s.is_ad(live_title)).count();
-        let lives: Vec<&Segment> = main_new.iter().filter(|s| !s.is_ad(live_title)).collect();
-        let ends_in_ad = main_new.last().is_some_and(|s| s.is_ad(live_title));
-        if ads > 0 && !self.in_break {
-            self.stats.breaks += 1;
-            self.unskipped = true;
-        }
+        let before = self.stats;
         let waited = self.waiting();
-        self.stats.ads_dropped += ads as u64;
-        for s in &lives {
-            self.append(s, Source::Main);
+        for s in main_new {
+            if s.is_ad(live_title) {
+                if !self.in_break {
+                    self.stats.breaks += 1;
+                    self.unskipped = true;
+                    self.in_break = true;
+                }
+                self.stats.ads_dropped += 1;
+                self.disc_pending |= matches!(self.last, Some((Source::Main, _)));
+            } else if !s.uri.is_empty() {
+                let prev = self.stats.main;
+                self.append(s, Source::Main);
+                if self.in_break && self.stats.main != prev {
+                    self.in_break = false;
+                    self.dry = 0;
+                    if waited {
+                        self.unskipped = false;
+                    }
+                    self.skip();
+                }
+            }
         }
-        // (main with nothing new during a break: still the break, and the backup's segments are its picture; the
-        // backup's cursor has moved past them, so dropping them here would lose them: issue 1)
-        if ends_in_ad || (main_new.is_empty() && self.in_break) {
-            self.in_break = true;
-            let clean: Vec<&Segment> = backup_new.iter().filter(|s| !s.is_ad(live_title)).collect();
-            if clean.is_empty() && ads > 0 {
-                self.stats.starved += 1;
-            }
-            if clean.is_empty() {
-                self.dry += 1;
-            } else {
-                self.dry = 0;
-                self.skip();
-            }
-            for s in clean {
+        if !self.in_break {
+            return;
+        }
+        // Cursors may move past a repeat or a stitched segment. Only a segment
+        // actually added to the output gives the viewer more video.
+        for s in backup_new {
+            if s.is_ad(live_title) {
+                self.disc_pending = true;
+            } else if !s.uri.is_empty() {
                 self.append(s, Source::Backup);
             }
-        } else if !lives.is_empty() {
+        }
+        if self.stats.backup != before.backup {
+            self.dry = 0;
+            self.skip();
+        } else {
+            self.dry = self.dry.saturating_add(1);
+            if self.stats.ads_dropped != before.ads_dropped {
+                self.stats.starved += 1;
+            }
+        }
+        if main_new.last().is_some_and(|s| !s.is_ad(live_title) && !s.uri.is_empty()) {
+            // The first clean main segment overlapped the backup. Keep one
+            // last advancing batch, then let main catch up on its own.
             self.in_break = false;
             self.dry = 0;
-            if waited {
-                self.unskipped = false;
-            }
-            self.skip();
+            self.disc_pending = true;
+            self.unskipped = false;
         }
     }
 
@@ -346,6 +385,42 @@ mod tests {
     }
 
     #[test]
+    fn only_published_video_recovers_a_break() {
+        let dated = |sec: u64, map: &str| Segment {
+            program_date_time: Some(format!("#EXT-X-PROGRAM-DATE-TIME:2026-11-30T12:00:{sec:02}.000Z")),
+            ..seg(sec, "live", map)
+        };
+        let mut t = Timeline::new(8);
+        t.push(&[dated(20, "m")], &[], "live");
+        for i in 1..=2 {
+            t.push(&[seg(i, "ad", "ad")], &[dated(20, "b")], "live");
+            assert_eq!(t.stats.skipped, 0);
+            assert_eq!(t.waiting(), i == 2);
+        }
+        assert_eq!(t.stats.starved, 2);
+        assert_eq!(t.stats.repeats, 2);
+        t.push(&[], &[dated(22, "b")], "live");
+        assert!(!t.waiting());
+        assert_eq!(t.stats.skipped, 1);
+        t.push(&[dated(22, "m")], &[dated(24, "b")], "live");
+        assert!(!t.in_break());
+        t.push(&[], &[dated(26, "b")], "live");
+        t.push(&[dated(26, "m")], &[], "live");
+        assert_eq!(t.sketch(), "M|bb|M");
+        assert_eq!(t.stats.skipped, 1);
+    }
+
+    #[test]
+    fn skipped_backup_ads_and_empty_uris_never_enter_the_playlist() {
+        let mut t = Timeline::new(8);
+        t.push(&[seg(0, "ad", "ad")], &[seg(8, "live", "b"), seg(9, "ad", "b"), seg(10, "live", "b")], "live");
+        t.push(&[Segment { uri: String::new(), ..seg(1, "live", "m") }], &[], "live");
+        assert_eq!(t.sketch(), "b|b");
+        assert!(t.in_break());
+        assert!(!t.render().contains("/9.mp4"));
+    }
+
+    #[test]
     fn break_starting_mid_refresh_keeps_backup_and_counts_once() {
         let dated = |seq: u64, sec: u64, title: &str, map: &str| Segment {
             program_date_time: Some(format!("#EXT-X-PROGRAM-DATE-TIME:2026-11-30T12:00:{sec:02}.000Z")),
@@ -364,6 +439,23 @@ mod tests {
         t.push(&[dated(12, 24, "Amazon|1", "ad")], &[dated(52, 24, "live", "b")], "live");
         assert_eq!(t.stats.breaks, 1);
         assert_eq!(t.sketch(), "M|bb");
+    }
+
+    #[test]
+    fn a_new_backup_cannot_replay_old_content_from_a_dormant_edge() {
+        let mut t = Timeline::new(8);
+        let dated = |sec: u64, map: &str| Segment {
+            program_date_time: Some(format!("#EXT-X-PROGRAM-DATE-TIME:2026-11-30T12:00:{sec:02}.000Z")),
+            ..seg(sec, "live", map)
+        };
+        t.push(&[dated(50, "m")], &[], "live");
+        let stale = dated(10, "b");
+        assert!(!t.advances_backup(&stale));
+        t.push(&[seg(51, "ad", "ad")], &[stale], "live");
+        assert_eq!(t.sketch(), "M");
+        assert_eq!(t.stats.skipped, 0);
+        t.push(&[], &[dated(52, "b")], "live");
+        assert_eq!(t.sketch(), "M|b");
     }
 
     #[test]

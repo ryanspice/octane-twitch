@@ -21,7 +21,14 @@ impl App {
             g.rect(0.0, vy, vx, vh, rgba(0, 0, 0, 255));
             g.rect(vx + vw, vy, W - vx - vw, vh, rgba(0, 0, 0, 255));
         }
-        let wait = player.waiting();
+        let wait = match self.break_picture {
+            BreakPicture::Waiting(w) => Some(w),
+            BreakPicture::Video { small: true } => {
+                Self::draw_live_preview(g, t, v);
+                None
+            }
+            _ => None,
+        };
         if player.phase == Phase::Loading {
             let cover = self.playing.as_ref().map(|c| c.image.as_str()).unwrap_or("");
             if let Some(tex) = img.get(cover) {
@@ -142,10 +149,22 @@ impl App {
             t.draw_centered(g, hint, hx + hw / 2.0, by + 19.0, 20, Weight::Bold, acc.fg);
             self.hit(bx, by, bw, bh, Hit::SkipMuted);
         }
-        if player.in_break() && wait.is_none() && player.phase == Phase::Playing {
+        if matches!(self.break_picture, BreakPicture::Video { small: false }) {
             glass::lglass_accent(g, vr - 250.0, H - 94.0, 194.0, 46.0, 23.0, 0.92, &acc);
             t.draw_centered(g, tr("Ad-free"), vr - 250.0 + 97.0, H - 83.0, 22, Weight::Bold, acc.fg);
         }
+    }
+
+    /// The decoder is below the transparent UI, never a scaled thumbnail.
+    pub(super) fn draw_live_preview(g: &mut Gfx, t: &mut Text, v: Rect) {
+        let p = Self::small_video(v);
+        let (right, bottom) = (p.x + p.w, p.y + p.h);
+        g.rect(v.x, v.y, v.w, p.y - v.y, BG);
+        g.rect(v.x, bottom, v.w, v.y + v.h - bottom, BG);
+        g.rect(v.x, p.y, p.x - v.x, p.h, BG);
+        g.rect(right, p.y, v.x + v.w - right, p.h, BG);
+        g.ring_out(p.x, p.y, p.w, p.h, 0.0, 2.0, rgba(225, 225, 245, 105));
+        t.draw_centered(g, tr("Live preview"), p.x + p.w * 0.5, bottom + 22.0, 25, Weight::Bold, TEXT);
     }
 
     /// The commercial break's card (bolli break-badge.ts), centred on the picture: shown while every way has the break.
