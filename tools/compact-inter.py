@@ -24,17 +24,23 @@ def compact(source):
     # TTF_SetFontStyle. Changing overlap flags changes FreeType antialiasing.
     axes = {axis.axisTag: axis.defaultValue for axis in original["fvar"].axes}
     static = instantiateVariableFont(original, axes, inplace=False, overlap=OverlapMode.KEEP_AND_DONT_SET_FLAGS)
+    # The app addresses characters through cmap, never by PostScript name.
+    # Format 3 keeps the underline and fixed-pitch metrics without a name list.
+    static["post"].formatType = 3.0
     static.recalcTimestamp = False
     output = io.BytesIO()
     static.save(output)
     result = TTFont(io.BytesIO(output.getvalue()))
-    if (original.getBestCmap() != result.getBestCmap() or original.getGlyphOrder() != result.getGlyphOrder()
-            or original["hmtx"].metrics != result["hmtx"].metrics):
-        raise ValueError("glyph coverage or metrics changed")
-    for glyph in original.getGlyphOrder():
-        a, b = original["glyf"], result["glyf"]
-        if a[glyph].getCoordinates(a) != b[glyph].getCoordinates(b):
-            raise ValueError(f"outline changed for {glyph}")
+    # Glyph names are now synthesized on load. Compare by glyph ID, including
+    # outlines, composite references, hinting and normalized character maps.
+    def cmap_ids(font):
+        return {cp: font.getGlyphID(name) for cp, name in font.getBestCmap().items()}
+
+    if cmap_ids(original) != cmap_ids(result) or len(original.getGlyphOrder()) != len(result.getGlyphOrder()):
+        raise ValueError("glyph coverage changed")
+    for table in ("glyf", "loca", "hmtx", "hhea", "maxp", "OS/2", "cmap"):
+        if original.reader[table] != result.reader[table]:
+            raise ValueError(f"{table} changed")
     return output.getvalue()
 
 
