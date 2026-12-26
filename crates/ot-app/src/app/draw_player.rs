@@ -31,7 +31,17 @@ impl App {
             }
             if wait.is_none() {
                 glass::lglass_shell(g, vx + vw / 2.0 - 150.0, vy + vh / 2.0 - 40.0, 300.0, 80.0, 40.0, rgba(16, 15, 24, 200), 1.0, &acc, 0.2);
-                t.draw_centered(g, tr("Loading…"), vx + vw / 2.0, vy + vh / 2.0 - 18.0, 32, Weight::Bold, TEXT);
+                let label = tr("Loading…");
+                let (cx, cy) = (vx + vw / 2.0, vy + vh / 2.0);
+                if cfg!(feature = "traced-loading") && label == "Loading…" {
+                    #[cfg(feature = "traced-loading")]
+                    {
+                        let word = self.loading_word.get_or_insert_with(crate::ui::trace::upload);
+                        crate::ui::trace::draw(g, word, cx, cy, self.time_s, acc.acc2);
+                    }
+                } else {
+                    t.draw_centered(g, label, cx, cy - 18.0, 32, Weight::Bold, TEXT);
+                }
             }
         }
         if let Some(w) = wait {
